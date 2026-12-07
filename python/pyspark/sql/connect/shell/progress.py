@@ -16,13 +16,14 @@
 #
 
 """Implementation of a progress bar that is displayed while a query is running."""
+
 import abc
-from dataclasses import dataclass
-import time
 import sys
+import time
 import typing
+from dataclasses import dataclass
 from types import TracebackType
-from typing import Iterable, Any
+from typing import Any, Iterable
 
 from pyspark.sql.connect.proto import ExecutePlanResponse
 
@@ -30,7 +31,7 @@ try:
     from IPython.utils.terminal import get_terminal_size
 except ImportError:
 
-    def get_terminal_size(defaultx: Any = None, defaulty: Any = None) -> Any:
+    def get_terminal_size(defaultx: Any = None, defaulty: Any = None) -> Any:  # type: ignore[misc]
         return (80, 25)
 
 

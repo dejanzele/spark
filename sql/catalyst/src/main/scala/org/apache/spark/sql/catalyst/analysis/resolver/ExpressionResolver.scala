@@ -21,29 +21,47 @@ import java.util.{ArrayDeque, HashMap, HashSet}
 
 import scala.annotation.nowarn
 import scala.collection.mutable
-import scala.jdk.CollectionConverters._
 
 import org.apache.spark.SparkException
 import org.apache.spark.sql.catalyst.analysis.{
   withPosition,
+  CollationTypeCoercion,
+  ExpressionWithUnresolvedIdentifier,
   FunctionResolution,
   GetViewColumnByNameAndOrdinal,
+  IdentifierResolution,
+  NamedParameter,
+  OptionalReferences,
+  Parameter,
+  Star,
   TypeCoercionValidation,
   UnresolvedAlias,
   UnresolvedAttribute,
+  UnresolvedDataFrameStar,
+  UnresolvedExtractValue,
   UnresolvedFunction,
+  UnresolvedHaving,
+  UnresolvedOrdinal,
+  UnresolvedPipeAggregateOrdinal,
   UnresolvedStar,
   UpCastResolution
 }
 import org.apache.spark.sql.catalyst.expressions._
-import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan, Sort}
-import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
-import org.apache.spark.sql.catalyst.trees.TreeNodeTag
-import org.apache.spark.sql.catalyst.util.CollationFactory
+import org.apache.spark.sql.catalyst.expressions.aggregate.{AggregateExpression, AggregateFunction}
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  Filter,
+  LogicalPlan,
+  Pivot,
+  Project,
+  RepartitionByExpression,
+  Sort,
+  Unpivot
+}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
+import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.MetadataBuilder
+import org.apache.spark.util.Utils
 
 /**
  * The [[ExpressionResolver]] is used by the [[Resolver]] during the analysis to resolve
@@ -70,31 +88,17 @@ class ExpressionResolver(
     planLogger: PlanLogger)
     extends TreeNodeResolver[Expression, Expression]
     with ProducesUnresolvedSubtree
-    with ResolvesExpressionChildren {
+    with ResolvesExpressionChildren
+    with CoercesExpressionTypes {
 
   /**
-   * This field stores referenced attributes from the most recently resolved expression tree. It is
-   * populated in [[resolveExpressionTreeInOperatorImpl]] when [[ExpressionTreeTraversal]] is
-   * popped from the stack. It is the responsibility of the parent operator resolver to collect
-   * referenced attributes, before this field is overwritten.
+   * This field stores referenced attributes from the most recently resolved expression tree or
+   * expression list. It is populated when [[ExpressionTreeTraversal]] is popped from the stack or
+   * when a list resolver accumulates references across multiple expression trees. It is the
+   * responsibility of the parent operator resolver to collect referenced attributes, before this
+   * field is overwritten.
    */
   private var lastReferencedAttributes: Option[HashMap[ExprId, Attribute]] = None
-
-  /**
-   * This field stores invalid expressions in the context of the parent operator from the most
-   * recently resolved expression tree. It is populated in [[resolveExpressionTreeInOperatorImpl]]
-   * when [[ExpressionTreeTraversal]] is popped from the stack. It is the responsibility of the
-   * parent operator resolver to collect invalid expressions, before this field is overwritten.
-   */
-  private var lastInvalidExpressionsInTheContextOfOperator: Option[Seq[Expression]] = None
-
-  /**
-   * This field contains the aliases of [[AggregateExpression]]s that were extracted during the
-   * most recent expression tree resolution. It is populated in
-   * [[resolveExpressionTreeInOperatorImpl]] when [[ExpressionTreeTraversal]] is popped from the
-   * stack.
-   */
-  private var lastExtractedAggregateExpressionAliases: Option[Seq[Alias]] = None
 
   /**
    * This is a flag indicating that we are re-analyzing a resolved [[OuterReference]] subtree. It's
@@ -102,60 +106,35 @@ class ExpressionResolver(
    */
   private var inOuterReferenceSubtree: Boolean = false
 
-  /**
-   * The stack of parent operators which were encountered during the resolution of a certain
-   * expression tree. This is filled by the [[resolveExpressionTreeInOperatorImpl]], and will
-   * usually have size 1 (the parent for this expression tree). However, in case of subquery
-   * expressions we would call [[resolveExpressionTreeInOperatorImpl]] several times recursively
-   * for each expression tree in the operator tree -> expression tree -> operator tree ->
-   * expression tree -> ... chain. Consider this example:
-   *
-   * {{{ SELECT (SELECT col1 FROM values(1) LIMIT 1) FROM VALUES(1); }}}
-   *
-   * Would have the following analyzed tree:
-   *
-   * Project [...]
-   * :  +- GlobalLimit 1
-   * :     +- LocalLimit 1
-   * :        +- Project [col1]
-   * :           +- LocalRelation [col1]
-   * +- LocalRelation [col1]
-   *
-   * The stack would contain the following operators during the resolution of the nested
-   * operator/expression trees:
-   *
-   * Project -> Project
-   */
   private val expressionIdAssigner = new ExpressionIdAssigner
+  private val autoGeneratedAliasProvider = new AutoGeneratedAliasProvider(expressionIdAssigner)
+
+  /** The [[ExpressionTreeTraversalStack]] for the expression trees being resolved. */
   private val traversals = new ExpressionTreeTraversalStack
   private val expressionResolutionContextStack = new ArrayDeque[ExpressionResolutionContext]
+  private val nestedObjectRegistry = resolver.getNestedObjectRegistry
   private val scopes = resolver.getNameScopes
+  private val queryBlockScopes = resolver.getQueryBlockScopes
   private val subqueryRegistry = resolver.getSubqueryRegistry
+  private val operatorResolutionContextStack = resolver.getOperatorResolutionContextStack
 
   private val aliasResolver = new AliasResolver(this)
   private val timezoneAwareExpressionResolver = new TimezoneAwareExpressionResolver(this)
-  private val conditionalExpressionResolver =
-    new ConditionalExpressionResolver(this, timezoneAwareExpressionResolver)
-  private val predicateResolver =
-    new PredicateResolver(this, timezoneAwareExpressionResolver)
-  private val binaryArithmeticResolver = new BinaryArithmeticResolver(
-    this,
-    timezoneAwareExpressionResolver
-  )
+  private val binaryArithmeticResolver = new BinaryArithmeticResolver(this)
   private val limitLikeExpressionValidator = new LimitLikeExpressionValidator
-  private val typeCoercionResolver = new TypeCoercionResolver(timezoneAwareExpressionResolver)
-  private val aggregateExpressionResolver =
-    new AggregateExpressionResolver(resolver, this, timezoneAwareExpressionResolver)
+  private val aggregateExpressionResolver = new AggregateExpressionResolver(resolver, this)
   private val functionResolver = new FunctionResolver(
     this,
-    timezoneAwareExpressionResolver,
     functionResolution,
     aggregateExpressionResolver,
     binaryArithmeticResolver
   )
-  private val timeAddResolver = new TimeAddResolver(this, timezoneAwareExpressionResolver)
-  private val unaryMinusResolver = new UnaryMinusResolver(this, timezoneAwareExpressionResolver)
   private val subqueryExpressionResolver = new SubqueryExpressionResolver(this, resolver)
+  private val ordinalResolver = new OrdinalResolver(resolver)
+  private val lcaResolver = new LateralColumnAliasResolver(this, resolver)
+  private val semiStructuredExtractResolver = new SemiStructuredExtractResolver(this)
+  private val extractValueResolver = new ExtractValueResolver(this)
+  private val lambdaFunctionResolver = new LambdaFunctionResolver(this)
 
   /**
    * Get the expression tree traversal stack.
@@ -168,7 +147,15 @@ class ExpressionResolver(
   def getExpressionResolutionContextStack: ArrayDeque[ExpressionResolutionContext] =
     expressionResolutionContextStack
 
+  /**
+   * Get the operator resolution context stack.
+   */
+  def getOperatorResolutionContextStack: OperatorResolutionContextStack =
+    operatorResolutionContextStack
+
   def getExpressionIdAssigner: ExpressionIdAssigner = expressionIdAssigner
+
+  def getQueryBlockScopes: QueryBlockScopeStack = queryBlockScopes
 
   /**
    * Get [[NameScopeStack]] bound to the used [[Resolver]].
@@ -176,30 +163,48 @@ class ExpressionResolver(
   def getNameScopes: NameScopeStack = scopes
 
   /**
-   * Get the [[TypeCoercionResolver]] which contains all the transformations for generic coercion.
+   * Get the [[TimezoneAwareExpressionResolver]] to resolve timezone-aware expressions.
    */
-  def getGenericTypeCoercionResolver: TypeCoercionResolver = typeCoercionResolver
+  def getTimezoneAwareExpressionResolver: TimezoneAwareExpressionResolver =
+    timezoneAwareExpressionResolver
 
   /**
-   * Returns all attributes that have been referenced during the most recent expression tree
-   * resolution.
+   * Get the [[LateralColumnAliasResolver]] to resolve lateral column references.
+   */
+  def getLcaResolver: LateralColumnAliasResolver = lcaResolver
+
+  /**
+   * Returns all attributes that have been referenced during the most recent expression resolution.
    */
   def getLastReferencedAttributes: HashMap[ExprId, Attribute] =
     lastReferencedAttributes.getOrElse(new HashMap[ExprId, Attribute])
 
   /**
-   * Returns all invalid expressions in the context of the parent operator from the most recent
-   * expression tree resolution.
+   * Records any [[Attribute]]s within `expression` as referenced (see [[addReferencedAttribute]]).
+   * Also used by [[SubqueryExpressionResolver]] to record a subquery's outer references against the
+   * outer operator's scope and context.
    */
-  def getLastInvalidExpressionsInTheContextOfOperator: Seq[Expression] =
-    lastInvalidExpressionsInTheContextOfOperator.getOrElse(Seq.empty)
+  def tryAddReferencedAttribute(expression: Expression): Unit = expression match {
+    case attribute: Attribute =>
+      addReferencedAttribute(attribute)
+    case extractValue: ExtractValue =>
+      extractValue.foreach {
+        case attribute: Attribute =>
+          addReferencedAttribute(attribute)
+        case _ =>
+      }
+    case _ =>
+  }
 
   /**
-   * Returns all aliases of [[AggregateExpression]]s that were extracted during the most recent
-   * expression tree resolution.
+   * Get the [[AutoGeneratedAliasProvider]] which is used to generate implicit aliases.
    */
-  def getLastExtractedAggregateExpressionAliases: Seq[Alias] =
-    lastExtractedAggregateExpressionAliases.getOrElse(Seq.empty)
+  def getAutoGeneratedAliasProvider: AutoGeneratedAliasProvider = autoGeneratedAliasProvider
+
+  /**
+   * Get the [[OrdinalResolver]] to resolve ordinals in `ORDER BY` and `GROUP BY` clauses.
+   */
+  def getOrdinalResolver: OrdinalResolver = ordinalResolver
 
   /**
    * Resolve `unresolvedExpression` which is a child of `parentOperator`. This is the main entry
@@ -211,6 +216,29 @@ class ExpressionResolver(
     val (resolvedExpression, _) =
       resolveExpressionTreeInOperatorImpl(unresolvedExpression, parentOperator)
     resolvedExpression
+  }
+
+  /**
+   * Resolves an expression that computes a relation IDENTIFIER name in isolated name and query
+   * scopes. The placeholder plan supplies the traversal and operator-validation context.
+   */
+  def resolveIdentifierExpressionRoot(
+      identifierExpression: Expression,
+      parentOperator: LogicalPlan): Expression = {
+    queryBlockScopes.push()
+    scopes.pushScope(scopeType = NameScopeType.Opaque)
+    operatorResolutionContextStack.push(parentOperator)
+    try {
+      val (resolvedExpression, _) = resolveExpressionTreeInOperatorImpl(
+        unresolvedExpression = identifierExpression,
+        parentOperator = parentOperator
+      )
+      resolvedExpression
+    } finally {
+      operatorResolutionContextStack.pop()
+      scopes.popScope()
+      queryBlockScopes.pop()
+    }
   }
 
   /**
@@ -234,9 +262,15 @@ class ExpressionResolver(
    *
    * In this case `IN` is an expression and `SELECT 1` is a nested operator tree for which
    * the [[ExpressionResolver]] would invoke the [[Resolver]].
+   *
+   * This function avoids wrappers like [[CurrentOrigin.withOrigin]] to avoid deep recursion stacks,
+   * because expression trees may be quite deep.
    */
-  override def resolve(unresolvedExpression: Expression): Expression =
-    withOrigin(unresolvedExpression.origin) {
+  override def resolve(unresolvedExpression: Expression): Expression = {
+    val previousOrigin = CurrentOrigin.get
+    CurrentOrigin.set(unresolvedExpression.origin)
+
+    try {
       planLogger.logExpressionTreeResolutionEvent(
         unresolvedExpression,
         "Unresolved expression tree"
@@ -246,8 +280,13 @@ class ExpressionResolver(
         unresolvedExpression
       } else {
         pushResolutionContext()
+        validateStarsInsideExpression(unresolvedExpression)
 
         val resolvedExpression = unresolvedExpression match {
+          case unresolvedAggregateExpression: AggregateExpression =>
+            aggregateExpressionResolver.resolve(unresolvedAggregateExpression)
+          case unresolvedAggregateFunction: AggregateFunction =>
+            resolveExpressionGenericallyWithTypeCoercion(unresolvedAggregateFunction)
           case unresolvedBinaryArithmetic: BinaryArithmetic =>
             binaryArithmeticResolver.resolve(unresolvedBinaryArithmetic)
           case unresolvedDateAddYMInterval: DateAddYMInterval =>
@@ -258,28 +297,42 @@ class ExpressionResolver(
             resolveNamedExpression(unresolvedNamedExpression)
           case unresolvedFunction: UnresolvedFunction =>
             functionResolver.resolve(unresolvedFunction)
+          case unresolvedJsonConstructor: UnresolvedJsonConstructor =>
+            resolveUnresolvedJsonConstructor(unresolvedJsonConstructor)
+          case expressionWithUnresolvedIdentifier: ExpressionWithUnresolvedIdentifier =>
+            resolveExpressionWithUnresolvedIdentifier(expressionWithUnresolvedIdentifier)
           case unresolvedLiteral: Literal =>
             resolveLiteral(unresolvedLiteral)
+          case unresolvedOrdinal: UnresolvedOrdinal =>
+            ordinalResolver.resolve(unresolvedOrdinal)
           case unresolvedPredicate: Predicate =>
             resolvePredicate(unresolvedPredicate)
           case unresolvedScalarSubquery: ScalarSubquery =>
             subqueryExpressionResolver.resolveScalarSubquery(unresolvedScalarSubquery)
           case unresolvedListQuery: ListQuery =>
             subqueryExpressionResolver.resolveListQuery(unresolvedListQuery)
-          case unresolvedTimeAdd: TimeAdd =>
-            timeAddResolver.resolve(unresolvedTimeAdd)
+          case unresolvedTimestampAdd: TimestampAddInterval =>
+            resolveExpressionGenericallyWithTimezoneWithTypeCoercion(unresolvedTimestampAdd)
           case unresolvedUnaryMinus: UnaryMinus =>
-            unaryMinusResolver.resolve(unresolvedUnaryMinus)
+            resolveExpressionGenericallyWithTypeCoercion(unresolvedUnaryMinus)
           case createNamedStruct: CreateNamedStruct =>
-            resolveExpressionGenerically(createNamedStruct)
+            resolveCreateNamedStruct(createNamedStruct)
+          case createArray: CreateArray if containsStar(createArray.children) =>
+            resolveCreateArray(createArray)
+          case sortOrder: SortOrder =>
+            resolveExpressionGenerically(sortOrder)
           case unresolvedConditionalExpression: ConditionalExpression =>
-            conditionalExpressionResolver.resolve(unresolvedConditionalExpression)
+            resolveExpressionGenericallyWithTypeCoercion(unresolvedConditionalExpression)
           case getViewColumnByNameAndOrdinal: GetViewColumnByNameAndOrdinal =>
             resolveGetViewColumnByNameAndOrdinal(getViewColumnByNameAndOrdinal)
           case getTimeField: GetTimeField =>
             resolveExpressionGenericallyWithTimezoneWithTypeCoercion(getTimeField)
           case makeTimestamp: MakeTimestamp =>
             resolveExpressionGenericallyWithTimezoneWithTypeCoercion(makeTimestamp)
+          case makeTimestamp: MakeTimestampFromDateTime =>
+            resolveExpressionGenericallyWithTimezoneWithTypeCoercion(makeTimestamp)
+          case namedParameter: NamedParameter =>
+            resolveNamedParameter(namedParameter)
           case unresolvedRuntimeReplaceable: RuntimeReplaceable =>
             resolveExpressionGenericallyWithTypeCoercion(unresolvedRuntimeReplaceable)
           case unresolvedTimezoneExpression: TimeZoneAwareExpression =>
@@ -288,21 +341,34 @@ class ExpressionResolver(
             resolveUpCast(unresolvedUpCast)
           case unresolvedCollation: UnresolvedCollation =>
             resolveCollation(unresolvedCollation)
+          case semiStructuredExtract: SemiStructuredExtract =>
+            semiStructuredExtractResolver.resolve(semiStructuredExtract)
+          case unresolvedExtractValue: UnresolvedExtractValue =>
+            extractValueResolver.resolve(unresolvedExtractValue)
+          case lambdaFunction: LambdaFunction =>
+            lambdaFunctionResolver.resolve(lambdaFunction)
+          case pipeExpression: PipeExpression =>
+            resolvePipeExpression(pipeExpression)
+          case withExpression: With =>
+            resolveWith(withExpression)
           case expression: Expression =>
             resolveExpressionGenericallyWithTypeCoercion(expression)
         }
-
-        preserveTags(unresolvedExpression, resolvedExpression)
-        popResolutionContext()
 
         withPosition(unresolvedExpression) {
           validateResolvedExpressionGenerically(resolvedExpression)
         }
 
+        preserveTags(unresolvedExpression, resolvedExpression)
+        popResolutionContext()
+
         planLogger.logExpressionTreeResolution(unresolvedExpression, resolvedExpression)
         resolvedExpression
       }
+    } finally {
+      CurrentOrigin.set(previousOrigin)
     }
+  }
 
   /**
    * Resolve and validate the limit like expressions from either [[LocalLimit]], [[GlobalLimit]],
@@ -322,17 +388,55 @@ class ExpressionResolver(
   }
 
   /**
-   * The [[Project]] list can contain different unresolved expressions before the resolution, which
-   * will be resolved using generic [[resolve]]. However, [[UnresolvedStar]] is a special case,
-   * because it is expanded into a sequence of [[NamedExpression]]s. Because of that this method
-   * returns a sequence and doesn't conform to generic [[resolve]] interface - it's called directly
-   * from the [[Resolver]] during [[Project]] resolution.
+   * Resolve [[ExpressionWithUnresolvedIdentifier]] by resolving its identifier expression with
+   * the regular name resolution chain (columns take priority over SQL variables), evaluating it
+   * into identifier parts, and resolving the expression built from those parts. Attribute names
+   * can only be disambiguated between columns and SQL variables once name scopes exist. An
+   * identifier expression that resolves to a column is not foldable, so it fails with
+   * `NOT_A_CONSTANT_STRING.NOT_CONSTANT` in [[IdentifierResolution.evalIdentifierExpr]].
    *
-   * The output sequence can be larger than the input sequence due to [[UnresolvedStar]] expansion.
+   * {{{
+   * DECLARE column_name = 'col1';
+   * SELECT IDENTIFIER(column_name) FROM VALUES (1);
+   * -- resolves to:
+   * Project [col1#1]
+   * +- LocalRelation [col1#1]
+   * }}}
+   */
+  private def resolveExpressionWithUnresolvedIdentifier(
+      expressionWithUnresolvedIdentifier: ExpressionWithUnresolvedIdentifier): Expression = {
+    val resolvedIdentifierExpression = resolve(expressionWithUnresolvedIdentifier.identifierExpr)
+    val identifierParts = withPosition(expressionWithUnresolvedIdentifier.identifierExpr) {
+      IdentifierResolution.evalIdentifierExpr(resolvedIdentifierExpression)
+    }
+    val builtExpression = IdentifierResolution.buildExpressionFromIdentifierParts(
+      expressionWithUnresolvedIdentifier = expressionWithUnresolvedIdentifier,
+      identifierParts = identifierParts
+    )
+    resolve(builtExpression)
+  }
+
+  /**
+   * The [[Project]] list can contain different unresolved expressions before the resolution, which
+   * will be resolved using generic [[resolve]]. However, [[Star]] is a special case, because it is
+   * expanded into a sequence of [[NamedExpression]]s. Because of that this method returns a
+   * sequence and doesn't conform to generic [[resolve]] interface - it's called directly from the
+   * [[Resolver]] during [[Project]] resolution.
+   *
+   * The output sequence can be larger or smaller than the input sequence due to [[Star]] expansion.
+   * For example, in the following query the project list will shrink:
+   *
+   * {{{ SELECT 42, col1.* FROM (SELECT struct() as col1) }}}
+   *
+   * In the example, the project list `[unresolvedalias(42), col1.*]` will be resolved into
+   * `[42 AS 42#0]`
+   *
+   * This method also publishes the attributes referenced by every resolved project-list element
+   * through [[getLastReferencedAttributes]]. Project resolution uses them to materialize hidden
+   * output columns required by qualified star expansion or other project-list references.
    *
    * @return The list of resolved expressions along with flags indicating whether the resolved
-   * project list contains aggregate expressions or attributes (encapsulated in
-   * [[ResolvedProjectList]]) which are used during the further resolution of the tree.
+   * project list contains aggregate, lateral-column-alias or window expressions.
    *
    * The following query:
    *
@@ -342,7 +446,10 @@ class ExpressionResolver(
    * would return the following result:
    * ResolvedProjectList(
    *   expressions = [count(col1) as count(col1), 2 AS 2],
-   *   hasAggregateExpressions = true, // because it contains `count(col1)` in the project list
+   *   hasAggregateExpressionsOutsideWindow = true, // because it contains `count(col1)` in the
+   *                                                // project list
+   *   hasLateralColumnAlias = false, // because there are no lateral column aliases
+   *   hasWindowExpressions = false // because there are no window expressions
    * )
    */
   def resolveProjectList(
@@ -350,13 +457,12 @@ class ExpressionResolver(
       operator: LogicalPlan): ResolvedProjectList = {
     val unresolvedProjectList = tryDrainLazySequences(sourceUnresolvedProjectList)
 
-    var hasAggregateExpressions = false
+    var hasAggregateExpressionsOutsideWindow = false
     var hasLateralColumnAlias = false
-
-    val unresolvedProjectListWithStarsExpanded = unresolvedProjectList.flatMap {
-      case unresolvedStar: UnresolvedStar =>
-        resolveStar(unresolvedStar)
-      case other => Seq(other)
+    var hasWindowExpressions = false
+    val referencedAttributes = new HashMap[ExprId, Attribute]
+    val unresolvedProjectListWithStarsExpanded = traversals.withNewTraversal(operator) {
+      expandStarExpressions(unresolvedProjectList)
     }
 
     val resolvedProjectList = unresolvedProjectListWithStarsExpanded.flatMap { expression =>
@@ -364,34 +470,126 @@ class ExpressionResolver(
         resolveExpressionTreeInOperatorImpl(
           expression,
           operator,
-          inProjectList = true
+          shouldPreserveAlias = true
         )
       }
 
-      hasAggregateExpressions |= resolvedElementContext.hasAggregateExpressions
+      hasAggregateExpressionsOutsideWindow |=
+      resolvedElementContext.hasAggregateExpressionsOutsideWindow
       hasLateralColumnAlias |= resolvedElementContext.hasLateralColumnAlias
+      hasWindowExpressions |= resolvedElementContext.hasWindowExpressions
 
-      Seq(resolvedElement.asInstanceOf[NamedExpression])
+      referencedAttributes.putAll(getLastReferencedAttributes)
+      Seq(aliasOuterReferenceIfNeeded(resolvedElement).asInstanceOf[NamedExpression])
     }
+
+    lastReferencedAttributes = Some(referencedAttributes)
 
     ResolvedProjectList(
       expressions = resolvedProjectList,
-      hasAggregateExpressions = hasAggregateExpressions,
-      hasLateralColumnAlias = hasLateralColumnAlias
+      hasAggregateExpressionsOutsideWindow = hasAggregateExpressionsOutsideWindow,
+      hasLateralColumnAlias = hasLateralColumnAlias,
+      hasWindowExpressions = hasWindowExpressions
     )
+  }
+
+  /**
+   * Used to resolve [[Pivot.aggregates]] expressions. Uses `resolveExpressionTreeInOperatorImpl`
+   * with the `resolvingPivotAggregates` flag set to true.
+   */
+  def resolvePivotAggregates(pivot: Pivot): Seq[Expression] = {
+    pivot.aggregates.map { expression =>
+      val (resolved, _) = resolveExpressionTreeInOperatorImpl(
+        unresolvedExpression = expression,
+        parentOperator = pivot,
+        resolvingPivotAggregates = true
+      )
+      resolved
+    }
+  }
+
+  /**
+   * Resolve [[Pivot.groupByExprsOpt]] expressions into [[NamedExpression]]s, as the field type
+   * requires. A simple column key already resolves to an [[AttributeReference]]; a nested
+   * `col.field` key resolves to a [[GetStructField]], which is not a [[NamedExpression]], so we
+   * set `shouldPreserveAlias` to wrap it in an [[Alias]].
+   */
+  def resolvePivotGroupByExpressions(
+      groupByExpressions: Seq[Expression],
+      pivot: Pivot): Seq[NamedExpression] = {
+    groupByExpressions.map { expression =>
+      val (resolved, _) = resolveExpressionTreeInOperatorImpl(
+        unresolvedExpression = expression,
+        parentOperator = pivot,
+        shouldPreserveAlias = true
+      )
+      resolved.asInstanceOf[NamedExpression]
+    }
+  }
+
+  /**
+   * Resolve [[Pivot.pivotColumn]]. A nested `col.field` reference resolves to a bare
+   * [[GetStructField]]. Setting `shouldPreserveAlias` wraps it in an [[Alias]] named after the
+   * leaf field, so [[PivotTransformer]] uses that name instead of the synthetic `__pivot_col`.
+   */
+  def resolvePivotColumn(pivot: Pivot): Expression = {
+    val (resolved, _) = resolveExpressionTreeInOperatorImpl(
+      unresolvedExpression = pivot.pivotColumn,
+      parentOperator = pivot,
+      shouldPreserveAlias = true
+    )
+    resolved
+  }
+
+  /**
+   * Resolve [[Unpivot.values]] or [[Unpivot.ids]] expressions. This method first expands [[Star]]
+   * expressions, then resolves each expression using [[resolveExpressionTreeInOperatorImpl]].
+   * We set the `shouldPreserveAlias` flag to true since both [[Unpivot.values]] and
+   * [[Unpivot.ids]] are sequences of [[NamedExpression]]s.
+   */
+  def resolveUnpivotArguments(
+      arguments: Seq[Expression],
+      unpivot: LogicalPlan): Seq[NamedExpression] = {
+    val argumentsWithStarsExpanded = traversals.withNewTraversal(unpivot) {
+      expandStarExpressions(arguments)
+    }
+
+    argumentsWithStarsExpanded.map { argument =>
+      val (resolvedExpression, _) = resolveExpressionTreeInOperatorImpl(
+        parentOperator = unpivot,
+        unresolvedExpression = argument,
+        shouldPreserveAlias = true
+      )
+      resolvedExpression.asInstanceOf[NamedExpression]
+    }
+  }
+
+  /**
+   * Resolves an expression. Returns the resolved expression along with a flag indicating whether
+   * the expression has grouping analytics expressions in its subtree.
+   */
+  def resolveExpressionPotentiallyContainingGroupingAnalytics(
+      expression: Expression,
+      parentOperator: LogicalPlan): (Expression, Boolean) = {
+    val (resolvedExpression, expressionResolutionContext) = resolveExpressionTreeInOperatorImpl(
+      unresolvedExpression = expression,
+      parentOperator = parentOperator
+    )
+
+    (resolvedExpression, expressionResolutionContext.hasGroupingAnalyticsExpression)
   }
 
   /**
    * Resolve aggregate expressions in [[Aggregate]] operator.
    *
    * The [[Aggregate]] list can contain different unresolved expressions before the resolution,
-   * which will be resolved using generic [[resolve]]. However, [[UnresolvedStar]] is a special
-   * case, because it is expanded into a sequence of [[NamedExpression]]s. Because of that this
-   * method returns a sequence and doesn't conform to generic [[resolve]] interface - it's called
-   * directly from the [[AggregateResolver]] during [[Aggregate]] resolution.
+   * which will be resolved using generic [[resolve]]. However, [[Star]] is a special case, because
+   * it is expanded into a sequence of [[NamedExpression]]s. Because of that this method returns a
+   * sequence and doesn't conform to generic [[resolve]] interface - it's called directly from the
+   * [[AggregateResolver]] during [[Aggregate]] resolution.
    *
    * Besides resolution, we do the following:
-   *   - If there is a [[UnresolvedStar]] in the list we set `hasStar` to true in order to throw
+   *   - If there is a [[Star]] in the list we set `hasStar` to true in order to throw
    *     if there are any ordinals in grouping expressions.
    *     Example of an invalid query:
    *     {{{ SELECT * FROM VALUES(1) GROUP BY 1; }}}
@@ -402,8 +600,8 @@ class ExpressionResolver(
    *     Example of an invalid query:
    *     {{{ SELECT count(col1) FROM VALUES(1) GROUP BY 1; }}}
    *
-   *   - If the resolved expression is an [[Alias]], add it to
-   *     `scopes.current.topAggregateExpressionsByAliasName` so it can be used for grouping
+   *   - If the resolved expression is an [[Alias]], register it on the current
+   *     [[NameScope]] via `addTopAggregateExpression` so it can be used for grouping
    *     expressions resolution, if needed.
    *     Example of a query with an [[Alias]]:
    *       1. Implicit alias:
@@ -429,62 +627,119 @@ class ExpressionResolver(
     val unresolvedAggregateExpressions = tryDrainLazySequences(sourceUnresolvedAggregateExpressions)
 
     val expressionsWithoutAggregates = new mutable.ArrayBuffer[NamedExpression]
-    val expressionIndexesWithAggregateFunctions = new HashSet[Int]
+    val expressionIndicesWithAggregateFunctions = new HashSet[Int]
     var hasAttributeOutsideOfAggregateExpressions = false
     var hasStar = false
+    var hasLateralColumnAlias = false
+    var hasWindowExpressions = false
 
-    val unresolvedAggregateExpressionsWithStarsExpanded = unresolvedAggregateExpressions.flatMap {
-      case unresolvedStar: UnresolvedStar =>
-        hasStar = true
-        resolveStar(unresolvedStar)
-      case other => Seq(other)
-    }
-
-    val resolvedAggregateExpressions =
-      unresolvedAggregateExpressionsWithStarsExpanded.zipWithIndex.flatMap {
-        case (expression, index) =>
-          val (resolvedElement, resolvedElementContext) = resolveExpressionTreeInOperatorImpl(
-            expression,
-            unresolvedAggregate,
-            inProjectList = true
-          )
-
-          resolvedElement match {
-            case alias: Alias =>
-              scopes.current.addTopAggregateExpression(alias)
-            case other =>
-          }
-
-          if (resolvedElementContext.hasAggregateExpressions) {
-            expressionIndexesWithAggregateFunctions.add(index)
-            hasAttributeOutsideOfAggregateExpressions |=
-            resolvedElementContext.hasAttributeOutsideOfAggregateExpressions
-          } else {
-            expressionsWithoutAggregates += resolvedElement.asInstanceOf[NamedExpression]
-          }
-
-          Seq(resolvedElement.asInstanceOf[NamedExpression])
+    val unresolvedAggregateExpressionsWithStarsExpanded =
+      traversals.withNewTraversal(unresolvedAggregate) {
+        unresolvedAggregateExpressions.flatMap {
+          case star: Star =>
+            hasStar = true
+            expandStar(star)
+          case unresolvedDataFrameStar: UnresolvedDataFrameStar =>
+            hasStar = true
+            expandDataFrameStar(unresolvedDataFrameStar)
+          case UnresolvedAlias(unresolvedDataFrameStar: UnresolvedDataFrameStar, _) =>
+            hasStar = true
+            expandDataFrameStar(unresolvedDataFrameStar)
+          case other => Seq(other)
+        }
       }
 
-    val isLcaEnabled = conf.getConf(SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED)
-    if (isLcaEnabled && scopes.current.lcaRegistry.getAliasDependencyLevels().size() > 1) {
-      throw new ExplicitlyUnsupportedResolverFeature("LateralColumnAlias in aggregate expressions")
+    val resolvedAggregateExpressions = new mutable.ArrayBuffer[NamedExpression]
+
+    unresolvedAggregateExpressionsWithStarsExpanded.foreach { expression =>
+      val (resolvedElement, resolvedElementContext) = resolveExpressionTreeInOperatorImpl(
+        expression,
+        unresolvedAggregate,
+        shouldPreserveAlias = true
+      )
+
+      hasWindowExpressions |= resolvedElementContext.hasWindowExpressions
+      hasLateralColumnAlias |= resolvedElementContext.hasLateralColumnAlias
+      hasAttributeOutsideOfAggregateExpressions |=
+      resolvedElementContext.hasAggregateExpressionsOutsideWindow &&
+      resolvedElementContext.hasAttributeOutsideOfAggregateExpressions
+
+      val namedExpression =
+        aliasOuterReferenceIfNeeded(resolvedElement).asInstanceOf[NamedExpression]
+
+      val index = resolvedAggregateExpressions.length
+      resolvedAggregateExpressions += namedExpression
+
+      if (resolvedElementContext.hasAggregateOrWindowAggregateExpressions) {
+        expressionIndicesWithAggregateFunctions.add(index)
+      } else {
+        expressionsWithoutAggregates += namedExpression
+      }
+
+      namedExpression match {
+        // The name of an optional reference that is not found is not a GROUP BY alias.
+        case alias: Alias if !OptionalReferences.isNullReferenceAlias(alias) =>
+          scopes.current.addTopAggregateExpression(alias)
+        case _ =>
+      }
     }
 
     ResolvedAggregateExpressions(
-      expressions = resolvedAggregateExpressions,
+      expressions = resolvedAggregateExpressions.toSeq,
       resolvedExpressionsWithoutAggregates = expressionsWithoutAggregates.toSeq,
       hasAttributeOutsideOfAggregateExpressions = hasAttributeOutsideOfAggregateExpressions,
       hasStar = hasStar,
-      expressionIndexesWithAggregateFunctions = expressionIndexesWithAggregateFunctions
+      expressionIndicesWithAggregateFunctions = expressionIndicesWithAggregateFunctions,
+      hasLateralColumnAlias = hasLateralColumnAlias,
+      hasWindowExpressions = hasWindowExpressions
     )
   }
 
   /**
+   * Wrap a top-level [[OuterReference]] of a subquery's Project/Aggregate output in an [[Alias]]
+   * so that it gets a fresh ExprId in the subquery's scope. Without the [[Alias]] the outer
+   * attribute's ExprId leaks through the operator's output (since [[OuterReference.toAttribute]]
+   * strips the wrapper). Any other expression (including an [[Alias]] from struct star expansion or
+   * an explicit alias) is left unchanged.
+   *
+   * The alias name follows the same rule as [[AliasResolution.resolve]]: when the reference was
+   * replaced by an outer aggregate alias, [[NameScope.tryReplaceOuterReferenceAttributeWithAlias]]
+   * records the original attribute's name in
+   * [[OuterReference.SINGLE_PASS_OUTER_AGGREGATE_ALIAS_NAME_OVERRIDE]], which
+   * [[AutoGeneratedAliasProvider]] honors.
+   */
+  private def aliasOuterReferenceIfNeeded(resolvedElement: Expression): Expression =
+    resolvedElement match {
+      case outerReference: OuterReference =>
+        autoGeneratedAliasProvider.newAlias(child = outerReference)
+      case other => other
+    }
+
+  /**
    * Resolve grouping expressions in [[Aggregate]] operator.
    *
-   * It's done for every expression using the `resolveExpressionTreeInOperatorImpl`. For cases where
-   * grouping is done based on aliases the resolution is following:
+   * It's done using `resolveExpressionTreeInOperatorImpl` for every expression besides
+   * [[BaseGroupingSets]] for which we call it on its children. See
+   * `resolveGroupingExpressionsElement` doc for more info.
+   */
+  def resolveGroupingExpressions(
+      sourceUnresolvedGroupingExpressions: Seq[Expression],
+      unresolvedAggregate: Aggregate): Seq[Expression] = {
+    val unresolvedGroupingExpressions = tryDrainLazySequences(sourceUnresolvedGroupingExpressions)
+
+    unresolvedGroupingExpressions.map {
+      case baseGroupingSets: BaseGroupingSets =>
+        val newChildren = baseGroupingSets.children.map { expression =>
+          resolveGroupingExpressionsElement(expression, unresolvedAggregate)
+        }
+        baseGroupingSets.withNewChildren(newChildren)
+      case other =>
+        resolveGroupingExpressionsElement(other, unresolvedAggregate)
+    }
+  }
+
+  /**
+   * Resolves a single grouping expression element in [[Aggregate]] operator:
    *  - If the expression can be resolved using the child's output (`scopes.current.output`),
    *    resolve it that way.
    *    Example:
@@ -497,50 +752,82 @@ class ExpressionResolver(
    *    {{{ SELECT concat_ws(' ', 'a', 'b') GROUP BY `concat_ws( , a, b)`; }}}
    *    2. Group by explicit alias
    *    {{{ SELECT col1 AS column_1 FROM VALUES(1) GROUP BY column_1; }}}
+   *
+   * After resolving the expression, remove the top level [[Alias]] if it exists.
    */
-  def resolveGroupingExpressions(
-      sourceUnresolvedGroupingExpressions: Seq[Expression],
-      unresolvedAggregate: Aggregate): Seq[Expression] = {
-    val unresolvedGroupingExpressions = tryDrainLazySequences(sourceUnresolvedGroupingExpressions)
+  private def resolveGroupingExpressionsElement(
+      expression: Expression,
+      aggregate: Aggregate): Expression = {
+    val (resolvedExpression, _) = resolveExpressionTreeInOperatorImpl(
+      unresolvedExpression = expression,
+      parentOperator = aggregate,
+      resolvingGroupingExpressions = true
+    )
 
-    unresolvedGroupingExpressions.map { expression =>
-      val (resolvedExpression, _) = resolveExpressionTreeInOperatorImpl(
-        expression,
-        unresolvedAggregate,
-        resolvingGroupingExpressions = true
-      )
-
-      resolvedExpression
+    resolvedExpression match {
+      case alias: Alias =>
+        alias.child
+      case other => other
     }
   }
 
   /**
    * Validate if `expression` is under supported operator or not. In case it's not, add `expression`
-   * to the [[ExpressionTreeTraversal.invalidExpressionsInTheContextOfOperator]] list to throw
-   * error later, when [[getLastInvalidExpressionsInTheContextOfOperator]] is called by the
-   * [[Resolver]].
+   * to the [[OperatorResolutionContext.invalidExpressions]] of the current operator to throw
+   * error later, once all of the operator's expression trees are resolved (see
+   * [[Resolver.validateInvalidExpressions]]). Here, we avoid adding [[AggregateExpressions]] when
+   * they are under a [[Sort]] or [[Filter]] on top of [[Aggregate]] as they are not transformed to
+   * attributes at the moment.
+   * Please see [[UnsupportedExpressionInOperatorValidation.isExpressionInUnsupportedOperator]] for
+   * more info.
    */
   def validateExpressionUnderSupportedOperator(expression: Expression): Unit = {
     if (UnsupportedExpressionInOperatorValidation.isExpressionInUnsupportedOperator(
-        expression,
-        traversals.current.parentOperator
+        expression = expression,
+        operator = operatorResolutionContextStack.current.unresolvedPlan.get,
+        isFilterOnTopOfAggregate = traversals.current.isFilterOnTopOfAggregate,
+        isSortOnTopOfAggregate = traversals.current.isSortOnTopOfAggregate
       )) {
-      traversals.current.invalidExpressionsInTheContextOfOperator.add(expression)
+      operatorResolutionContextStack.current.addInvalidExpression(expression)
     }
+  }
+
+  /**
+   * Returns new sequence of expressions with all [[Star]]s expanded.
+   *
+   * An [[UnresolvedDataFrameStar]] (`df("*")`) is expanded like a [[Star]]. It is not a
+   * [[NamedExpression]], so a project/aggregate list wraps it in an [[UnresolvedAlias]]; that
+   * wrapper is unwrapped and the star expanded with the alias dropped, matching the fixed-point
+   * analyzer's `buildExpandedProjectList`.
+   */
+  def expandStarExpressions(expressions: Seq[Expression]): Seq[Expression] = expressions.flatMap {
+    case star: Star => expandStar(star)
+    case unresolvedDataFrameStar: UnresolvedDataFrameStar =>
+      expandDataFrameStar(unresolvedDataFrameStar)
+    case UnresolvedAlias(unresolvedDataFrameStar: UnresolvedDataFrameStar, _) =>
+      expandDataFrameStar(unresolvedDataFrameStar)
+    case other => Seq(other)
   }
 
   private def resolveExpressionTreeInOperatorImpl(
       unresolvedExpression: Expression,
       parentOperator: LogicalPlan,
-      inProjectList: Boolean = false,
-      resolvingGroupingExpressions: Boolean = false
+      shouldPreserveAlias: Boolean = false,
+      resolvingGroupingExpressions: Boolean = false,
+      resolvingPivotAggregates: Boolean = false
   ): (Expression, ExpressionResolutionContext) = {
-    traversals.withNewTraversal(parentOperator) {
+    traversals.withNewTraversal(
+      parentOperator = parentOperator,
+      defaultCollation = nestedObjectRegistry.current.defaultCollation,
+      isFilterOnTopOfAggregate = isHavingContext(),
+      isSortOnTopOfAggregate = isSortOnTopOfAggregate(parentOperator)
+    ) {
       expressionResolutionContextStack.push(
         new ExpressionResolutionContext(
           isRoot = true,
-          isTopOfProjectList = inProjectList,
-          resolvingGroupingExpressions = resolvingGroupingExpressions
+          shouldPreserveAlias = shouldPreserveAlias,
+          resolvingGroupingExpressions = resolvingGroupingExpressions,
+          resolvingPivotAggregates = resolvingPivotAggregates
         )
       )
 
@@ -548,10 +835,6 @@ class ExpressionResolver(
         val resolvedExpression = resolve(unresolvedExpression)
 
         lastReferencedAttributes = Some(traversals.current.referencedAttributes)
-        lastInvalidExpressionsInTheContextOfOperator =
-          Some(traversals.current.invalidExpressionsInTheContextOfOperator.asScala.toSeq)
-        lastExtractedAggregateExpressionAliases =
-          Some(traversals.current.extractedAggregateExpressionAliases.asScala.toSeq)
 
         (resolvedExpression, expressionResolutionContextStack.peek())
       } finally {
@@ -568,15 +851,16 @@ class ExpressionResolver(
         aliasResolver.resolve(unresolvedAlias)
       case unresolvedAttribute: UnresolvedAttribute =>
         resolveAttribute(unresolvedAttribute)
-      case unresolvedStar: UnresolvedStar =>
-        // We don't support edge cases of star usage, e.g. `WHERE col1 IN (*)`
-        throw new ExplicitlyUnsupportedResolverFeature("Star outside of Project list")
       case attributeReference: AttributeReference =>
         handleResolvedAttributeReference(attributeReference)
       case outerReference: OuterReference =>
         handleResolvedOuterReference(outerReference)
-      case _: UnresolvedNamedLambdaVariable =>
-        throw new ExplicitlyUnsupportedResolverFeature("Lambda variables")
+      case unresolvedNamedLambdaVariable: UnresolvedNamedLambdaVariable =>
+        resolveUnresolvedNamedLambdaVariable(unresolvedNamedLambdaVariable)
+      case namedLambdaVariable: NamedLambdaVariable =>
+        resolveNamedLambdaVariable(namedLambdaVariable)
+      case unresolvedPipeAggregateOrdinal: UnresolvedPipeAggregateOrdinal =>
+        resolveUnresolvedPipeAggregateOrdinal(unresolvedPipeAggregateOrdinal)
       case _ =>
         withPosition(unresolvedNamedExpression) {
           throwUnsupportedSinglePassAnalyzerFeature(unresolvedNamedExpression)
@@ -584,30 +868,124 @@ class ExpressionResolver(
     }
 
   /**
-   * [[UnresolvedStar]] resolution relies on the [[NameScope]]'s ability to get the attributes by a
-   * multipart name ([[UnresolvedStar]]'s `target` field):
+   * Expand [[Star]] expressions into a sequence of [[NamedExpression]]s. Note that they could be
+   * unresolved.
+   *
+   * [[Star]] resolution relies on the [[NameScope]]'s ability to get the attributes by a multipart
+   * name ([[Star]]'s `target` field):
    *
    * - Star target is defined:
    *
+   * -- Target is a table:
    * {{{
    * SELECT t.* FROM VALUES (1) AS t;
    * ->
-   * Project [col1#19]
+   * Project [col1#0]
    * }}}
    *
+   * -- Target is a struct:
+   * {{{
+   * SELECT s.* FROM (SELECT named_struct('a', 1, 'b', 2) AS s);
+   * ->
+   * Project [1 AS a#0, 2 AS b#1]
+   * }}}
    *
    * - Star target is not defined:
    *
    * {{{
    * SELECT * FROM (SELECT 1 as col1), (SELECT 2 as col2);
    * ->
-   * Project [col1#19, col2#20]
+   * Project [col1#0, col2#1]
    * }}}
+   *
+   * For targeted stars inside subqueries, the target may reference a relation in the outer query:
+   *
+   * {{{
+   * SELECT (SELECT t1.* FROM VALUES(2) AS t2(col1) LIMIT 1) FROM VALUES(1) AS t1(col1)
+   * ->
+   * Project [scalar-subquery [col1] ...]
+   * }}}
+   *
+   * The resolution strategy is described in [[NameScopeStack.expandStar]].
    */
-  private def resolveStar(unresolvedStar: UnresolvedStar): Seq[NamedExpression] =
-    withPosition(unresolvedStar) {
-      scopes.current.expandStar(unresolvedStar)
+  private def expandStar(star: Star): Seq[NamedExpression] =
+    withPosition(star) {
+      validateStarParentOperator(star)
+      scopes.expandStar(star)
     }
+
+  /**
+   * Expand [[UnresolvedDataFrameStar]] (`df("*")`) into the output of the DataFrame plan node
+   * carrying its plan id, resolved against the current scope's [[PlanIdTargetRegistry]]:
+   *
+   * {{{
+   * val df = spark.range(2).select($"id", ($"id" + 1).as("a"))
+   * df.select(df("*"))
+   * ->
+   * Project [id#0L, a#1L]
+   * }}}
+   *
+   * The expanded attributes are re-resolved by the caller exactly like a regular [[Star]]'s
+   * expansion. Resolution semantics (reachability, ambiguity, missing target) live in
+   * [[PlanIdTargetRegistry.resolveStar]].
+   */
+  private def expandDataFrameStar(
+      unresolvedDataFrameStar: UnresolvedDataFrameStar): Seq[NamedExpression] =
+    withPosition(unresolvedDataFrameStar) {
+      validateStarParentOperator(unresolvedDataFrameStar)
+      scopes.current.planIdTargetRegistry.resolveStar(unresolvedDataFrameStar)
+    }
+
+  /**
+   * Throws an exception if a star (`*` or `df("*")`) is used under an operator which does not allow
+   * it.
+   *
+   * [[UnresolvedHaving]] is a special case, because it is replaced by [[Filter]] during the
+   * analysis. Fixed-point analyzer does not allow `HAVING` with stars, so we block it here
+   * explicitly. `star` is only used to shape the error message; an [[UnresolvedDataFrameStar]] is
+   * reported as a plain `*`.
+   */
+  private def validateStarParentOperator(star: Expression): Unit = {
+    val starForError = ExpressionResolver.asStarForError(star)
+    val currentOperator = traversals.current.parentOperator
+    val isHaving = operatorResolutionContextStack.current.unresolvedPlan match {
+      case Some(_: UnresolvedHaving) => true
+      case _ => false
+    }
+    currentOperator match {
+      case _ if isHaving =>
+        throw QueryCompilationErrors.invalidStarUsageError(
+          prettyName = Utils.getSimpleName(classOf[UnresolvedHaving]),
+          stars = Seq(starForError)
+        )
+      case _: Project | _: Aggregate | _: Filter | _: Unpivot =>
+      case _ =>
+        throw QueryCompilationErrors.invalidStarUsageError(
+          prettyName = currentOperator.nodeName,
+          stars = Seq(starForError)
+        )
+    }
+  }
+
+  /**
+   * Throws an exception if the `expression` contains [[Star]]s in its children,
+   * but it is not allowed to have them.
+   */
+  private def validateStarsInsideExpression(expression: Expression): Unit = expression match {
+    // A JSON constructor handles its own direct stars: a routine owner expands them, the built-in
+    // rejects them.
+    case _: UnresolvedFunction | _: UnresolvedJsonConstructor | _: In | _: CreateArray =>
+    case createNamedStruct: CreateNamedStruct if allowStarInCreateNamedStruct(createNamedStruct) =>
+    case _ if containsStar(expression.children) =>
+      throw QueryCompilationErrors.invalidStarUsageError(
+        prettyName = s"expression `${expression.prettyName}`",
+        stars = expression.children.collect {
+          case child if ExpressionResolver.isStarLike(child) =>
+            ExpressionResolver.asStarForError(child)
+        }
+      )
+    case _ =>
+  }
 
   /**
    * [[UnresolvedAttribute]] resolution relies on [[NameScope]] to lookup the attribute by its
@@ -625,81 +1003,240 @@ class ExpressionResolver(
    *
    * If [[NameTarget.lateralAttributeReference]] is defined, it means that we are resolving an
    * attribute that is a lateral column alias reference. In that case we mark the referenced
-   * attribute as referenced and tag the LCA attribute for further [[Alias]] resolution.
+   * attribute as referenced and tag the LCA attribute for further [[Alias]] resolution. We don't
+   * count LCA attributes for `UNRESOLVED_GROUP_BY_ALL` validation because in the fixed-point
+   * implementation the `ALL` keyword resolution is done before the LCA. For example in the query:
+   * {{{ SELECT COUNT(1) as a, SUM(1) + a GROUP BY ALL; }}}
+   * Aggregate expressions list before `ALL` resolution looks like:
+   * [count(1) as `a`, sum(1) + lateralAliasReference(a) as `sum(1) + lateralAliasReference(a)`]
+   * `lateralAliasReference` node is not an attribute and thus we successfully resolve the grouping
+   * expression.
+   *
+   * If the result of the previous step is [[Grouping]] or [[GroupingID]], we set the
+   * [[ExpressionResolutionContext.hasGroupingAnalyticsExpression]] flag to `true`.
+   *
+   * Check whether the result of the previous step is [[Attribute]] and if so, throw if we are
+   * resolving [[Pivot.aggregates]] and the attribute is not below an [[AggregateExpression]] (see
+   * `checkAggregateExpressionRequiredForPivotError` doc for more details).
    *
    * In case that attribute is resolved as a literal function (i.e. result is [[CurrentDate]]),
    * perform additional resolution on it.
    *
-   * If the attribute is at the top of the project list (which is indicated by
-   * [[ExpressionResolutionContext.isTopOfProjectList]]), we preserve the [[Alias]] or remove it
-   * otherwise.
+   * In case result of the previous step is a recursive data type, we coerce it to stay compatible
+   * with the fixed-point analyzer.
    *
-   * Finally, we remap the expression ID of a top [[Alias]]. It's not necessary to remap the
-   * expression ID of lower expressions, because they already got the appropriate ID from the
-   * current scope output in [[resolveMultipartName]].
+   * If the attribute is at the top of the project list (which is indicated by
+   * [[ExpressionResolutionContext.shouldPreserveAlias]]), we preserve the [[Alias]] and add it to
+   * the current [[NameScope.lcaRegistry]] or remove it otherwise.
    */
-  private def resolveAttribute(unresolvedAttribute: UnresolvedAttribute): Expression =
+  private def resolveAttribute(unresolvedAttribute: UnresolvedAttribute): Expression = {
     withPosition(unresolvedAttribute) {
-      val isLcaEnabled = conf.getConf(SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED)
       val expressionResolutionContext = expressionResolutionContextStack.peek()
 
-      val nameTarget: NameTarget = scopes.resolveMultipartName(
-        multipartName = unresolvedAttribute.nameParts,
-        canLaterallyReferenceColumn = canLaterallyReferenceColumn(isLcaEnabled),
-        canReferenceAggregateExpressionAliases = (
-            expressionResolutionContextStack
-              .peek()
-              .resolvingGroupingExpressions && conf.groupByAliases
-        ),
-        canResolveNameByHiddenOutput = canResolveNameByHiddenOutput
-      )
+      val nameTarget: NameTarget = resolveMultipartNameFromAttribute(unresolvedAttribute)
+
+      if (nameTarget.candidates.isEmpty &&
+          ResolveDefaultColumns.isExplicitDefaultColumn(unresolvedAttribute) &&
+          operatorResolutionContextStack.isResolvingSetVariableSource) {
+        throw new ExplicitlyUnsupportedResolverFeature(ResolutionGap.DefaultReferencesInSetVariable)
+      }
 
       val candidate = nameTarget.pickCandidate(unresolvedAttribute)
 
-      expressionResolutionContext.hasAttributeOutsideOfAggregateExpressions = true
-      if (nameTarget.isOuterReference) {
-        expressionResolutionContext.hasOuterReferences = true
-      } else {
-        expressionResolutionContext.hasLocalReferences = true
+      // An optional reference that resolved to a static NULL does not reference any attribute.
+      if (!OptionalReferences.isNullReference(candidate)) {
+        if (nameTarget.lateralAttributeReference.isEmpty) {
+          expressionResolutionContext.hasAttributeOutsideOfAggregateExpressions = true
+        }
+
+        if (nameTarget.isOuterReference) {
+          expressionResolutionContext.hasOuterReferences = true
+        } else {
+          expressionResolutionContext.hasLocalReferences = true
+        }
       }
 
-      if (isLcaEnabled) {
-        nameTarget.lateralAttributeReference match {
-          case Some(lateralAttributeReference) =>
-            scopes.current.lcaRegistry
-              .markAttributeLaterallyReferenced(lateralAttributeReference)
-            candidate.setTagValue(ExpressionResolver.SINGLE_PASS_IS_LCA, ())
-            expressionResolutionContext.hasLateralColumnAlias = true
-          case None =>
-        }
+      if (traversals.current.lcaEnabled && nameTarget.lateralAttributeReference.isDefined) {
+        checkLateralColumnAliasInWindowExpression(unresolvedAttribute)
+
+        handleLateralColumnAliasReferenceFromNameTarget(
+          lateralAttributeReference = nameTarget.lateralAttributeReference.get,
+          candidate = candidate
+        )
+      }
+
+      candidate match {
+        case _: Grouping | _: GroupingID =>
+          expressionResolutionContextStack.peek().hasGroupingAnalyticsExpression = true
+        case _ =>
       }
 
       tryAddReferencedAttribute(candidate)
 
-      val candidateOrLiteralFunction = candidate match {
-        case currentDate: CurrentDate =>
-          timezoneAwareExpressionResolver.resolve(currentDate)
-        case other => other
-      }
+      checkAggregateExpressionRequiredForPivotError(candidate, expressionResolutionContext)
 
-      val properlyAliasedExpressionTree =
-        if (expressionResolutionContext.isTopOfProjectList && nameTarget.aliasName.isDefined) {
-          Alias(candidateOrLiteralFunction, nameTarget.aliasName.get)()
-        } else {
-          candidateOrLiteralFunction
-        }
+      val processedCandidate = processCandidateFromNameTarget(candidate)
 
-      properlyAliasedExpressionTree match {
-        case alias: Alias =>
-          expressionIdAssigner.mapExpression(alias)
-        case _ =>
-          properlyAliasedExpressionTree
+      if (expressionResolutionContext.shouldPreserveAlias && nameTarget.aliasName.isDefined) {
+        generateAliasForCandidateFromNameTarget(
+          candidate = processedCandidate,
+          nameTarget = nameTarget
+        )
+      } else {
+        processedCandidate
       }
     }
+  }
+
+  /**
+   * A helper function for the [[NameScope.resolveMultipartName]].
+   *
+   * See [[NameScope.resolveMultipartName]] for more details.
+   */
+  private def resolveMultipartNameFromAttribute(
+      unresolvedAttribute: UnresolvedAttribute): NameTarget = {
+    val expressionResolutionContext = expressionResolutionContextStack.peek()
+    val extractValueExtractionKey =
+      expressionResolutionContext.parentContext.flatMap(_.extractValueExtractionKey)
+    val nestedObjectReferredTempVariableNames =
+      nestedObjectRegistry.current.referredTempVariableNames
+    val restrictTempVariableResolutionToReferredNames =
+      nestedObjectReferredTempVariableNames.isDefined
+    val referredTempVariableNames = nestedObjectReferredTempVariableNames.getOrElse(Seq.empty)
+
+    scopes.resolveMultipartName(
+      multipartName = unresolvedAttribute.nameParts,
+      NameResolutionParameters(
+        canLaterallyReferenceColumn = canLaterallyReferenceColumn,
+        canReferenceAggregateExpressionAliases =
+          expressionResolutionContext.resolvingGroupingExpressions &&
+          traversals.current.groupByAliases,
+        canResolveNameByHiddenOutput = canResolveNameByHiddenOutput,
+        canResolveNameByHiddenOutputInSubquery =
+          subqueryRegistry.currentScope.aggregateExpressionsExtractor.isDefined,
+        shouldPreferHiddenOutput = traversals.current.isFilterOnTopOfAggregate,
+        canReferenceAggregatedAccessOnlyAttributes =
+          expressionResolutionContext.resolvingTreeUnderAggregateExpression,
+        restrictTempVariableResolutionToReferredNames =
+          restrictTempVariableResolutionToReferredNames,
+        resolvingExecuteImmediate = false,
+        referredTempVariableNames = referredTempVariableNames,
+        extractValueExtractionKey = extractValueExtractionKey,
+        optionalNamePartIndices = OptionalReferences.optionalNamePartIndices(unresolvedAttribute),
+        resolvingSortOrder = traversals.current.parentOperator.isInstanceOf[Sort],
+        planIdTaggedAttribute = planIdTaggedAttributeFor(unresolvedAttribute)
+      )
+    )
+  }
+
+  /**
+   * Returns `unresolvedAttribute` when it carries [[LogicalPlan.PLAN_ID_TAG]], so
+   * [[NameScopeStack.resolveMultipartName]] resolves it against the [[PlanIdTargetRegistry]] before
+   * normal name resolution; `None` otherwise.
+   */
+  private def planIdTaggedAttributeFor(
+      unresolvedAttribute: UnresolvedAttribute): Option[UnresolvedAttribute] = {
+    if (unresolvedAttribute.containsTag(LogicalPlan.PLAN_ID_TAG)) {
+      Some(unresolvedAttribute)
+    } else {
+      None
+    }
+  }
+
+
+  /**
+   * Throw an exception if we encounter a lateral column alias reference inside a window
+   * expression.
+   */
+  private def checkLateralColumnAliasInWindowExpression(attribute: UnresolvedAttribute): Unit = {
+    if (expressionResolutionContextStack.peek().resolvingWindowExpression.isDefined) {
+      throw QueryCompilationErrors.lateralColumnAliasInWindowUnsupportedError(
+        lcaNameParts = attribute.nameParts,
+        windowExpr = expressionResolutionContextStack.peek().resolvingWindowExpression.get
+      )
+    }
+  }
+
+  /**
+   * Given that the candidate is laterally referencing another expression in the project/aggregate
+   * list, register it in the [[LateralColumnAliasRegistry]], tag it with
+   * [[ResolverTag.SINGLE_PASS_IS_LCA]] and mark current [[ExpressionResolutionContext]] as having
+   * lateral column alias.
+   */
+  private def handleLateralColumnAliasReferenceFromNameTarget(
+      lateralAttributeReference: Attribute,
+      candidate: Expression): Unit = {
+    scopes.current.lcaRegistry
+      .markAttributeLaterallyReferenced(lateralAttributeReference)
+    candidate.setTagValue(ResolverTag.SINGLE_PASS_IS_LCA, ())
+    expressionResolutionContextStack.peek().hasLateralColumnAlias = true
+  }
+
+  /**
+   * Process the candidate expression from the [[NameTarget]] resolution.
+   *
+   * - If the candidate is a timezone-aware literal function ([[CurrentDate]] or [[CurrentTime]]),
+   *   complete the resolution using the [[TimezoneAwareExpressionResolver]] so that the expression
+   *   is fully resolved.
+   * - If the candidate is an [[ExtractValue]], we handle it to ensure that recursive types are
+   *   coerced correctly.
+   */
+  private def processCandidateFromNameTarget(candidate: Expression): Expression = {
+    candidate match {
+      case timezoneAware: TimeZoneAwareExpression if isCurrentDateTimeFunction(timezoneAware) =>
+        timezoneAwareExpressionResolver.resolve(timezoneAware)
+      case extractValue: ExtractValue =>
+        extractValueResolver.handleResolvedExtractValue(extractValue)
+      case other =>
+        other
+    }
+  }
+
+  private def isCurrentDateTimeFunction(expression: Expression): Boolean = expression match {
+    case _: CurrentDate | _: CurrentTime => true
+    case _ => false
+  }
+
+  /**
+   * Generate an [[Alias]] for the candidate expression from the [[NameTarget]]. This is
+   * necessary because the candidate expression is not always an [[Attribute]] and this needs to
+   * be aliased if it's at the top of the project/aggregate list.
+   */
+  private def generateAliasForCandidateFromNameTarget(
+      candidate: Expression,
+      nameTarget: NameTarget): Alias = {
+    def generateAlias(): Alias = {
+      val alias = OptionalReferences.markImplicitAlias(
+        autoGeneratedAliasProvider.newAlias(child = candidate, name = nameTarget.aliasName)
+      )
+      scopes.current.registerAlias(alias)
+      alias
+    }
+    if (OptionalReferences.isNullReference(candidate)) {
+      // The alias of an optional reference that is not found is not a lateral column alias.
+      generateAlias()
+    } else {
+      scopes.current.lcaRegistry.withNewLcaScope()(generateAlias())
+    }
+  }
+
+  private def isHavingContext(): Boolean = {
+    operatorResolutionContextStack.current.unresolvedPlan match {
+      case Some(_: UnresolvedHaving) => true
+      case _ => false
+    }
+  }
+
+  private def isSortOnTopOfAggregate(parentOperator: LogicalPlan): Boolean = {
+    parentOperator match {
+      case _: Sort if queryBlockScopes.current.getBaseAggregate.isDefined => true
+      case _ => false
+    }
+  }
 
   private def canResolveNameByHiddenOutput = traversals.current.parentOperator match {
-    case operator @ (_: Filter | _: Sort) => true
-    case other => false
+    case _: Filter | _: Sort | _: RepartitionByExpression => true
+    case _ => false
   }
 
   /**
@@ -730,18 +1267,18 @@ class ExpressionResolver(
   private def handleResolvedAttributeReference(attributeReference: AttributeReference) = {
     val expressionResolutionContext = expressionResolutionContextStack.peek()
 
-    expressionResolutionContext.hasAttributeOutsideOfAggregateExpressions = true
-
-    val strippedAttributeReference = tryStripAmbiguousSelfJoinMetadata(attributeReference)
+    if (!scopes.current.lcaRegistry.isAttributeLaterallyReferenced(attributeReference)) {
+      expressionResolutionContext.hasAttributeOutsideOfAggregateExpressions = true
+    }
 
     val resultAttribute = if (!inOuterReferenceSubtree) {
       expressionResolutionContext.hasLocalReferences = true
 
-      expressionIdAssigner.mapExpression(strippedAttributeReference)
+      expressionIdAssigner.mapExpression(attributeReference)
     } else {
       expressionResolutionContext.hasOuterReferences = true
 
-      expressionIdAssigner.mapOuterReference(strippedAttributeReference)
+      expressionIdAssigner.mapOuterReference(attributeReference)
     }
 
     val existingAttributeWithId = scopes.current.getAttributeById(resultAttribute.exprId)
@@ -771,14 +1308,19 @@ class ExpressionResolver(
     }
   }
 
-  /**
-   * [[Literal]] resolution doesn't require any specific resolution logic at this point.
-   */
-  private def resolveLiteral(literal: Literal): Expression = literal
+  private def resolveLiteral(literal: Literal): Expression = {
+    traversals.current.defaultCollation match {
+      case Some(defaultCollation) =>
+        DefaultCollationTypeCoercion(literal, defaultCollation)
+      case None =>
+        literal
+    }
+  }
 
   /**
-   * Resolve [[Predicate]] expression using [[PredicateResolver]]. Subquery expressions are a
-   * special case and require special resolution logic.
+   * [[SubqueryExpression]]s are special case of [[Predicate]] and require special resolution logic.
+   * [[In]] is a special case because it can contain [[Star]] expressions (e.g., `col IN (*)`).
+   * Otherwise, default to generic resolution with type coercion.
    */
   private def resolvePredicate(unresolvedPredicate: Predicate): Expression = {
     unresolvedPredicate match {
@@ -786,9 +1328,90 @@ class ExpressionResolver(
         subqueryExpressionResolver.resolveInSubquery(unresolvedInSubquery)
       case unresolvedExists: Exists =>
         subqueryExpressionResolver.resolveExists(unresolvedExists)
+      case in: In if containsStar(in.list) =>
+        val inWithExpandedStars = in.copy(
+          list = expandStarExpressions(in.list)
+        )
+        resolveExpressionGenericallyWithTypeCoercion(inWithExpandedStars)
       case _ =>
-        predicateResolver.resolve(unresolvedPredicate)
+        resolveExpressionGenericallyWithTypeCoercion(unresolvedPredicate)
     }
+  }
+
+  /**
+   * Resolves [[CreateNamedStruct]]. Before resolution, we need to set
+   * `resolvingCreateNamedStruct` to `true` in order to prevent alias collapsing in
+   * [[AliasResolver]]. This is necessary because we can't collapse aliases inside
+   * [[CreateNamedStruct]] before the name of [[UnresolvedAlias]], that is above this
+   * [[CreateNamedStruct]], is resolved.
+   *
+   * Group children in pairs (name, value) and:
+   *  - if it is (NamePlaceholder, Star), expand the [[Star]] and use [[CreateStruct]] to unpack
+   *    children. This is done in order to stay compatible with fixed-point analyzer.
+   *  - [[Star]] is not supported in other cases and should be filtered out by
+   *    [[validateStarsInsideExpression]].
+   *  - for all other cases, resolve children generically.
+   */
+  private def resolveCreateNamedStruct(createNamedStruct: CreateNamedStruct): Expression = {
+    expressionResolutionContextStack.peek().resolvingCreateNamedStruct = true
+
+    val resolvedChildren = createNamedStruct.children
+      .grouped(2)
+      .flatMap {
+        case Seq(NamePlaceholder, star: Star) =>
+          val expandedChildren = CreateStruct(expandStar(star)).children
+          resolveExpandedCreateNamedStructChildren(expandedChildren)
+        case Seq(NamePlaceholder, unresolvedDataFrameStar: UnresolvedDataFrameStar) =>
+          val expandedChildren =
+            CreateStruct(expandDataFrameStar(unresolvedDataFrameStar)).children
+          resolveExpandedCreateNamedStructChildren(expandedChildren)
+        case Seq(name, value) =>
+          Seq(resolve(name), resolve(value))
+      }
+      .toSeq
+
+    expressionResolutionContextStack.peek().resolvingCreateNamedStruct = false
+
+    CreateNamedStruct(resolvedChildren)
+  }
+
+  private def resolveUnresolvedJsonConstructor(
+      unresolvedJsonConstructor: UnresolvedJsonConstructor): Expression = {
+    val name = unresolvedJsonConstructor.prettyName
+    if (functionResolution.routesJsonConstructorToFunction(unresolvedJsonConstructor)) {
+      functionResolver.resolve(unresolvedJsonConstructor.toUnresolvedFunction)
+    } else {
+      val directStars = unresolvedJsonConstructor.arguments.collect { case s: Star => s }
+      if (directStars.nonEmpty) {
+        throw QueryCompilationErrors.invalidStarUsageError(s"expression `$name`", directStars)
+      }
+      val resolvedJsonConstructor = withResolvedChildren(unresolvedJsonConstructor, resolve _)
+        .asInstanceOf[UnresolvedJsonConstructor]
+      coerceExpressionTypes(
+        expression = TimezoneAwareExpressionResolver.resolveTimezone(
+          resolvedJsonConstructor.toBuiltin,
+          traversals.current.sessionLocalTimeZone),
+        expressionTreeTraversal = traversals.current)
+    }
+  }
+
+  /**
+   * Resolves the children of a star expanded inside [[CreateNamedStruct]].
+   * Must run while `resolvingCreateNamedStruct` is set, so nested aliases are not collapsed.
+   */
+  private def resolveExpandedCreateNamedStructChildren(
+      expandedChildren: Seq[Expression]): Seq[Expression] =
+    expandedChildren.map(resolve)
+
+  /**
+   * Resolves [[CreateArray]] with [[Star]] children by expanding the stars and then resolving
+   * generically with type coercion.
+   */
+  private def resolveCreateArray(createArray: CreateArray): Expression = {
+    val createArrayWithExpandedStars = createArray.copy(
+      children = expandStarExpressions(createArray.children)
+    )
+    resolveExpressionGenericallyWithTypeCoercion(createArrayWithExpandedStars)
   }
 
   /**
@@ -889,6 +1512,124 @@ class ExpressionResolver(
     )
   }
 
+  /**
+   * Resolves a [[With]], which comes from the replacement of a [[RuntimeReplaceable]] such as
+   * [[NullIf]] or [[Between]]. Its [[CommonExpressionRef]]s are tagged with the collation context
+   * of their definitions before the child is resolved, because type coercion of the child (e.g.
+   * `EqualTo(ref, 'a')`) runs bottom-up and would otherwise not know the collation strength of
+   * the refs. The fixed-point Analyzer does the same in [[CollationTypeCasts]]. The definitions
+   * are already resolved here, because the [[RuntimeReplaceable]] builds the [[With]] from
+   * function arguments that [[FunctionResolver]] resolves first.
+   */
+  private def resolveWith(withExpression: With): Expression = {
+    CollationTypeCoercion.preTagCommonExpressionRefs(withExpression)
+    resolveExpressionGenericallyWithTypeCoercion(withExpression)
+  }
+
+  /**
+   * Resolves [[UnresolvedNamedLambdaVariable]] by looking up the variable name in the current
+   * scope's lambda variable map. If the variable is found, it is resolved to the corresponding
+   * [[NamedExpression]]. If nested fields are present, they are extracted using [[ExtractValue]].
+   * If the variable is not found in the lambda variable map, it falls back to resolving it as an
+   * [[UnresolvedAttribute]].
+   *
+   * Note: The parser creates [[UnresolvedNamedLambdaVariable]] for every name inside the lambda
+   * body instead of creating [[UnresolvedAttribute]] in the first place. This special node type
+   * allows the resolver to distinguish between lambda parameters and external references, enabling
+   * the analyzer to resolve [[UnresolvedNamedLambdaVariable]] as lambda arguments first before
+   * falling back to attribute resolution.
+   *
+   * In case of the following query:
+   *
+   * {{{
+   *   SELECT filter(array('a'), x -> x = y) FROM VALUES('a', 'b') t(x, y);
+   * }}}
+   *
+   * The `x` in the function body is resolved from the lambda variable map. The `y` is resolved
+   * from the underlying table `t` since it is not present in the argument list of the above
+   * [[LambdaFunction]]. Thus, the following plan would look like:
+   *
+   * {{{
+   *   Project [filter(array(a), lambdafunction((lambda x#2 = y#1), lambda x#2, false)) AS ...]
+   *   +- SubqueryAlias t
+   *    +- LocalRelation [x#0, y#1]
+   * }}}
+   */
+  private def resolveUnresolvedNamedLambdaVariable(
+      unresolvedNamedLambdaVariable: UnresolvedNamedLambdaVariable): Expression = {
+    val name = unresolvedNamedLambdaVariable.nameParts.head
+    val nestedFields = unresolvedNamedLambdaVariable.nameParts.tail
+
+    expressionResolutionContextStack
+      .peek()
+      .lambdaVariableMap
+      .flatMap(_.get(name)) match {
+      case Some(lambda) if !nestedFields.isEmpty =>
+        nestedFields.foldLeft(lambda: Expression) { (expr, fieldName) =>
+          ExtractValue(expr, Literal(fieldName), conf.resolver)
+        }
+      case Some(lambda) => lambda
+      case None =>
+        resolveAttribute(UnresolvedAttribute(unresolvedNamedLambdaVariable.nameParts))
+    }
+  }
+
+  /**
+   * [[NamedLambdaVariable]] doesn't need any specific resolution. We just need to map it using
+   * [[ExpressionIdAssigner]].
+   */
+  private def resolveNamedLambdaVariable(namedLambdaVariable: NamedLambdaVariable): Expression = {
+    expressionIdAssigner.mapExpression(namedLambdaVariable)
+  }
+
+  /**
+   * Resolves [[UnresolvedPipeAggregateOrdinal]] by looking up the corresponding attribute in the
+   * current scope's output using the one-based ordinal. This handles the case where the user
+   * applied the SQL pipe aggregate operator ("|> AGGREGATE") and used ordinals in its GROUP BY
+   * clause.
+   */
+  private def resolveUnresolvedPipeAggregateOrdinal(
+      unresolvedPipeAggregateOrdinal: UnresolvedPipeAggregateOrdinal): Attribute = {
+    withPosition(unresolvedPipeAggregateOrdinal) {
+      val ordinal = unresolvedPipeAggregateOrdinal.ordinal
+      if (ordinal > 0 && ordinal <= scopes.current.output.size) {
+        scopes.current.output(ordinal - 1)
+      } else {
+        throw QueryCompilationErrors.groupByPositionRangeError(
+          ordinal,
+          scopes.current.output.size
+        )
+      }
+    }
+  }
+
+  /**
+   * Resolve [[NamedParameter]] by looking up its name in the `parameterNamesToValues` map from
+   * the current operator resolution context. If the name is found in the map, replace the
+   * [[NamedParameter]] with the corresponding expression. Otherwise, throw `UNBOUND_SQL_PARAMETER`.
+   */
+  private def resolveNamedParameter(namedParameter: NamedParameter): Expression = {
+    operatorResolutionContextStack.current.parameterNamesToValues match {
+      case Some(map) =>
+        map.get(namedParameter.name) match {
+          case expression: Expression => expression
+          case null => throwUnboundSqlParameter(namedParameter)
+        }
+      case None => throwUnboundSqlParameter(namedParameter)
+    }
+  }
+
+  /**
+   * Resolves [[PipeExpression]] by resolving its child expression and then delegating to
+   * [[ValidateAndStripPipeExpressions.validateAndStripPipeExpression]] to validate the aggregate
+   * constraints and strip the [[PipeExpression]] wrapper.
+   */
+  private def resolvePipeExpression(pipeExpression: PipeExpression): Expression = {
+    val resolvedChild = resolve(pipeExpression.child)
+
+    ValidateAndStripPipeExpressions.validateAndStripPipeExpression(pipeExpression, resolvedChild)
+  }
+
   private def pushResolutionContext(): Unit = {
     val parentContext = expressionResolutionContextStack.peek()
     expressionResolutionContextStack.push(ExpressionResolutionContext.createChild(parentContext))
@@ -899,25 +1640,49 @@ class ExpressionResolver(
     expressionResolutionContextStack.peek().mergeChild(childContext)
   }
 
-  private def tryAddReferencedAttribute(expression: Expression) = expression match {
-    case attribute: Attribute =>
-      traversals.current.referencedAttributes.put(attribute.exprId, attribute)
-    case extractValue: ExtractValue =>
-      extractValue.foreach {
-        case attribute: Attribute =>
-          traversals.current.referencedAttributes.put(attribute.exprId, attribute)
-        case _ =>
-      }
-    case _ =>
+  /**
+   * Records the attribute in [[ExpressionTreeTraversal.referencedAttributes]], and additionally
+   * in [[OperatorResolutionContext.referencedMetadataColumns]] if it is a metadata column present
+   * in [[NameScope.hiddenOutput]]. Both maps are keyed by [[ExprId]] and a later reference to
+   * the same [[ExprId]] replaces the recorded instance, so the last one is kept. For metadata
+   * columns this matters: [[InsertsMetadataColumns]] inserts `referencedMetadataColumns.values()`
+   * into the child, so the kept instance (with its qualifier and other decorations) is the one
+   * that appears in the plan. [[NameScope.resolveMissingAttributesByHiddenOutput]] only tests key
+   * membership of `referencedAttributes` and inserts the instance from hidden output.
+   */
+  private def addReferencedAttribute(attribute: Attribute): Unit = {
+    traversals.current.referencedAttributes.put(attribute.exprId, attribute)
+    if (attribute.isMetadataCol &&
+      scopes.current.getHiddenAttributeById(attribute.exprId).isDefined) {
+      operatorResolutionContextStack.current.referencedMetadataColumns.put(
+        attribute.exprId, attribute
+      )
+    }
   }
 
   /**
-   * Returns true if LateralColumnAlias resolution is enabled, current operator is not created
-   * because of a generated column and current expression is a grouping one (grouping expressions)
-   * can't reference an LCA.
+   * Throws an error if we are resolving [[Pivot.aggregates]] and the `expression` is an
+   * [[Attribute]] that is not under an [[AggregateExpression]] (Pandas UDF are also not supported,
+   * see [[AggregateExpressionResolver.validateResolvedAggregateExpression]]).
    */
-  private def canLaterallyReferenceColumn(isLcaEnabled: Boolean): Boolean = {
-    isLcaEnabled &&
+  private def checkAggregateExpressionRequiredForPivotError(
+      expression: Expression,
+      expressionResolutionContext: ExpressionResolutionContext): Unit = {
+    expression match {
+      case _: Attribute
+          if expressionResolutionContext.resolvingPivotAggregates &&
+          !expressionResolutionContext.resolvingTreeUnderAggregateExpression =>
+        throw QueryCompilationErrors.aggregateExpressionRequiredForPivotError(expression.sql)
+      case _ =>
+    }
+  }
+
+  /**
+   * Returns true if LateralColumnAlias resolution is enabled and current expression is not a
+   * grouping one (grouping expressions can't reference an LCA).
+   */
+  private def canLaterallyReferenceColumn: Boolean = {
+    traversals.current.lcaEnabled &&
     !expressionResolutionContextStack.peek().resolvingGroupingExpressions
   }
 
@@ -933,27 +1698,9 @@ class ExpressionResolver(
     resolvedExpression match {
       case aggregateExpression: AggregateExpression =>
         aggregateExpression.aggregateFunction.copyTagsFrom(unresolvedExpression)
-      case other =>
+      case _ =>
     }
     resolvedExpression.copyTagsFrom(unresolvedExpression)
-  }
-
-  /**
-   * [[DetectAmbiguousSelfJoin]] rule in the fixed-point Analyzer detects ambiguous references in
-   * self-joins based on special metadata added by [[Dataset]] code (see SPARK-27547). Just strip
-   * this for now since we don't support joins yet.
-   */
-  private def tryStripAmbiguousSelfJoinMetadata(attributeReference: AttributeReference) = {
-    val metadata = attributeReference.metadata
-    if (ExpressionResolver.AMBIGUOUS_SELF_JOIN_METADATA.exists(metadata.contains(_))) {
-      val metadataBuilder = new MetadataBuilder().withMetadata(metadata)
-      for (metadataKey <- ExpressionResolver.AMBIGUOUS_SELF_JOIN_METADATA) {
-        metadataBuilder.remove(metadataKey)
-      }
-      attributeReference.withMetadata(metadataBuilder.build())
-    } else {
-      attributeReference
-    }
   }
 
   /**
@@ -970,27 +1717,35 @@ class ExpressionResolver(
    */
   private def resolveExpressionGenericallyWithTypeCoercion(expression: Expression): Expression = {
     val expressionWithResolvedChildren = withResolvedChildren(expression, resolve _)
-    typeCoercionResolver.resolve(expressionWithResolvedChildren)
+    coerceExpressionTypes(
+      expression = expressionWithResolvedChildren,
+      expressionTreeTraversal = traversals.current
+    )
   }
 
   /**
-   * Resolves [[Expression]] by calling [[timezoneAwareExpressionResolver]] to resolve
-   * expression's children and apply timezone if needed. Applies generic type coercion
-   * rules to the result.
+   * Resolves [[Expression]] by calling [[TimezoneAwareExpressionResolver]] to resolve expression's
+   * children and apply timezone if needed. [[TimezoneAwareExpressionResolver]] will type coerce
+   * the result if needed.
    */
   private def resolveExpressionGenericallyWithTimezoneWithTypeCoercion(
-      timezoneAwareExpression: TimeZoneAwareExpression): Expression = {
-    val expressionWithTimezone = timezoneAwareExpressionResolver.resolve(timezoneAwareExpression)
-    typeCoercionResolver.resolve(expressionWithTimezone)
-  }
+      timezoneAwareExpression: TimeZoneAwareExpression): Expression =
+    timezoneAwareExpressionResolver.resolve(timezoneAwareExpression)
 
+  /**
+   * Validates that a resolved expression has correct input data types and is fully resolved.
+   */
   private def validateResolvedExpressionGenerically(resolvedExpression: Expression): Unit = {
     if (resolvedExpression.checkInputDataTypes().isFailure) {
       TypeCoercionValidation.failOnTypeCheckResult(resolvedExpression)
     }
 
-    if (!resolvedExpression.resolved) {
-      throwSinglePassFailedToResolveExpression(resolvedExpression)
+    resolvedExpression match {
+      case runtimeReplaceable: RuntimeReplaceable if !runtimeReplaceable.replacement.resolved =>
+        throwFailedToResolveRuntimeReplaceableExpression(runtimeReplaceable)
+      case expression if !expression.resolved =>
+        throwSinglePassFailedToResolveExpression(resolvedExpression)
+      case _ =>
     }
 
     validateExpressionUnderSupportedOperator(resolvedExpression)
@@ -1028,10 +1783,54 @@ class ExpressionResolver(
       context = expression.origin.getQueryContext,
       summary = expression.origin.context.summary()
     )
+
+  private def throwFailedToResolveRuntimeReplaceableExpression(
+      runtimeReplaceable: RuntimeReplaceable) = {
+    throw SparkException.internalError(
+      s"Cannot resolve the runtime replaceable expression ${toSQLExpr(runtimeReplaceable)}. " +
+      s"The replacement is unresolved: ${toSQLExpr(runtimeReplaceable.replacement)}."
+    )
+  }
+
+  private def throwUnboundSqlParameter(parameter: Parameter) = {
+    parameter.failAnalysis(
+      errorClass = "UNBOUND_SQL_PARAMETER",
+      messageParameters = Map("name" -> parameter.name)
+    )
+  }
+
+  /**
+   * Allow [[Star]] in [[CreateNamedStruct]] only when it's name is [[NamePlaceholder]]. For now,
+   * we prevent other [[Star]] cases in order to not accidentally expose an unsupported case when
+   * experimental feature flag for [[NamePlaceholder]] is enabled.
+   */
+  private def allowStarInCreateNamedStruct(createNamedStruct: CreateNamedStruct) = {
+    createNamedStruct.children.grouped(2).forall {
+      case Seq(NamePlaceholder, value) if ExpressionResolver.isStarLike(value) => true
+      case Seq(_, value) if ExpressionResolver.isStarLike(value) => false
+      case _ => true
+    }
+  }
+
+  private def containsStar(expressions: Seq[Expression]): Boolean =
+    expressions.exists(ExpressionResolver.isStarLike)
+
 }
 
 object ExpressionResolver {
-  private val AMBIGUOUS_SELF_JOIN_METADATA = Seq("__dataset_id", "__col_position")
-  val SINGLE_PASS_SUBTREE_BOUNDARY = TreeNodeTag[Unit]("single_pass_subtree_boundary")
-  val SINGLE_PASS_IS_LCA = TreeNodeTag[Unit]("single_pass_is_lca")
+
+  /** Whether `expression` is a star (`*`) or a DataFrame star (`df("*")`). */
+  def isStarLike(expression: Expression): Boolean = expression match {
+    case _: Star | _: UnresolvedDataFrameStar => true
+    case _ => false
+  }
+
+  /**
+   * The [[Star]] representing `expression` in an invalid-usage error message; a
+   * [[UnresolvedDataFrameStar]] is reported as a plain `*`.
+   */
+  def asStarForError(expression: Expression): Star = expression match {
+    case star: Star => star
+    case _ => UnresolvedStar(None)
+  }
 }

@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Table-valued Functions (TVF)
-displayTitle: Table-valued Functions (TVF)
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -172,5 +171,5 @@ SELECT * FROM test, LATERAL explode (ARRAY(3,4)) AS c2;
 ### Related Statements
 
 * [SELECT](sql-ref-syntax-qry-select.html)
-* [LATERAL](sql-ref-syntax-qry-select-lateral-subquery.md)
+* [LATERAL](sql-ref-syntax-qry-select-lateral-subquery.html)
 * [LATERAL VIEW Clause](sql-ref-syntax-qry-select-lateral-view.html)

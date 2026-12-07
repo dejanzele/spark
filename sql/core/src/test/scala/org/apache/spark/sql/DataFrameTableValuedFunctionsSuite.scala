@@ -18,9 +18,10 @@
 package org.apache.spark.sql
 
 import org.apache.spark.sql.functions._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
-class DataFrameTableValuedFunctionsSuite extends QueryTest with SharedSparkSession {
+class DataFrameTableValuedFunctionsSuite extends SharedSparkSession {
   import testImplicits._
 
   test("explode") {
@@ -229,6 +230,7 @@ class DataFrameTableValuedFunctionsSuite extends QueryTest with SharedSparkSessi
       spark.tvf.json_tuple(lit("""{"a":1,"b":2}""")).collect()
     }
     assert(ex.errorClass.get == "WRONG_NUM_ARGS.WITHOUT_SUGGESTION")
+    assert(ex.getSqlState == "42605")
     assert(ex.messageParameters("functionName") == "`json_tuple`")
   }
 
@@ -524,6 +526,47 @@ class DataFrameTableValuedFunctionsSuite extends QueryTest with SharedSparkSessi
         ).select($"t1.id", $"t.*"),
         sql("SELECT t1.id, t.* FROM variant_table AS t1, LATERAL variant_explode_outer(v) AS t")
       )
+    }
+  }
+
+  test("variant_explode - recursive") {
+    val nested = parse_json(lit("""{"a": [1, {"b": 2}]}"""))
+    val actual = spark.tvf.variant_explode(nested, recursive = true)
+    val expected = spark.sql(
+      """SELECT * FROM variant_explode(parse_json('{"a": [1, {"b": 2}]}'), true)""")
+    checkAnswer(actual, expected)
+
+    val nonRecursive = spark.tvf.variant_explode(nested, recursive = false)
+    assert(nonRecursive.schema.fieldNames.toSeq == Seq("pos", "key", "value"))
+    checkAnswer(nonRecursive, spark.tvf.variant_explode(nested))
+  }
+
+  test("variant_explode_outer - recursive") {
+    val actual = spark.tvf.variant_explode_outer(parse_json(lit("[]")), recursive = true)
+    val expected = spark.sql(
+      "SELECT * FROM variant_explode_outer(parse_json('[]'), true)")
+    checkAnswer(actual, expected)
+
+    val nested = parse_json(lit("""{"a": [1, {"b": 2}]}"""))
+    val nonRecursive = spark.tvf.variant_explode_outer(nested, recursive = false)
+    assert(nonRecursive.schema.fieldNames.toSeq == Seq("pos", "key", "value"))
+    checkAnswer(nonRecursive, spark.tvf.variant_explode_outer(nested))
+  }
+
+  test("explode with udf") {
+    Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegenMode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode)  {
+        sql("""create or replace temporary function spark_func (params array<struct<x int, y int>>)
+            | returns STRUCT<a: int, b: int> LANGUAGE SQL
+            | return (select ns from (
+            | SELECT try_divide(SUM(item.x * item.y), SUM(item.x * item.x)) AS beta1,
+            | NAMED_STRUCT('a', beta1,'b', beta1) ns
+            | FROM (SELECT params) LATERAL VIEW EXPLODE(params) AS item LIMIT 1));""".stripMargin)
+        val expected = Seq(Row(Row(1, 1)))
+        val actual =
+          sql("""select spark_func(collect_list(NAMED_STRUCT('x', 1, 'y', 1))) as result;""")
+        checkAnswer(actual, expected)
+      }
     }
   }
 }

@@ -15,12 +15,6 @@
  * limitations under the License.
  */
 
-addSbtPlugin("software.purpledragon" % "sbt-checkstyle-plugin" % "4.0.1")
-
-// If you are changing the dependency setting for checkstyle plugin,
-// please check pom.xml in the root of the source tree too.
-libraryDependencies += "com.puppycrawl.tools" % "checkstyle" % "10.21.2"
-
 addSbtPlugin("com.eed3si9n" % "sbt-assembly" % "2.3.1")
 
 addSbtPlugin("com.github.sbt" % "sbt-eclipse" % "6.2.0")
@@ -33,14 +27,18 @@ addSbtPlugin("com.github.sbt" % "sbt-unidoc" % "0.5.0")
 
 addSbtPlugin("io.spray" % "sbt-revolver" % "0.10.0")
 
-libraryDependencies += "org.ow2.asm"  % "asm" % "9.8"
+libraryDependencies += "org.ow2.asm"  % "asm" % "9.10.1"
 
-libraryDependencies += "org.ow2.asm"  % "asm-commons" % "9.8"
+libraryDependencies += "org.ow2.asm"  % "asm-commons" % "9.10.1"
 
 addSbtPlugin("com.simplytyped" % "sbt-antlr4" % "0.8.3")
 
-addSbtPlugin("com.github.sbt" % "sbt-pom-reader" % "2.4.0")
+addSbtPlugin("com.github.sbt" % "sbt-pom-reader" % "2.5.0")
 
-addSbtPlugin("com.github.sbt.junit" % "sbt-jupiter-interface" % "0.14.0")
+addSbtPlugin("com.github.sbt.junit" % "sbt-jupiter-interface" % "0.17.0")
 
 addSbtPlugin("com.thesamet" % "sbt-protoc" % "1.0.7")
+
+addSbtPlugin("com.here.platform" % "sbt-bom" % "1.0.29")
+
+addSbtPlugin("ch.epfl.scala" % "sbt-bloop" % "2.0.17")

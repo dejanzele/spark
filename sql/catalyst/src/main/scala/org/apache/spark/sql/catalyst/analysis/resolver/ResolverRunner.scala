@@ -18,64 +18,116 @@
 package org.apache.spark.sql.catalyst.analysis.resolver
 
 import org.apache.spark.sql.catalyst.{QueryPlanningTracker, SQLConfHelper}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, CleanupAliases}
+import org.apache.spark.sql.catalyst.analysis.{
+  AnalysisContext,
+  MaterializedCTECheck,
+  NanosTimestampSubtractionCheck,
+  OptionalReferences
+}
 import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
-import org.apache.spark.sql.catalyst.rules.Rule
+import org.apache.spark.sql.catalyst.trees.TreeNodeTag
 import org.apache.spark.sql.internal.SQLConf
 
 /**
  * Wrapper class for [[Resolver]] and single-pass resolution. This class encapsulates single-pass
- * resolution, rewriting and validation of resolved plan. The plan rewrite is necessary in order to
- * either fully resolve the plan or stay compatible with the fixed-point analyzer.
+ * resolution, rewriting and validation of resolved plan.
  */
 class ResolverRunner(
     resolver: Resolver,
-    extendedResolutionChecks: Seq[LogicalPlan => Unit] = Seq.empty
+    extendedResolutionChecks: Seq[LogicalPlan => Unit] = Seq.empty,
+    validatorExtensions: Seq[ResolutionValidatorExtension] = Seq.empty
 ) extends ResolverMetricTracker
     with SQLConfHelper {
 
   /**
-   * Sequence of post-resolution rules that should be applied on the result of single-pass
-   * resolution.
+   * Resolution checks that should only run in single-pass mode.
+   * These checks are not part of the legacy analyzer's `extendedResolutionChecks`.
    */
-  private val planRewriteRules: Seq[Rule[LogicalPlan]] = Seq(
-    PruneMetadataColumns,
-    CleanupAliases
+  private val singlePassOnlyResolutionChecks: Seq[LogicalPlan => Unit] = Seq(
+    NonDeterministicExpressionCheck,
+    MaterializedCTECheck,
+    NanosTimestampSubtractionCheck
   )
 
   /**
-   * `planRewriter` is used to rewrite the plan and the subqueries inside by applying
-   * `planRewriteRules`.
+   * `resolutionCheckRunner` is used to run `extendedResolutionChecks` and
+   * `singlePassOnlyResolutionChecks` on the resolved plan.
    */
-  private val planRewriter = new PlanRewriter(planRewriteRules)
+  private val resolutionCheckRunner =
+    new ResolutionCheckRunner(extendedResolutionChecks ++ singlePassOnlyResolutionChecks)
 
   /**
-   * Entry point for the resolver. This method performs following 4 steps:
-   *  - Resolves the plan in a bottom-up using [[Resolver]], single-pass manner.
-   *  - Rewrites the plan using rules configured in the [[planRewriter]].
-   *  - Validates the final result internally using [[ResolutionValidator]].
-   *  - Validates the final result using [[extendedResolutionChecks]].
+   * Main entry point into the single-pass resolution process. This method handles all the steps
+   * of single-pass resolution, as described in [[runResolution]].
    */
   def resolve(
       plan: LogicalPlan,
-      analyzerBridgeState: Option[AnalyzerBridgeState] = None,
-      tracker: QueryPlanningTracker = new QueryPlanningTracker): LogicalPlan =
-    recordMetrics(tracker) {
-      AnalysisContext.withNewAnalysisContext {
-        val resolvedPlan = resolver.lookupMetadataAndResolve(plan, analyzerBridgeState)
+      analyzerBridgeState: Option[AnalyzerBridgeState],
+      tracker: QueryPlanningTracker
+  ): LogicalPlan = {
+    withResolutionScope(tracker) {
+      runResolution(plan, analyzerBridgeState)
+    }
+  }
 
-        val rewrittenPlan = planRewriter.rewriteWithSubqueries(resolvedPlan)
-
-        if (conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_VALIDATION_ENABLED)) {
-          val validator = new ResolutionValidator
-          validator.validatePlan(rewrittenPlan)
+  /** Runs `body` in a fresh analysis context, recording top-level metrics and total latency. */
+  private def withResolutionScope[Result](
+      tracker: QueryPlanningTracker)(body: => Result): Result = {
+    recordTopLevelMetrics(tracker) {
+      recordProfileAndLatency("resolve", "SINGLE_PASS_ANALYZER_TOTAL_LATENCY") {
+        AnalysisContext.withNewAnalysisContext {
+          body
         }
-
-        for (rule <- extendedResolutionChecks) {
-          rule(rewrittenPlan)
-        }
-
-        rewrittenPlan
       }
     }
+  }
+
+  /**
+   * Performs the plan analysis:
+   *  - Resolves the plan in a bottom-up using [[Resolver]], single-pass manner.
+   *  - Validates the final result internally using [[ResolutionValidator]].
+   *  - Validates the final result using [[extendedResolutionChecks]].
+   *  - Marks the plan with [[SINGLE_PASS_ANALYSIS_MARKER]] tag if requested.
+   *  - Sets the plan as analyzed to stay compatible with fixed-point Analyzer - some rules would
+   *    not expect to traverse the plan twice given that we are performing an iterative analysis of
+   *    classic DataFrames with a fallback to fixed-point.
+   */
+  private def runResolution(
+      plan: LogicalPlan,
+      analyzerBridgeState: Option[AnalyzerBridgeState]): LogicalPlan = {
+    val resolvedPlan = resolver.lookupMetadataAndResolve(plan, analyzerBridgeState)
+    OptionalReferences.markResolvedNullReference(plan, resolvedPlan)
+
+    runValidator(resolvedPlan)
+
+    resolutionCheckRunner.runWithSubqueries(resolvedPlan)
+
+    markPlan(resolvedPlan)
+
+    resolvedPlan.setAnalyzed()
+
+    resolvedPlan
+  }
+
+  private def runValidator(plan: LogicalPlan): Unit = {
+    if (conf.getConf(SQLConf.ANALYZER_SINGLE_PASS_RESOLVER_VALIDATION_ENABLED)) {
+      recordProfileAndLatency("runValidator", "SINGLE_PASS_ANALYZER_VALIDATOR_LATENCY") {
+        val validator = new ResolutionValidator(validatorExtensions)
+        validator.validatePlan(plan)
+      }
+    }
+  }
+
+  private def markPlan(plan: LogicalPlan): Unit = {
+    plan.setTagValue(ResolverRunner.SINGLE_PASS_ANALYSIS_MARKER, true)
+  }
+}
+
+object ResolverRunner {
+
+  /**
+   * This tag is put on the fully resolved plan by the single-pass Analyzer to validate the
+   * single-pass resolution fact in unit tests.
+   */
+  val SINGLE_PASS_ANALYSIS_MARKER = TreeNodeTag[Boolean]("single_pass_analysis_marker")
 }

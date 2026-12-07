@@ -16,37 +16,37 @@
  */
 package org.apache.spark.deploy.k8s
 
-import java.io.{File, IOException}
+import java.io.File
 import java.net.URI
 import java.security.SecureRandom
-import java.util.{Collections, UUID}
+import java.util.{Collections, HexFormat, UUID}
 
 import scala.jdk.CollectionConverters._
 
 import io.fabric8.kubernetes.api.model.{Container, ContainerBuilder, ContainerStateRunning, ContainerStateTerminated, ContainerStateWaiting, ContainerStatus, EnvVar, EnvVarBuilder, EnvVarSourceBuilder, HasMetadata, OwnerReferenceBuilder, Pod, PodBuilder, Quantity}
 import io.fabric8.kubernetes.client.KubernetesClient
-import org.apache.commons.codec.binary.Hex
-import org.apache.hadoop.fs.{FileSystem, Path}
+import org.apache.hadoop.fs.Path
 
 import org.apache.spark.{SparkConf, SparkException}
-import org.apache.spark.annotation.{DeveloperApi, Since, Unstable}
+import org.apache.spark.annotation.{DeveloperApi, Since, Stable}
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.deploy.k8s.Config.KUBERNETES_FILE_UPLOAD_PATH
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.POD_ID
 import org.apache.spark.launcher.SparkLauncher
 import org.apache.spark.resource.ResourceUtils
 import org.apache.spark.util.{Clock, SystemClock, Utils}
 import org.apache.spark.util.DependencyUtils.downloadFile
-import org.apache.spark.util.Utils.getHadoopFileSystem
+import org.apache.spark.util.Utils.{getHadoopFileSystem, uploadFileToHadoopCompatibleFS}
 
 /**
  * :: DeveloperApi ::
  *
  * A utility class used for K8s operations internally and for implementing ExternalClusterManagers.
  */
-@Unstable
+@Stable
 @DeveloperApi
+@Since("2.3.0")
 object KubernetesUtils extends Logging {
 
   private val systemClock = new SystemClock()
@@ -146,7 +146,7 @@ object KubernetesUtils extends Logging {
   @Since("3.0.0")
   def formatPairsBundle(pairs: Seq[(String, String)], indent: Int = 1) : String = {
     // Use more loggable format if value is null or empty
-    val indentStr = "\t" * indent
+    val indentStr = "\t".repeat(indent)
     pairs.map {
       case (k, v) => s"\n$indentStr $k: ${Option(v).filter(_.nonEmpty).getOrElse("N/A")}"
     }.mkString("")
@@ -241,7 +241,7 @@ object KubernetesUtils extends Logging {
     }
 
     val time = java.lang.Long.toHexString(clock.getTimeMillis() & 0xFFFFFFFFFFL)
-    Hex.encodeHexString(random) + time
+    HexFormat.of().formatHex(random) + time
   }
 
   /**
@@ -336,20 +336,15 @@ object KubernetesUtils extends Logging {
   }
 
   /**
-   * Upload a file to a Hadoop-compatible filesystem.
+   * The service account the pod's spec names, if any. Both spec fields are read,
+   * `serviceAccountName` winning and an empty value counting as unset, matching Kubernetes'
+   * SetDefaults_PodSpec. A pod template is deserialized with no API-server defaulting, so it can
+   * name the account in either field and leave the other null.
    */
-  private def uploadFileToHadoopCompatibleFS(
-      src: Path,
-      dest: Path,
-      fs: FileSystem,
-      delSrc : Boolean = false,
-      overwrite: Boolean = true): Unit = {
-    try {
-      fs.copyFromLocalFile(delSrc, overwrite, src, dest)
-    } catch {
-      case e: IOException =>
-        throw new SparkException(s"Error uploading file ${src.getName}", e)
-    }
+  private[spark] def podServiceAccount(pod: SparkPod): Option[String] = {
+    val spec = Option(pod.pod.getSpec)
+    spec.flatMap(s => Option(s.getServiceAccountName)).filter(_.nonEmpty)
+      .orElse(spec.flatMap(s => Option(s.getServiceAccount)).filter(_.nonEmpty))
   }
 
   @Since("3.0.0")

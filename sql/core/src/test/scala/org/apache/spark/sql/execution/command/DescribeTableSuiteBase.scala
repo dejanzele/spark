@@ -252,7 +252,6 @@ trait DescribeTableSuiteBase extends QueryTest with DDLCommandTestUtils {
       df.write.mode("append").clusterBy("col1", "col2.x").saveAsTable(tbl)
       val descriptionDf = sql(s"DESC $tbl")
 
-      descriptionDf.show(false)
       assert(descriptionDf.schema.map(field => (field.name, field.dataType)) === Seq(
         ("col_name", StringType),
         ("data_type", StringType),
@@ -277,7 +276,6 @@ trait DescribeTableSuiteBase extends QueryTest with DDLCommandTestUtils {
       df.writeTo(tbl).clusterBy("col1", "col2.x").create()
       val descriptionDf = sql(s"DESC $tbl")
 
-      descriptionDf.show(false)
       assert(descriptionDf.schema.map(field => (field.name, field.dataType)) === Seq(
         ("col_name", StringType),
         ("data_type", StringType),
@@ -349,9 +347,13 @@ case class DescribeTableJson(
     view_original_text: Option[String] = None,
     view_schema_mode: Option[String] = None,
     view_catalog_and_namespace: Option[String] = None,
+    sql_path: Option[List[SqlPathEntry]] = None,
     view_query_output_columns: Option[List[String]] = None,
     view_creation_spark_configuration: Option[Map[String, String]] = None
 )
+
+/** Used for sql_path field of DescribeTableJson */
+case class SqlPathEntry(catalog_name: String, namespace: List[String])
 
 /** Used for columns field of DescribeTableJson */
 case class TableColumn(

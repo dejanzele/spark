@@ -28,24 +28,26 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.runtime.universe.TypeTag
 import scala.util.control.NonFatal
 
+import org.apache.hadoop.fs.Path
+
 import org.apache.spark.{SPARK_VERSION, SparkConf, SparkContext, SparkException, TaskContext}
 import org.apache.spark.annotation.{DeveloperApi, Experimental, Stable, Unstable}
 import org.apache.spark.api.java.JavaRDD
-import org.apache.spark.internal.{Logging, MDC}
-import org.apache.spark.internal.LogKeys.{CALL_SITE_LONG_FORM, CLASS_NAME, CONFIG}
+import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.{CALL_SITE_LONG_FORM, CLASS_NAME, CONFIG, CONFIG2}
 import org.apache.spark.internal.config.{ConfigEntry, EXECUTOR_ALLOW_SPARK_CONTEXT}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.scheduler.{SparkListener, SparkListenerApplicationEnd}
 import org.apache.spark.sql
-import org.apache.spark.sql.{Artifact, DataSourceRegistration, Encoder, Encoders, ExperimentalMethods, Row, SparkSessionBuilder, SparkSessionCompanion, SparkSessionExtensions, SparkSessionExtensionsProvider, UDTFRegistration}
+import org.apache.spark.sql.{AnalysisException, Artifact, DataSourceRegistration, Encoder, Encoders, ExperimentalMethods, Row, SaveMode, SparkSessionBuilder, SparkSessionCompanion, SparkSessionExtensions, SparkSessionExtensionsProvider, UDTFRegistration}
+import org.apache.spark.sql.api.python.PythonSQLUtils
 import org.apache.spark.sql.artifact.ArtifactManager
 import org.apache.spark.sql.catalyst._
-import org.apache.spark.sql.catalyst.analysis.{NameParameterizedQuery, PosParameterizedQuery, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{GeneralParameterizedQuery, NameParameterizedQuery, OptionalReferences, ParameterizedQueryArgumentsValidator, PosParameterizedQuery, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.encoders._
-import org.apache.spark.sql.catalyst.expressions.{AttributeReference, Expression}
-import org.apache.spark.sql.catalyst.parser.ParserInterface
-import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, Range}
-import org.apache.spark.sql.catalyst.types.DataTypeUtils
+import org.apache.spark.sql.catalyst.expressions.{Alias, AttributeReference, Expression, Literal}
+import org.apache.spark.sql.catalyst.parser.{HybridParameterContext, NamedParameterContext, ParserInterface, PositionalParameterContext}
+import org.apache.spark.sql.catalyst.plans.logical.{CompoundBody, LocalRelation, LogicalPlan, OneRowRelation, Project, Range}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.SparkSession.applyAndLoadExtensions
@@ -56,7 +58,6 @@ import org.apache.spark.sql.execution.datasources.LogicalRelation
 import org.apache.spark.sql.functions.lit
 import org.apache.spark.sql.internal._
 import org.apache.spark.sql.internal.StaticSQLConf.CATALOG_IMPLEMENTATION
-import org.apache.spark.sql.scripting.SqlScriptingExecution
 import org.apache.spark.sql.sources.BaseRelation
 import org.apache.spark.sql.types.{DataType, StructType}
 import org.apache.spark.sql.util.ExecutionListenerManager
@@ -127,7 +128,7 @@ class SparkSession private(
 
   // If there is no active SparkSession, uses the default SQL conf. Otherwise, use the session's.
   SQLConf.setSQLConfGetter(() => {
-    SparkSession.getActiveSession.filterNot(_.sparkContext.isStopped).map(_.sessionState.conf)
+    SparkSession.getActiveSession.filterNot(_.sparkContext.isStopped).map(_.sqlConf)
       .getOrElse(SQLConf.getFallbackConf)
   })
 
@@ -177,6 +178,29 @@ class SparkSession private(
     existingSharedState.getOrElse(new SharedState(sparkContext, initialSessionOptions))
   }
 
+  /**
+   * SQL-specific key-value configurations.
+   *
+   * This is initialized before sessionState to avoid recursive access during sessionState
+   * initialization when SQLConf.get is called.
+   */
+  @transient
+  private[sql] lazy val sqlConf: SQLConf = {
+    parentSessionState.map { s =>
+      val cloned = s.conf.clone()
+      if (sparkContext.conf.get(StaticSQLConf.SQL_LEGACY_SESSION_INIT_WITH_DEFAULTS)) {
+        SQLConf.mergeSparkConf(cloned, sparkContext.conf)
+      }
+      cloned
+    }.getOrElse {
+      val conf = new SQLConf
+      SQLConf.mergeSparkConf(conf, sharedState.conf)
+      SQLConf.mergeNonStaticSQLConfigs(conf, sparkContext.conf.getAll.toMap)
+      SQLConf.mergeNonStaticSQLConfigs(conf, initialSessionOptions)
+      conf
+    }
+  }
+
   /** @inheritdoc */
   @Unstable
   @transient
@@ -196,7 +220,7 @@ class SparkSession private(
   val sqlContext: SQLContext = new SQLContext(this)
 
   /** @inheritdoc */
-  @transient lazy val conf: RuntimeConfig = new RuntimeConfig(sessionState.conf)
+  @transient lazy val conf: RuntimeConfig = new RuntimeConfig(sqlConf)
 
   /** @inheritdoc */
   def listenerManager: ExecutionListenerManager = sessionState.listenerManager
@@ -223,6 +247,10 @@ class SparkSession private(
   /** @inheritdoc */
   @Unstable
   def streams: StreamingQueryManager = sessionState.streamingQueryManager
+
+  @Unstable
+  private[spark] def streamingCheckpointManager: StreamingCheckpointManager =
+    sessionState.streamingCheckpointManager
 
   /**
    * Returns an `ArtifactManager` that supports adding, managing and using session-scoped artifacts
@@ -395,6 +423,30 @@ class SparkSession private(
     new Dataset(self, Range(start, end, step, numPartitions), Encoders.LONG)
   }
 
+  /** @inheritdoc */
+  override def getOrCreateDataFrame(
+      path: String,
+      create: () => org.apache.spark.sql.DataFrame): DataFrame = {
+    if (!isDataFrameMaterialized(path)) {
+      materializeDataFrame(create(), path)
+    }
+    read.parquet(path)
+  }
+
+  private[sql] def isDataFrameMaterialized(path: String): Boolean = {
+    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    markerPath.getFileSystem(sessionState.newHadoopConf()).exists(markerPath)
+  }
+
+  private[sql] def materializeDataFrame(df: org.apache.spark.sql.DataFrame, path: String): Unit = {
+    // Overwrite instead of failing, so that a partial dataset left by an interrupted write is
+    // replaced instead of blocking every later run.
+    df.write.mode(SaveMode.Overwrite).parquet(path)
+    // Written last, so that the marker is only there once the data is complete.
+    val markerPath = new Path(path, SparkSession.GET_OR_CREATE_MARKER)
+    markerPath.getFileSystem(sessionState.newHadoopConf()).create(markerPath, true).close()
+  }
+
   /**
    * Creates a `DataFrame` from an `RDD[InternalRow]`.
    */
@@ -433,47 +485,55 @@ class SparkSession private(
    * ----------------- */
 
   /**
-   * Executes given script and return the result of the last statement.
-   * If script contains no queries, an empty `DataFrame` is returned.
+   * Resolves and validates parameter expressions using a fake Project plan.
+   * This ensures parameters are properly resolved and constant-folded before being
+   * passed to the pre-parser.
    *
-   * @param script A SQL script to execute.
-   * @param args A map of parameter names to SQL literal expressions.
-   *
-   * @return The result as a `DataFrame`.
+   * @param args Map of parameter names to expressions
+   * @return Map of parameter names to resolved literal expressions
    */
-  private def executeSqlScript(
-      script: CompoundBody,
-      args: Map[String, Expression] = Map.empty): DataFrame = {
-    val sse = new SqlScriptingExecution(script, this, args)
-    sse.withLocalVariableManager {
-      var result: Option[Seq[Row]] = None
-
-      // We must execute returned df before calling sse.getNextResult again because sse.hasNext
-      // advances the script execution and executes all statements until the next result. We must
-      // collect results immediately to maintain execution order.
-      // This ensures we respect the contract of SqlScriptingExecution API.
-      var df: Option[DataFrame] = sse.getNextResult
-      var resultSchema: Option[StructType] = None
-      while (df.isDefined) {
-        sse.withErrorHandling {
-          // Collect results from the current DataFrame.
-          result = Some(df.get.collect().toSeq)
-          resultSchema = Some(df.get.schema)
-        }
-        df = sse.getNextResult
-      }
-
-      if (result.isEmpty) {
-        emptyDataFrame
-      } else {
-        // If `result` is defined, then `resultSchema` must be defined as well.
-        assert(resultSchema.isDefined)
-
-        val attributes = DataTypeUtils.toAttributes(resultSchema.get)
-        Dataset.ofRows(
-          self, LocalRelation.fromExternalRows(attributes, result.get))
-      }
+  private[sql] def resolveAndValidateParameters(
+      args: Map[String, Expression]): Map[String, Literal] = {
+    if (args.isEmpty) {
+      return Map.empty
     }
+
+    // Create a fake Project plan: Project(parameters, OneRowRelation)
+    val aliases = args.map { case (name, expr) =>
+      Alias(expr, name)()
+    }.toSeq
+    val fakePlan = Project(aliases, OneRowRelation())
+
+    // Analyze the plan to resolve expressions
+    val analyzed = sessionState.analyzer.execute(fakePlan)
+
+    val expressionsToValidate = analyzed.asInstanceOf[Project].projectList.map {
+      case alias: Alias =>
+        (alias.name, alias.child)
+      case other =>
+        throw SparkException.internalError(
+          s"Expected an Alias, but got ${other.getClass.getSimpleName}"
+        )
+    }
+    ParameterizedQueryArgumentsValidator(expressionsToValidate)
+
+    // Optimize to constant-fold expressions. After optimization, all allowed expressions
+    // should be folded to Literals.
+    val optimized = sessionState.optimizer.execute(analyzed)
+
+    // Extract the resolved literals from the project list
+    optimized.asInstanceOf[Project].projectList.map { alias =>
+      val literal = alias.asInstanceOf[Alias].child match {
+        case lit: Literal => lit
+        case other =>
+          // This should not happen - optimizer should have constant-folded everything
+          throw new AnalysisException(
+            errorClass = "INVALID_SQL_ARG",
+            messageParameters = Map("name" -> alias.name),
+            origin = other.origin)
+      }
+      alias.name -> literal
+    }.toMap
   }
 
   /**
@@ -494,37 +554,49 @@ class SparkSession private(
   private[sql] def sql(sqlText: String, args: Array[_], tracker: QueryPlanningTracker): DataFrame =
     withActive {
       val plan = tracker.measurePhase(QueryPlanningTracker.PARSING) {
-        val parsedPlan = sessionState.sqlParser.parsePlan(sqlText)
-        parsedPlan match {
-          case compoundBody: CompoundBody =>
-            if (args.nonEmpty) {
-              // Positional parameters are not supported for SQL scripting.
-              throw SqlScriptingErrors.positionalParametersAreNotSupportedWithSqlScripting()
-            }
-            compoundBody
-          case logicalPlan: LogicalPlan =>
-            if (args.nonEmpty) {
-              PosParameterizedQuery(logicalPlan, args.map(lit(_).expr).toImmutableArraySeq)
-            } else {
-              logicalPlan
-            }
-        }
-      }
+        val parsedPlan = {
+          // Always parse with parameter context to detect unbound parameter markers.
+          // Even if args is empty, we need to detect and reject parameter markers in the SQL.
+          val resolvedParams = if (args.nonEmpty) {
+            val pMap = args.zipWithIndex.map { case (arg, idx) =>
+              s"_pos_$idx" -> lit(arg).expr
+            }.toMap
+            resolveAndValidateParameters(pMap)
+          } else {
+            Map.empty[String, Expression]
+          }
 
-      plan match {
-        case compoundBody: CompoundBody =>
-          // Execute the SQL script.
-          executeSqlScript(compoundBody)
-        case logicalPlan: LogicalPlan =>
-          // Execute the standalone SQL statement.
-          Dataset.ofRows(self, plan, tracker)
+          // Look up by the positional key instead of relying on `resolvedParams.values`:
+          // the map does not preserve insertion order for 5+ entries.
+          val paramContext =
+            PositionalParameterContext(args.indices.map(idx => resolvedParams(s"_pos_$idx")))
+          val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
+
+          // Check for SQL scripting with positional parameters
+          if (parsed.isInstanceOf[CompoundBody] && args.nonEmpty) {
+            throw SqlScriptingErrors.positionalParametersAreNotSupportedWithSqlScripting()
+          }
+          // In legacy mode, wrap with PosParameterizedQuery for analyzer binding
+          if (args.nonEmpty && sessionState.conf.legacyParameterSubstitutionConstantsOnly) {
+            PosParameterizedQuery(
+              parsed,
+              paramContext.params,
+              hasOptionalReferences = sessionState.conf.optionalReferencesEnabled &&
+                OptionalReferences.hasOptionalReferences(parsed))
+          } else {
+            parsed
+          }
+        }
+        parsedPlan
       }
+      Dataset.ofRows(self, plan, tracker)
     }
 
   /** @inheritdoc */
   def sql(sqlText: String, args: Array[_]): DataFrame = {
     sql(sqlText, args, new QueryPlanningTracker)
   }
+
 
   /**
    * Executes a SQL query substituting named parameters by the given arguments,
@@ -547,28 +619,29 @@ class SparkSession private(
       args: Map[String, Any],
       tracker: QueryPlanningTracker): DataFrame =
     withActive {
+      // Always parse with parameter context to detect unbound parameter markers.
+      // Even if args is empty, we need to detect and reject parameter markers in the SQL.
+      val resolvedParams = if (args.nonEmpty) {
+        resolveAndValidateParameters(args.transform((_, v) => lit(v).expr))
+      } else {
+        Map.empty[String, Expression]
+      }
+      val paramContext = NamedParameterContext(resolvedParams)
       val plan = tracker.measurePhase(QueryPlanningTracker.PARSING) {
-        val parsedPlan = sessionState.sqlParser.parsePlan(sqlText)
-        parsedPlan match {
-          case compoundBody: CompoundBody =>
-            compoundBody
+        val parsedPlan = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
+        val queryPlan = parsedPlan match {
+          case compoundBody: CompoundBody => compoundBody
           case logicalPlan: LogicalPlan =>
-            if (args.nonEmpty) {
-              NameParameterizedQuery(logicalPlan, args.transform((_, v) => lit(v).expr))
+            // In legacy mode, wrap with NameParameterizedQuery for analyzer binding
+            if (args.nonEmpty && sessionState.conf.legacyParameterSubstitutionConstantsOnly) {
+              NameParameterizedQuery(logicalPlan, paramContext.params)
             } else {
               logicalPlan
             }
         }
+        queryPlan
       }
-
-      plan match {
-        case compoundBody: CompoundBody =>
-          // Execute the SQL script.
-          executeSqlScript(compoundBody, args.transform((_, v) => lit(v).expr))
-        case logicalPlan: LogicalPlan =>
-          // Execute the standalone SQL statement.
-          Dataset.ofRows(self, plan, tracker)
-      }
+      Dataset.ofRows(self, plan, tracker)
     }
 
   /** @inheritdoc */
@@ -579,6 +652,96 @@ class SparkSession private(
   /** @inheritdoc */
   override def sql(sqlText: String, args: java.util.Map[String, Any]): DataFrame = {
     sql(sqlText, args.asScala.toMap)
+  }
+
+  /**
+   * Executes a SQL query substituting parameters by the given arguments with optional names,
+   * returning the result as a `DataFrame`. This method allows the inner query to determine
+   * whether to use positional or named parameters based on its parameter markers.
+   */
+  private[sql] def sql(sqlText: String, args: Array[_], paramNames: Array[String]): DataFrame = {
+    sql(sqlText, args, paramNames, new QueryPlanningTracker)
+  }
+
+
+  /**
+   * Internal implementation of unified parameter API with tracker.
+   */
+  private[sql] def sql(
+      sqlText: String,
+      args: Array[_],
+      paramNames: Array[String],
+      tracker: QueryPlanningTracker): DataFrame =
+    withActive {
+      val plan = tracker.measurePhase(QueryPlanningTracker.PARSING) {
+        parseParameterizedPlan(sqlText, args, paramNames)
+      }
+      Dataset.ofRows(self, plan, tracker)
+    }
+
+  /**
+   * Parses `sqlText` with the given parameters into an unresolved plan. `paramNames(i)` names
+   * `args(i)`, or is empty for a positional argument. In legacy mode the plan is wrapped in
+   * [[GeneralParameterizedQuery]] for analyzer binding. Self-activates the session, so callers
+   * need not wrap it in [[withActive]].
+   */
+  private[sql] def parseParameterizedPlan(
+      sqlText: String,
+      args: Array[_],
+      paramNames: Array[String]): LogicalPlan = withActive {
+    // Always parse with parameter context to detect unbound parameter markers.
+    // Even if args is empty, we need to detect and reject parameter markers in the SQL.
+    val parsedPlan = if (args.nonEmpty) {
+      // Resolve and validate parameter arguments
+      val paramMap = args.zipWithIndex.map { case (arg, idx) =>
+        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
+          paramNames(idx)
+        } else {
+          s"_pos_$idx"
+        }
+        val expr = arg match {
+          case literal: Literal =>
+            // Already a Literal expression from ResolveExecuteImmediate - use it directly
+            literal
+          case _ =>
+            // Raw value or Column - convert to expression using lit()
+            lit(arg).expr
+        }
+        name -> expr
+      }.toMap
+
+      val resolvedParams = resolveAndValidateParameters(paramMap)
+      val paramExpressions = args.indices.map { idx =>
+        val name = if (idx < paramNames.length && paramNames(idx).nonEmpty) {
+          paramNames(idx)
+        } else {
+          s"_pos_$idx"
+        }
+        resolvedParams(name)
+      }.toSeq
+
+      val paramContext = HybridParameterContext(paramExpressions, paramNames.toSeq)
+      val parsed = sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
+
+      // In legacy mode, wrap with GeneralParameterizedQuery for analyzer binding
+      if (sessionState.conf.legacyParameterSubstitutionConstantsOnly) {
+        GeneralParameterizedQuery(
+          parsed,
+          args.map(lit(_).expr).toImmutableArraySeq,
+          paramNames.toImmutableArraySeq,
+          hasOptionalReferences = sessionState.conf.optionalReferencesEnabled &&
+            OptionalReferences.hasOptionalReferences(parsed)
+        )
+      } else {
+        parsed
+      }
+    } else {
+      // No arguments provided, but still need to detect parameter markers
+      val paramContext = HybridParameterContext(Seq.empty, Seq.empty)
+      sessionState.sqlParser.parsePlanWithParameters(sqlText, paramContext)
+    }
+
+    parsedPlan
   }
 
   /** @inheritdoc */
@@ -599,7 +762,7 @@ class SparkSession private(
   /** @inheritdoc */
   @Experimental
   override def addArtifact(uri: URI): Unit = {
-    artifactManager.addLocalArtifacts(Artifact.parseArtifacts(uri))
+    artifactManager.addLocalArtifacts(artifactManager.resolveArtifacts(uri))
   }
 
   /** @inheritdoc */
@@ -628,7 +791,7 @@ class SparkSession private(
   @Experimental
   @scala.annotation.varargs
   override def addArtifacts(uri: URI*): Unit = {
-    artifactManager.addLocalArtifacts(uri.flatMap(Artifact.parseArtifacts))
+    artifactManager.addLocalArtifacts(uri.flatMap(artifactManager.resolveArtifacts(_)))
   }
 
   /** @inheritdoc */
@@ -638,7 +801,10 @@ class SparkSession private(
   }
 
   /** @inheritdoc */
-  override def removeTag(tag: String): Unit = managedJobTags.get().remove(tag)
+  override def removeTag(tag: String): Unit = {
+    SparkContext.throwIfInvalidTag(tag)
+    managedJobTags.get().remove(tag)
+  }
 
   /** @inheritdoc */
   override def getTags(): Set[String] = managedJobTags.get().keySet.toSet
@@ -787,15 +953,33 @@ class SparkSession private(
       override protected def conf: SQLConf = sessionState.conf
     }
 
-  private[sql] lazy val observationManager = new ObservationManager(this)
+  // Avoid using lazy val here because it locks the SparkSession instance
+  // when initializing observationManager and may cause deadlocks.
+  @transient
+  private[sql] val observationManager = new ObservationManager(this)
 
   override private[sql] def isUsable: Boolean = !sparkContext.isStopped
+
+  /**
+   * Cleans up Python worker logs.
+   *
+   * It is used by PySpark tests or Spark Connect when the session is closed.
+   */
+  private[sql] def cleanupPythonWorkerLogs(): Unit = {
+    PythonSQLUtils.cleanupPythonWorkerLogs(sessionUUID, sparkContext)
+  }
 }
 
 
 @Stable
 object SparkSession extends SparkSessionCompanion with Logging {
   override private[sql] type Session = SparkSession
+
+  /**
+   * Name of the file that marks a dataset written by `SparkSession.getOrCreateDataFrame` as
+   * complete. It starts with an underscore so that it is ignored when the dataset is read back.
+   */
+  private[sql] val GET_OR_CREATE_MARKER = "_spark_getorcreate_success"
 
   /**
    * Builder for [[SparkSession]].
@@ -1121,8 +1305,23 @@ object SparkSession extends SparkSessionCompanion with Logging {
   private def applyExtensions(
       sparkContext: SparkContext,
       extensions: SparkSessionExtensions): SparkSessionExtensions = {
-    val extensionConfClassNames = sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
-      .getOrElse(Seq.empty)
+    val extensionConfClassNames = {
+      val defaultKey = StaticSQLConf.SPARK_SESSION_EXTENSIONS_DEFAULT_LIST.key
+      val userKey = StaticSQLConf.SPARK_SESSION_EXTENSIONS.key
+      val defaultClassNames =
+        sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS_DEFAULT_LIST)
+          .getOrElse(Seq.empty)
+      val userClassNames = sparkContext.conf.get(StaticSQLConf.SPARK_SESSION_EXTENSIONS)
+        .getOrElse(Seq.empty)
+      // Last-win: drop operator defaults also listed by the user, then apply defaults first.
+      defaultClassNames.distinct.filter(userClassNames.contains(_)).foreach { className =>
+        logWarning(log"Extension ${MDC(CLASS_NAME, className)} is listed in both " +
+          log"${MDC(CONFIG, defaultKey)} and ${MDC(CONFIG2, userKey)}; dropping every " +
+          log"occurrence of it from ${MDC(CONFIG, defaultKey)}; it is applied where it " +
+          log"appears in ${MDC(CONFIG2, userKey)}.")
+      }
+      defaultClassNames.filterNot(userClassNames.contains(_)) ++ userClassNames
+    }
     extensionConfClassNames.foreach { extensionConfClassName =>
       try {
         val extensionConfClass = Utils.classForName(extensionConfClassName)
@@ -1149,12 +1348,18 @@ object SparkSession extends SparkSessionCompanion with Logging {
       Utils.getContextOrSparkClassLoader)
     val loadedExts = loader.iterator()
 
-    while (loadedExts.hasNext) {
+    var keepLoading = true
+    while (keepLoading) {
       try {
-        val ext = loadedExts.next()
-        ext(extensions)
+        if (loadedExts.hasNext) {
+          val ext = loadedExts.next()
+          ext(extensions)
+        } else {
+          keepLoading = false
+        }
       } catch {
-        case e: Throwable => logWarning("Failed to load session extension", e)
+        case e: Throwable =>
+          logWarning("Failed to load session extension", e)
       }
     }
   }

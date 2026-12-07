@@ -17,19 +17,24 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import org.apache.spark.sql.AnalysisException
-import org.apache.spark.sql.catalyst.analysis.withPosition
-import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression}
-import org.apache.spark.sql.catalyst.plans.logical.{Filter, LogicalPlan}
-import org.apache.spark.sql.types.BooleanType
+import org.apache.spark.sql.catalyst.expressions.{
+  Attribute,
+  AttributeSet,
+  ExpressionSet,
+  PipeOperator
+}
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, LogicalPlan}
 
 /**
  * Resolves [[Filter]] node and its condition.
  */
 class FilterResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
     extends TreeNodeResolver[Filter, LogicalPlan]
-    with ResolvesNameByHiddenOutput {
-  override protected val scopes: NameScopeStack = resolver.getNameScopes
+    with ResolvesNameByHiddenOutput
+    with ValidatesFilter
+    with RetainsOriginalJoinOutput {
+  private val scopes: NameScopeStack = resolver.getNameScopes
+  private val operatorResolutionContextStack = resolver.getOperatorResolutionContextStack
 
   /**
    * Resolve [[Filter]] by resolving its child and its condition. If an attribute that is used in
@@ -42,6 +47,16 @@ class FilterResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
   override def resolve(unresolvedFilter: Filter): LogicalPlan = {
     val resolvedChild = resolver.resolve(unresolvedFilter.child)
 
+    // A pipe operator is a name resolution boundary, so names in a pipe `WHERE` are resolved
+    // using only the output of the previous pipe step, like in the fixed-point Analyzer. For
+    // example, `x` is ambiguous here:
+    // {{{ SELECT 1 x |> AGGREGATE SUM(x) AS x GROUP BY x |> WHERE x = 1; }}}
+    if (!resolvedChild.isInstanceOf[PipeOperator]) {
+      scopes.current.markScopeForHiddenOutputResolution()
+    }
+
+    val childReferencedAttributes = expressionResolver.getLastReferencedAttributes
+
     val partiallyResolvedFilter = unresolvedFilter.copy(child = resolvedChild)
     val resolvedCondition = expressionResolver.resolveExpressionTreeInOperator(
       partiallyResolvedFilter.condition,
@@ -52,53 +67,67 @@ class FilterResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
 
     val resolvedFilter = Filter(resolvedCondition, resolvedChild)
 
-    checkValidFilter(unresolvedFilter, resolvedFilter)
+    validateFilter(
+      invalidExpressions = operatorResolutionContextStack.current.invalidExpressions,
+      unresolvedOperator = unresolvedFilter,
+      resolvedFilter = resolvedFilter
+    )
 
     val missingAttributes: Seq[Attribute] =
       scopes.current.resolveMissingAttributesByHiddenOutput(referencedAttributes)
+
+    failIfMissingAttributesInsideAndOutsideLambdaFunctions(
+      expressions = Seq(resolvedCondition),
+      missingAttributes = missingAttributes
+    )
+
+    validateMissingAttributesForAggregateChild(
+      resolvedFilter = resolvedFilter,
+      resolvedChild = resolvedChild,
+      missingAttributes = missingAttributes
+    )
+
     val resolvedChildWithMissingAttributes =
       insertMissingExpressions(resolvedChild, missingAttributes)
-    val finalFilter = resolvedFilter.copy(child = resolvedChildWithMissingAttributes)
 
-    retainOriginalOutput(finalFilter, missingAttributes)
-  }
+    val resolvedChildWithMetadataColumns = retainOriginalJoinOutput(
+      plan = resolvedChildWithMissingAttributes,
+      outputExpressions = Seq.empty,
+      scopes = scopes,
+      childReferencedAttributes = childReferencedAttributes
+    )
 
-  private def checkValidFilter(unresolvedFilter: Filter, resolvedFilter: Filter): Unit = {
-    withPosition(unresolvedFilter) {
-      val invalidExpressions = expressionResolver.getLastInvalidExpressionsInTheContextOfOperator
-      if (invalidExpressions.nonEmpty) {
-        throwInvalidWhereCondition(resolvedFilter, invalidExpressions)
-      }
+    val finalFilter = resolvedFilter.copy(child = resolvedChildWithMetadataColumns)
 
-      if (resolvedFilter.condition.dataType != BooleanType) {
-        throwDataTypeMismatchFilterNotBoolean(resolvedFilter)
-      }
-    }
-  }
-
-  private def throwInvalidWhereCondition(
-      filter: Filter,
-      invalidExpressions: Seq[Expression]): Nothing = {
-    throw new AnalysisException(
-      errorClass = "INVALID_WHERE_CONDITION",
-      messageParameters = Map(
-        "condition" -> toSQLExpr(filter.condition),
-        "expressionList" -> invalidExpressions.map(_.sql).mkString(", ")
-      )
+    retainOriginalOutput(
+      operator = finalFilter,
+      missingExpressions = missingAttributes,
+      scopes = scopes,
+      operatorResolutionContextStack = operatorResolutionContextStack
     )
   }
 
-  private def throwDataTypeMismatchFilterNotBoolean(filter: Filter): Nothing =
-    throw new AnalysisException(
-      errorClass = "DATATYPE_MISMATCH.FILTER_NOT_BOOLEAN",
-      messageParameters = Map(
-        "sqlExpr" -> makeCommaSeparatedExpressionString(filter.expressions),
-        "filter" -> toSQLExpr(filter.condition),
-        "type" -> toSQLType(filter.condition.dataType)
-      )
-    )
-
-  private def makeCommaSeparatedExpressionString(expressions: Seq[Expression]): String = {
-    expressions.map(toSQLExpr).mkString(", ")
+  /**
+   * Rejects hidden attributes that a [[Filter]] on top of an [[Aggregate]] references without
+   * grouping by them. Such attributes cannot be appended to the aggregate expressions, so they
+   * fail with the same missing attribute error that the fixed-point analyzer reports. As in
+   * fixed-point, an attribute counts as grouped only if a grouping expression is semantically
+   * equal to it. The check is a no-op when the [[Filter]] references no hidden attributes, and
+   * otherwise canonicalizes each grouping expression once via an [[ExpressionSet]].
+   */
+  private def validateMissingAttributesForAggregateChild(
+      resolvedFilter: Filter,
+      resolvedChild: LogicalPlan,
+      missingAttributes: Seq[Attribute]): Unit = resolvedChild match {
+    case aggregate: Aggregate if missingAttributes.nonEmpty =>
+      val groupingExpressions = ExpressionSet(aggregate.groupingExpressions)
+      val nonGroupingAttributes = missingAttributes.filterNot(groupingExpressions.contains)
+      if (nonGroupingAttributes.nonEmpty) {
+        Resolver.throwMissingAttributesError(
+          operator = resolvedFilter,
+          missingInput = AttributeSet(nonGroupingAttributes)
+        )
+      }
+    case _ =>
   }
 }

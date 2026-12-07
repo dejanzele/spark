@@ -25,8 +25,8 @@ import org.apache.hadoop.fs.permission.FsPermission
 import org.apache.hadoop.util.Progressable
 
 import org.apache.spark.internal.Logging
-import org.apache.spark.sql.execution.streaming.CheckpointFileManager.{CancellableFSDataOutputStream, RenameBasedFSDataOutputStream}
-import org.apache.spark.sql.execution.streaming.FileSystemBasedCheckpointFileManager
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager.{CancellableFSDataOutputStream, RenameBasedFSDataOutputStream}
+import org.apache.spark.sql.execution.streaming.checkpointing.FileSystemBasedCheckpointFileManager
 
 /**
  * A wrapper file output stream that will throw exception in close() and put the underlying
@@ -70,8 +70,15 @@ class FailureInjectionCheckpointFileManager(path: Path, hadoopConf: Configuratio
   // Injection state for the path
   private val injectionState = FailureInjectionFileSystem.getInjectionState(path.toString)
 
-  override def createAtomic(path: Path,
-                            overwriteIfPossible: Boolean): CancellableFSDataOutputStream = {
+  override def createAtomic(
+      path: Path,
+      overwriteIfPossible: Boolean): CancellableFSDataOutputStream = {
+    injectionState.delayCreateAtomicRegex.foreach { pattern =>
+      if (path.toString.matches(pattern)) {
+        // wait on the semaphore before proceeding
+        FailureInjectionFileSystem.createAtomicDelaySemaphore.acquire()
+      }
+    }
     injectionState.failureCreateAtomicRegex.foreach { pattern =>
       if (path.toString.matches(pattern)) {
         throw new IOException("Fake File System Create Atomic Failure")
@@ -128,6 +135,10 @@ class FailureInjectionState {
   // File names matching this regex will cause the createAtomic() to fail
   @volatile
   var failureCreateAtomicRegex: Seq[String] = Seq.empty
+  // File names matching this regex will cause the createAtomic() to delay on
+  // createAtomicDelaySemaphore
+  @volatile
+  var delayCreateAtomicRegex: Seq[String] = Seq.empty
   // If true, Exists() call will fail
   @volatile
   var shouldFailExist: Boolean = false
@@ -149,6 +160,9 @@ class FailureInjectionState {
 object FailureInjectionFileSystem {
   // A map from a temp path to its failure injection state.
   var tempPathToInjectionState: Map[String, FailureInjectionState] = Map.empty
+
+  // A semaphore to delay the return of createAtomic
+  val createAtomicDelaySemaphore = new java.util.concurrent.Semaphore(0)
 
   /**
    * Create a new FailureInjectionState for a temp path and add it to the map.
@@ -258,7 +272,8 @@ class FailureInjectionRocksDBStateStoreProvider extends RocksDBStateStoreProvide
       useColumnFamilies: Boolean,
       enableStateStoreCheckpointIds: Boolean,
       partitionId: Int,
-      eventForwarder: Option[RocksDBEventForwarder] = None): RocksDB = {
+      eventForwarder: Option[RocksDBEventForwarder] = None,
+      uniqueId: Option[String]): RocksDB = {
     FailureInjectionRocksDBStateStoreProvider.createRocksDBWithFaultInjection(
       dfsRootDir,
       conf,
@@ -268,7 +283,8 @@ class FailureInjectionRocksDBStateStoreProvider extends RocksDBStateStoreProvide
       useColumnFamilies,
       enableStateStoreCheckpointIds,
       partitionId,
-      eventForwarder)
+      eventForwarder,
+      uniqueId)
   }
 }
 
@@ -286,7 +302,8 @@ object FailureInjectionRocksDBStateStoreProvider {
       useColumnFamilies: Boolean,
       enableStateStoreCheckpointIds: Boolean,
       partitionId: Int,
-      eventForwarder: Option[RocksDBEventForwarder]): RocksDB = {
+      eventForwarder: Option[RocksDBEventForwarder],
+      uniqueId: Option[String]): RocksDB = {
     new RocksDB(
       dfsRootDir,
       conf = conf,
@@ -296,20 +313,25 @@ object FailureInjectionRocksDBStateStoreProvider {
       useColumnFamilies = useColumnFamilies,
       enableStateStoreCheckpointIds = enableStateStoreCheckpointIds,
       partitionId = partitionId,
-      eventForwarder = eventForwarder
+      eventForwarder = eventForwarder,
+      uniqueId
     ) {
       override def createFileManager(
           dfsRootDir: String,
           localTempDir: File,
           hadoopConf: Configuration,
           codecName: String,
-          loggingId: String): RocksDBFileManager = {
+          loggingId: String,
+          storeConf: StateStoreConf): RocksDBFileManager = {
         new RocksDBFileManager(
           dfsRootDir,
           localTempDir,
           hadoopConf,
           codecName,
-          loggingId = loggingId) {
+          loggingId = loggingId,
+          fileChecksumEnabled = this.conf.fileChecksumEnabled,
+          fileChecksumThreadPoolSize = this.fileChecksumThreadPoolSize,
+          storeConf = this.conf.stateStoreConf) {
           override def getFileSystem(
               myDfsRootDir: String,
               myHadoopConf: Configuration): FileSystem = {

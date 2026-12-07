@@ -22,7 +22,6 @@ import java.util.Arrays;
 import java.util.List;
 import java.util.Map;
 
-import com.google.common.collect.ImmutableMap;
 import io.netty.channel.Channel;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
@@ -177,6 +176,19 @@ public class AuthIntegrationSuite {
     assertNotNull(ctx.authRpcHandler.getMergedBlockMetaReqHandler());
   }
 
+  @Test
+  public void validateBlockMetaReqHandlerMatchesReceive() throws Exception {
+    RpcHandler delegate = mock(RpcHandler.class);
+    AuthRpcHandler handler = new AuthRpcHandler(
+      new TransportConf("rpc", MapConfigProvider.EMPTY), mock(Channel.class), delegate,
+      mock(SecretKeyHolder.class));
+    assertFalse(handler.isAuthenticated());
+    assertThrows(SecurityException.class,
+      () -> handler.getMergedBlockMetaReqHandler().receiveMergeBlockMetaReq(
+        mock(TransportClient.class), null, null));
+    verify(delegate, never()).getMergedBlockMetaReqHandler();
+  }
+
   private static class DummyRpcHandler extends RpcHandler {
     @Override
     public void receive(
@@ -214,7 +226,7 @@ public class AuthIntegrationSuite {
     }
 
     AuthTestCtx(RpcHandler rpcHandler, String mode) throws Exception {
-      Map<String, String> testConf = ImmutableMap.of(
+      Map<String, String> testConf = Map.of(
               "spark.network.crypto.enabled", "true",
               "spark.network.crypto.cipher", mode);
       this.conf = new TransportConf("rpc", new MapConfigProvider(testConf));

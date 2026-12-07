@@ -24,7 +24,6 @@ import java.nio.file.{Files, Paths}
 import scala.sys.process._
 import scala.util.control.NonFatal
 
-import org.apache.commons.lang3.{JavaVersion, SystemUtils}
 import org.apache.hadoop.conf.Configuration
 import org.scalatest.time.Span
 import org.scalatest.time.SpanSugar._
@@ -39,10 +38,9 @@ import org.apache.spark.sql.catalyst.TableIdentifier
 import org.apache.spark.sql.catalyst.catalog.CatalogTableType
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.internal.StaticSQLConf.WAREHOUSE_PATH
-import org.apache.spark.sql.test.SQLTestUtils
 import org.apache.spark.tags.{ExtendedHiveTest, SlowHiveTest}
+import org.apache.spark.util.{Utils, VersionUtils}
 import org.apache.spark.util.ArrayImplicits._
-import org.apache.spark.util.Utils
 
 /**
  * Test HiveExternalCatalog backward compatibility.
@@ -96,7 +94,12 @@ class HiveExternalCatalogVersionsSuite extends SparkSubmitTestUtils {
       mirrors.distinct :+ "https://archive.apache.org/dist" :+ PROCESS_TABLES.releaseMirror
     logInfo(s"Trying to download Spark $version from $sites")
     for (site <- sites) {
-      val filename = s"spark-$version-bin-hadoop3-scala2.13.tgz"
+      val scalaVersion = version match {
+        case v if v.startsWith("3.") => "-scala2.13"
+        case v if v.startsWith("4.") => ""
+        case _ => fail(s"Spark version $version is unexpected")
+      }
+      val filename = s"spark-$version-bin-hadoop3$scalaVersion.tgz"
       val url = s"$site/spark/spark-$version/$filename"
       logInfo(s"Downloading Spark $version from $url")
       try {
@@ -138,7 +141,7 @@ class HiveExternalCatalogVersionsSuite extends SparkSubmitTestUtils {
 
     val outDir = new File(targetDir)
     if (!outDir.exists()) {
-      outDir.mkdirs()
+      Utils.createDirectory(outDir)
     }
 
     // propagate exceptions up to the caller of getFileFromUrl
@@ -195,10 +198,11 @@ class HiveExternalCatalogVersionsSuite extends SparkSubmitTestUtils {
 
     if (PROCESS_TABLES.testingVersions.isEmpty) {
       if (PROCESS_TABLES.isPythonVersionAvailable) {
-        if (SystemUtils.isJavaVersionAtMost(JavaVersion.JAVA_17)) {
+        if (PROCESS_TABLES.minimumTestingVersion.isDefined) {
           logError("Fail to get the latest Spark versions to test.")
         } else {
-          logInfo("Skip tests because old Spark versions don't support Java 21.")
+          logInfo("Skip tests because old Spark versions don't support " +
+            s"Java ${PROCESS_TABLES.javaVersion}.")
         }
       } else {
         logError(s"Python version <  ${TestUtils.minimumPythonSupportedVersion}, " +
@@ -248,7 +252,7 @@ class HiveExternalCatalogVersionsSuite extends SparkSubmitTestUtils {
   }
 }
 
-object PROCESS_TABLES extends QueryTest with SQLTestUtils {
+object PROCESS_TABLES extends QueryTest {
   // TODO In SPARK-46302, the env SKIP_SPARK_RELEASE_VERSIONS has been added to
   //  allow Maven tests to skip problematic release versions.
   //  Related issues will be fixed in SPARK-46400, and testing will be resumed
@@ -258,18 +262,28 @@ object PROCESS_TABLES extends QueryTest with SQLTestUtils {
   val isPythonVersionAvailable = TestUtils.isPythonVersionAvailable
   val releaseMirror = sys.env.getOrElse("SPARK_RELEASE_MIRROR",
     "https://dist.apache.org/repos/dist/release")
-  // Tests the latest version of every release line if Java version is at most 17.
+  val javaVersion = Runtime.version().feature()
+  // Spark 3.3, 4.0, and 4.2 are the first release lines that support Java 17, 21, and 25,
+  // respectively. No release line supports the other Java versions, e.g., Java 26. Add an entry
+  // here when a Spark release adds a Java version to its `docs/index.md`.
+  val minimumTestingVersion: Option[String] =
+    Map(17 -> "3.3.0", 21 -> "4.0.0", 25 -> "4.2.0").get(javaVersion)
+  // Tests the latest version of every release line that supports the running Java version.
   val testingVersions: Seq[String] = if (isPythonVersionAvailable &&
-      SystemUtils.isJavaVersionAtMost(JavaVersion.JAVA_17)) {
+      minimumTestingVersion.isDefined) {
     import scala.io.Source
+    import scala.math.Ordering.Implicits._
+    val sparkVersionPattern = """<a href="spark-(\d+\.\d+\.\d+)/">""".r
+    // Compare versions numerically, e.g., 3.5.9 < 3.5.10, instead of as strings.
+    def parseVersion(version: String) = VersionUtils.majorMinorPatchVersion(version).get
     try Utils.tryWithResource(
       Source.fromURL(s"$releaseMirror/spark")) { source =>
       source.mkString
         .split("\n")
-        .filter(_.contains("""<a href="spark-"""))
-        .filterNot(_.contains("preview"))
-        .map("""<a href="spark-(\d.\d.\d)/">""".r.findFirstMatchIn(_).get.group(1))
-        .filter(_ < org.apache.spark.SPARK_VERSION)
+        .filter(sparkVersionPattern.unanchored.matches(_))
+        .map(sparkVersionPattern.findFirstMatchIn(_).get.group(1))
+        .filter(v => parseVersion(v) < parseVersion(org.apache.spark.SPARK_VERSION))
+        .filter(v => minimumTestingVersion.exists(m => parseVersion(m) <= parseVersion(v)))
         .filterNot(skipReleaseVersions.contains).toImmutableArraySeq
     } catch {
       // Do not throw exception during object initialization.

@@ -16,6 +16,22 @@
 
 lexer grammar SqlBaseLexer;
 
+tokens {
+  // A `?` of a statement that is parsed with optional references (`x?`): it marks the name part
+  // before it as optional, or it is a positional parameter marker. The lexer does not produce
+  // this token. A statement is parsed with QUESTION tokens first, which are positional parameter
+  // markers. Only if the statement is not valid that way and optional references are enabled,
+  // the parser turns the QUESTION tokens of the statement into this token and parses it again,
+  // see `AbstractParser.executeWithTwoStageStrategy`. A statement that is valid without optional
+  // references therefore keeps its meaning.
+  QUESTION_WITH_OPTIONAL_REFERENCES
+}
+
+@header {
+import java.util.ArrayDeque;
+import java.util.Deque;
+}
+
 @members {
   /**
    * When true, parser should throw ParseException for unclosed bracketed comment.
@@ -45,19 +61,13 @@ lexer grammar SqlBaseLexer;
   }
 
   /**
-   * This method will be called when we see '/*' and try to match it as a bracketed comment.
-   * If the next character is '+', it should be parsed as hint later, and we cannot match
-   * it as a bracketed comment.
+   * Called after a top-level '/*' opener to distinguish hints from bracketed comments.
+   * Nested comment openers are handled by NESTED_BRACKETED_COMMENT.
    *
    * Returns true if the next character is '+'.
    */
   public boolean isHint() {
-    int nextChar = _input.LA(1);
-    if (nextChar == '+') {
-      return true;
-    } else {
-      return false;
-    }
+    return _input.LA(1) == '+';
   }
 
   /**
@@ -69,6 +79,11 @@ lexer grammar SqlBaseLexer;
   public void markUnclosedComment() {
     has_unclosed_bracketed_comment = true;
   }
+
+  /**
+   * This field stores the tags which are used to detect the end of a dollar quoted string literal.
+   */
+  private final Deque<String> tags = new ArrayDeque<String>();
 
   /**
    * When greater than zero, it's in the middle of parsing ARRAY/MAP/STRUCT type.
@@ -112,15 +127,17 @@ BANG: '!';
 
 // NOTE: If you add a new token in the list below, you should update the list of keywords
 // and reserved tag in `docs/sql-ref-ansi-compliance.md#sql-keywords`, and
-// modify `ParserUtils.toExprAlias()` which assumes all keywords are between `ADD` and `ZONE`.
+// modify `ParserUtils.toExprAlias()` which assumes all keywords are between `ABSENT` and `ZONE`.
 
 //============================
 // Start of the keywords list
 //============================
 //--SPARK-KEYWORD-LIST-START
+ABSENT: 'ABSENT';
 ADD: 'ADD';
 AFTER: 'AFTER';
 AGGREGATE: 'AGGREGATE';
+ALIGN: 'ALIGN';
 ALL: 'ALL';
 ALTER: 'ALTER';
 ALWAYS: 'ALWAYS';
@@ -129,15 +146,28 @@ AND: 'AND';
 ANTI: 'ANTI';
 ANY: 'ANY';
 ANY_VALUE: 'ANY_VALUE';
+APPLY: 'APPLY';
+APPROX: 'APPROX';
 ARCHIVE: 'ARCHIVE';
 ARRAY: 'ARRAY' {incComplexTypeLevelCounter();};
 AS: 'AS';
+ASOF: 'ASOF';
 ASC: 'ASC';
+ASENSITIVE: 'ASENSITIVE';
 AT: 'AT';
+ATOMIC: 'ATOMIC';
 AUTHORIZATION: 'AUTHORIZATION';
+AUTO: 'AUTO';
+BACKWARD: 'BACKWARD';
 BEGIN: 'BEGIN';
+BERNOULLI: 'BERNOULLI';
 BETWEEN: 'BETWEEN';
+BFILL: 'BFILL';
 BIGINT: 'BIGINT';
+BIN: 'BIN';
+BIN_DISTRIBUTE_RATIO: 'BIN_DISTRIBUTE_RATIO';
+BIN_END: 'BIN_END';
+BIN_START: 'BIN_START';
 BINARY: 'BINARY';
 BINDING: 'BINDING';
 BOOLEAN: 'BOOLEAN';
@@ -154,16 +184,20 @@ CASE: 'CASE';
 CAST: 'CAST';
 CATALOG: 'CATALOG';
 CATALOGS: 'CATALOGS';
+CDC: 'CDC';
 CHANGE: 'CHANGE';
+CHANGES: 'CHANGES';
 CHAR: 'CHAR';
 CHARACTER: 'CHARACTER';
 CHECK: 'CHECK';
 CLEAR: 'CLEAR';
+CLOSE: 'CLOSE';
 CLUSTER: 'CLUSTER';
 CLUSTERED: 'CLUSTERED';
 CODEGEN: 'CODEGEN';
 COLLATE: 'COLLATE';
 COLLATION: 'COLLATION';
+COLLATIONS: 'COLLATIONS';
 COLLECTION: 'COLLECTION';
 COLUMN: 'COLUMN';
 COLUMNS: 'COLUMNS';
@@ -175,6 +209,8 @@ COMPENSATION: 'COMPENSATION';
 COMPUTE: 'COMPUTE';
 CONCATENATE: 'CONCATENATE';
 CONDITION: 'CONDITION';
+CONDITIONAL: 'CONDITIONAL';
+CONSTANT: 'CONSTANT';
 CONSTRAINT: 'CONSTRAINT';
 CONTAINS: 'CONTAINS';
 CONTINUE: 'CONTINUE';
@@ -183,10 +219,14 @@ CREATE: 'CREATE';
 CROSS: 'CROSS';
 CUBE: 'CUBE';
 CURRENT: 'CURRENT';
+CURRENT_DATABASE: 'CURRENT_DATABASE';
 CURRENT_DATE: 'CURRENT_DATE';
+CURRENT_PATH: 'CURRENT_PATH';
+CURRENT_SCHEMA: 'CURRENT_SCHEMA';
 CURRENT_TIME: 'CURRENT_TIME';
 CURRENT_TIMESTAMP: 'CURRENT_TIMESTAMP';
 CURRENT_USER: 'CURRENT_USER';
+CURSOR: 'CURSOR';
 DAY: 'DAY';
 DAYS: 'DAYS';
 DAYOFYEAR: 'DAYOFYEAR';
@@ -203,8 +243,10 @@ DEC: 'DEC';
 DECIMAL: 'DECIMAL';
 DECLARE: 'DECLARE';
 DEFAULT: 'DEFAULT';
+DEFAULT_PATH: 'DEFAULT_PATH';
 DEFINED: 'DEFINED';
 DEFINER: 'DEFINER';
+DELAY: 'DELAY';
 DELETE: 'DELETE';
 DELIMITED: 'DELIMITED';
 DESC: 'DESC';
@@ -213,22 +255,29 @@ DETERMINISTIC: 'DETERMINISTIC';
 DFS: 'DFS';
 DIRECTORIES: 'DIRECTORIES';
 DIRECTORY: 'DIRECTORY';
+DISTANCE: 'DISTANCE';
 DISTINCT: 'DISTINCT';
 DISTRIBUTE: 'DISTRIBUTE';
+DISTRIBUTED: 'DISTRIBUTED';
 DIV: 'DIV';
 DO: 'DO';
 DOUBLE: 'DOUBLE';
 DROP: 'DROP';
 ELSE: 'ELSE';
 ELSEIF: 'ELSEIF';
+EMPTY: 'EMPTY';
 END: 'END';
 ENFORCED: 'ENFORCED';
+ERROR: 'ERROR';
 ESCAPE: 'ESCAPE';
 ESCAPED: 'ESCAPED';
+EVAL: 'EVAL';
 EVOLUTION: 'EVOLUTION';
+EXACT: 'EXACT';
 EXCEPT: 'EXCEPT';
 EXCHANGE: 'EXCHANGE';
 EXCLUDE: 'EXCLUDE';
+EXCLUSIVE: 'EXCLUSIVE';
 EXISTS: 'EXISTS';
 EXIT: 'EXIT';
 EXPLAIN: 'EXPLAIN';
@@ -239,22 +288,30 @@ EXTERNAL: 'EXTERNAL';
 EXTRACT: 'EXTRACT';
 FALSE: 'FALSE';
 FETCH: 'FETCH';
+FFILL: 'FFILL';
 FIELDS: 'FIELDS';
+FILE: 'FILE';
+FILL: 'FILL';
 FILTER: 'FILTER';
 FILEFORMAT: 'FILEFORMAT';
 FIRST: 'FIRST';
 FLOAT: 'FLOAT';
+FLOW: 'FLOW';
 FOLLOWING: 'FOLLOWING';
 FOR: 'FOR';
 FOREIGN: 'FOREIGN';
 FORMAT: 'FORMAT';
 FORMATTED: 'FORMATTED';
+FORWARD: 'FORWARD';
 FOUND: 'FOUND';
 FROM: 'FROM';
 FULL: 'FULL';
 FUNCTION: 'FUNCTION';
 FUNCTIONS: 'FUNCTIONS';
+GAP: 'GAP';
 GENERATED: 'GENERATED';
+GEOGRAPHY: 'GEOGRAPHY';
+GEOMETRY: 'GEOMETRY';
 GLOBAL: 'GLOBAL';
 GRANT: 'GRANT';
 GROUP: 'GROUP';
@@ -262,9 +319,11 @@ GROUPING: 'GROUPING';
 HANDLER: 'HANDLER';
 HAVING: 'HAVING';
 BINARY_HEX: 'X';
+HISTORY: 'HISTORY';
 HOUR: 'HOUR';
 HOURS: 'HOURS';
 IDENTIFIER_KW: 'IDENTIFIER';
+IDENTIFIED: 'IDENTIFIED';
 IDENTITY: 'IDENTITY';
 IF: 'IF';
 IGNORE: 'IGNORE';
@@ -272,6 +331,7 @@ IMMEDIATE: 'IMMEDIATE';
 IMPORT: 'IMPORT';
 IN: 'IN';
 INCLUDE: 'INCLUDE';
+INCLUSIVE: 'INCLUSIVE';
 INCREMENT: 'INCREMENT';
 INDEX: 'INDEX';
 INDEXES: 'INDEXES';
@@ -280,6 +340,7 @@ INPATH: 'INPATH';
 INPUT: 'INPUT';
 INPUTFORMAT: 'INPUTFORMAT';
 INSERT: 'INSERT';
+INSENSITIVE: 'INSENSITIVE';
 INTERSECT: 'INTERSECT';
 INTERVAL: 'INTERVAL';
 INT: 'INT';
@@ -287,10 +348,18 @@ INTEGER: 'INTEGER';
 INTO: 'INTO';
 INVOKER: 'INVOKER';
 IS: 'IS';
+IS_GENERATED: 'IS_GENERATED';
 ITEMS: 'ITEMS';
 ITERATE: 'ITERATE';
 JOIN: 'JOIN';
 JSON: 'JSON';
+JSON_ARRAY: 'JSON_ARRAY';
+JSON_EXISTS: 'JSON_EXISTS';
+JSON_OBJECT: 'JSON_OBJECT';
+JSON_QUERY: 'JSON_QUERY';
+JSON_TABLE: 'JSON_TABLE';
+JSON_VALUE: 'JSON_VALUE';
+KEEP: 'KEEP';
 KEY: 'KEY';
 KEYS: 'KEYS';
 LANGUAGE: 'LANGUAGE';
@@ -300,13 +369,17 @@ LAZY: 'LAZY';
 LEADING: 'LEADING';
 LEAVE: 'LEAVE';
 LEFT: 'LEFT';
+LEVEL: 'LEVEL';
 LIKE: 'LIKE';
 ILIKE: 'ILIKE';
 LIMIT: 'LIMIT';
+LINEAR: 'LINEAR';
 LINES: 'LINES';
 LIST: 'LIST';
 LOAD: 'LOAD';
 LOCAL: 'LOCAL';
+LOCALLY: 'LOCALLY';
+LOCALTIME: 'LOCALTIME';
 LOCATION: 'LOCATION';
 LOCK: 'LOCK';
 LOCKS: 'LOCKS';
@@ -316,7 +389,12 @@ LOOP: 'LOOP';
 MACRO: 'MACRO';
 MAP: 'MAP' {incComplexTypeLevelCounter();};
 MATCHED: 'MATCHED';
+MATCH_CONDITION: 'MATCH_CONDITION';
+MATERIALIZED: 'MATERIALIZED';
+MAX: 'MAX';
+MEASURE: 'MEASURE';
 MERGE: 'MERGE';
+METRICS: 'METRICS';
 MICROSECOND: 'MICROSECOND';
 MICROSECONDS: 'MICROSECONDS';
 MILLISECOND: 'MILLISECOND';
@@ -333,6 +411,8 @@ NAMESPACES: 'NAMESPACES';
 NANOSECOND: 'NANOSECOND';
 NANOSECONDS: 'NANOSECONDS';
 NATURAL: 'NATURAL';
+NEAREST: 'NEAREST';
+NEXT: 'NEXT';
 NO: 'NO';
 NONE: 'NONE';
 NOT: 'NOT';
@@ -340,14 +420,19 @@ NULL: 'NULL';
 NULLS: 'NULLS';
 NUMERIC: 'NUMERIC';
 NORELY: 'NORELY';
+OBJECT: 'OBJECT';
 OF: 'OF';
 OFFSET: 'OFFSET';
+OMIT: 'OMIT';
 ON: 'ON';
 ONLY: 'ONLY';
+OPEN: 'OPEN';
 OPTION: 'OPTION';
 OPTIONS: 'OPTIONS';
 OR: 'OR';
 ORDER: 'ORDER';
+ORDERED: 'ORDERED';
+ORDINALITY: 'ORDINALITY';
 OUT: 'OUT';
 OUTER: 'OUTER';
 OUTPUTFORMAT: 'OUTPUTFORMAT';
@@ -358,6 +443,7 @@ OVERWRITE: 'OVERWRITE';
 PARTITION: 'PARTITION';
 PARTITIONED: 'PARTITIONED';
 PARTITIONS: 'PARTITIONS';
+PATH: 'PATH';
 PERCENTLIT: 'PERCENT';
 PIVOT: 'PIVOT';
 PLACING: 'PLACING';
@@ -369,14 +455,18 @@ PROCEDURE: 'PROCEDURE';
 PROCEDURES: 'PROCEDURES';
 PROPERTIES: 'PROPERTIES';
 PURGE: 'PURGE';
+QUALIFY: 'QUALIFY';
 QUARTER: 'QUARTER';
 QUERY: 'QUERY';
+QUOTES: 'QUOTES';
 RANGE: 'RANGE';
+READ: 'READ';
 READS: 'READS';
 REAL: 'REAL';
 RECORDREADER: 'RECORDREADER';
 RECORDWRITER: 'RECORDWRITER';
 RECOVER: 'RECOVER';
+RECURSION: 'RECURSION';
 RECURSIVE: 'RECURSIVE';
 REDUCE: 'REDUCE';
 REFERENCES: 'REFERENCES';
@@ -391,6 +481,7 @@ RESET: 'RESET';
 RESPECT: 'RESPECT';
 RESTRICT: 'RESTRICT';
 RETURN: 'RETURN';
+RETURNING: 'RETURNING';
 RETURNS: 'RETURNS';
 REVOKE: 'REVOKE';
 RIGHT: 'RIGHT';
@@ -403,12 +494,14 @@ ROW: 'ROW';
 ROWS: 'ROWS';
 SECOND: 'SECOND';
 SECONDS: 'SECONDS';
+SCD: 'SCD';
 SCHEMA: 'SCHEMA';
 SCHEMAS: 'SCHEMAS';
 SECURITY: 'SECURITY';
 SELECT: 'SELECT';
 SEMI: 'SEMI';
 SEPARATED: 'SEPARATED';
+SEQUENCE: 'SEQUENCE';
 SERDE: 'SERDE';
 SERDEPROPERTIES: 'SERDEPROPERTIES';
 SESSION_USER: 'SESSION_USER';
@@ -417,6 +510,7 @@ SETMINUS: 'MINUS';
 SETS: 'SETS';
 SHORT: 'SHORT';
 SHOW: 'SHOW';
+SIMILARITY: 'SIMILARITY';
 SINGLE: 'SINGLE';
 SKEWED: 'SKEWED';
 SMALLINT: 'SMALLINT';
@@ -432,13 +526,17 @@ START: 'START';
 STATISTICS: 'STATISTICS';
 STORED: 'STORED';
 STRATIFY: 'STRATIFY';
+STREAM: 'STREAM';
+STREAMING: 'STREAMING';
 STRING: 'STRING';
 STRUCT: 'STRUCT' {incComplexTypeLevelCounter();};
 SUBSTR: 'SUBSTR';
 SUBSTRING: 'SUBSTRING';
 SYNC: 'SYNC';
+SYSTEM: 'SYSTEM';
 SYSTEM_TIME: 'SYSTEM_TIME';
 SYSTEM_VERSION: 'SYSTEM_VERSION';
+SYSTEM_PATH: 'SYSTEM_PATH';
 TABLE: 'TABLE';
 TABLES: 'TABLES';
 TABLESAMPLE: 'TABLESAMPLE';
@@ -458,6 +556,7 @@ TINYINT: 'TINYINT';
 TO: 'TO';
 EXECUTE: 'EXECUTE';
 TOUCH: 'TOUCH';
+TRACK: 'TRACK';
 TRAILING: 'TRAILING';
 TRANSACTION: 'TRANSACTION';
 TRANSACTIONS: 'TRANSACTIONS';
@@ -470,14 +569,19 @@ TYPE: 'TYPE';
 UNARCHIVE: 'UNARCHIVE';
 UNBOUNDED: 'UNBOUNDED';
 UNCACHE: 'UNCACHE';
+UNCONDITIONAL: 'UNCONDITIONAL';
+UNIFORM: 'UNIFORM';
 UNION: 'UNION';
 UNIQUE: 'UNIQUE';
 UNKNOWN: 'UNKNOWN';
 UNLOCK: 'UNLOCK';
+UNNEST: 'UNNEST';
+UNORDERED: 'UNORDERED';
 UNPIVOT: 'UNPIVOT';
 UNSET: 'UNSET';
 UNTIL: 'UNTIL';
 UPDATE: 'UPDATE';
+UPDATES: 'UPDATES';
 USE: 'USE';
 USER: 'USER';
 USING: 'USING';
@@ -491,14 +595,18 @@ VERSION: 'VERSION';
 VIEW: 'VIEW';
 VIEWS: 'VIEWS';
 VOID: 'VOID';
+WATERMARK: 'WATERMARK';
 WEEK: 'WEEK';
 WEEKS: 'WEEKS';
 WHEN: 'WHEN';
 WHERE: 'WHERE';
 WHILE: 'WHILE';
+WIDTH: 'WIDTH';
 WINDOW: 'WINDOW';
 WITH: 'WITH';
 WITHIN: 'WITHIN';
+WITHOUT: 'WITHOUT';
+WRAPPER: 'WRAPPER';
 YEAR: 'YEAR';
 YEARS: 'YEARS';
 ZONE: 'ZONE';
@@ -532,6 +640,8 @@ OPERATOR_PIPE: '|>';
 HAT: '^';
 COLON: ':';
 DOUBLE_COLON: '::';
+AT_SIGN: '@';
+AT_VERSION: '@V';
 ARROW: '->';
 FAT_ARROW : '=>';
 HENT_START: '/*+';
@@ -539,13 +649,17 @@ HENT_END: '*/';
 QUESTION: '?';
 
 STRING_LITERAL
-    : '\'' ( ~('\''|'\\') | ('\\' .) )* '\''
+    : '\'' ( ~('\''|'\\') | ('\\' .) | ('\'' '\'') )* '\''
     | 'R\'' (~'\'')* '\''
     | 'R"'(~'"')* '"'
     ;
 
+BEGIN_DOLLAR_QUOTED_STRING
+    : DOLLAR_QUOTED_TAG {tags.push(getText());} -> pushMode(DOLLAR_QUOTED_STRING_MODE)
+    ;
+
 DOUBLEQUOTED_STRING
-    :'"' ( ~('"'|'\\') | ('\\' .) )* '"'
+    :'"' ( ~('"'|'\\') | '""' | ('\\' .) )* '"'
     ;
 
 // NOTE: If you move a numeric literal, you should modify `ParserUtils.toExprAlias()`
@@ -621,6 +735,10 @@ fragment LETTER
     : [A-Z]
     ;
 
+fragment DOLLAR_QUOTED_TAG
+    : '$' LETTER* '$'
+    ;
+
 fragment UNICODE_LETTER
     : [\p{L}]
     ;
@@ -630,7 +748,15 @@ SIMPLE_COMMENT
     ;
 
 BRACKETED_COMMENT
-    : '/*' {!isHint()}? ( BRACKETED_COMMENT | . )*? ('*/' | {markUnclosedComment();} EOF) -> channel(HIDDEN)
+    : '/*' {!isHint()}? COMMENT_BODY ('*/' | {markUnclosedComment();} EOF) -> channel(HIDDEN)
+    ;
+
+fragment COMMENT_BODY
+    : (NESTED_BRACKETED_COMMENT | .)*?
+    ;
+
+fragment NESTED_BRACKETED_COMMENT
+    : '/*' COMMENT_BODY ('*/' | EOF)
     ;
 
 WS
@@ -642,4 +768,14 @@ WS
 // when splitting statements with DelimiterLexer
 UNRECOGNIZED
     : .
+    ;
+
+mode DOLLAR_QUOTED_STRING_MODE;
+DOLLAR_QUOTED_STRING_BODY
+    : ~'$'+
+    | '$' ~'$'*
+    ;
+
+END_DOLLAR_QUOTED_STRING
+    : DOLLAR_QUOTED_TAG {getText().equals(tags.peek())}? {tags.pop();} -> popMode
     ;

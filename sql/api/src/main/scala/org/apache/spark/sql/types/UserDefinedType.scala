@@ -93,7 +93,23 @@ abstract class UserDefinedType[UserType >: Null] extends DataType with Serializa
     case _ => false
   }
 
-  override def catalogString: String = sqlType.simpleString
+  override def catalogString: String = sqlType.catalogString
+
+  /**
+   * This method is used to convert the value of a UDT to a string representation.
+   *
+   * By default, it simply calls `toString` on the object.
+   *
+   * @param obj
+   *   The object to convert to a string.
+   * @return
+   *   A string representation of the object.
+   * @since 4.1.0
+   */
+  @Since("4.1.0")
+  def stringifyValue(obj: Any): String = {
+    obj.toString
+  }
 }
 
 private[spark] object UserDefinedType {
@@ -138,9 +154,9 @@ private[sql] class PythonUserDefinedType(
   }
 
   override def equals(other: Any): Boolean = other match {
-    case that: PythonUserDefinedType => pyUDT == that.pyUDT
+    case that: PythonUserDefinedType => pyUDT == that.pyUDT && sqlType == that.sqlType
     case _ => false
   }
 
-  override def hashCode(): Int = Objects.hashCode(pyUDT)
+  override def hashCode(): Int = Objects.hash(pyUDT, sqlType)
 }

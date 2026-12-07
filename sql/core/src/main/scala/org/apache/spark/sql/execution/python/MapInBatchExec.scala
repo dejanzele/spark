@@ -30,10 +30,9 @@ import org.apache.spark.sql.execution.UnaryExecNode
  * A relation produced by applying a function that takes an iterator of batches
  * such as pandas DataFrame or PyArrow's record batches, and outputs an iterator of them.
  *
- * This is somewhat similar with [[FlatMapGroupsInPandasExec]] and
- * `org.apache.spark.sql.catalyst.plans.logical.MapPartitionsInRWithArrow`
+ * This is somewhat similar with [[FlatMapGroupsInPandasExec]].
  */
-trait MapInBatchExec extends UnaryExecNode with PythonSQLMetrics {
+trait MapInBatchExec extends UnaryExecNode with PythonPhaseMetrics {
   protected val func: Expression
   protected val pythonEvalType: Int
 
@@ -44,6 +43,12 @@ trait MapInBatchExec extends UnaryExecNode with PythonSQLMetrics {
   override def producedAttributes: AttributeSet = AttributeSet(output)
 
   private[this] val jobArtifactUUID = JobArtifactSet.getCurrentJobArtifactState.map(_.uuid)
+  private[this] val sessionUUID = {
+    Option(session).collect {
+      case session if session.sessionState.conf.pythonWorkerLoggingEnabled =>
+        session.sessionUUID
+    }
+  }
 
   override def outputPartitioning: Partitioning = child.outputPartitioning
 
@@ -63,7 +68,8 @@ trait MapInBatchExec extends UnaryExecNode with PythonSQLMetrics {
       conf.arrowUseLargeVarTypes,
       pythonRunnerConf,
       pythonMetrics,
-      jobArtifactUUID)
+      jobArtifactUUID,
+      sessionUUID)
 
     val rdd = if (isBarrier) {
       val rddBarrier = child.execute().barrier()

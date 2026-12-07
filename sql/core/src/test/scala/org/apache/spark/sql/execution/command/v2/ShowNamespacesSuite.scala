@@ -22,10 +22,12 @@ import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.connector.catalog.BasicInMemoryTableCatalog
 import org.apache.spark.sql.execution.command
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.tags.DataSourceV2Test
 
 /**
  * The class contains tests for the `SHOW NAMESPACES` command to check V2 table catalogs.
  */
+@DataSourceV2Test
 class ShowNamespacesSuite extends command.ShowNamespacesSuiteBase with CommandSuiteBase {
   override def sparkConf: SparkConf = super.sparkConf
     .set("spark.sql.catalog.testcat_no_namespace", classOf[BasicInMemoryTableCatalog].getName)
@@ -44,11 +46,8 @@ class ShowNamespacesSuite extends command.ShowNamespacesSuiteBase with CommandSu
         exception = intercept[AnalysisException] {
           sql("SHOW NAMESPACES")
         },
-        condition = "_LEGACY_ERROR_TEMP_1184",
-        parameters = Map(
-          "plugin" -> "testcat_no_namespace",
-          "ability" -> "namespaces"
-        )
+        condition = "MISSING_CATALOG_ABILITY.NAMESPACES",
+        parameters = Map("plugin" -> "testcat_no_namespace")
       )
     }
   }
@@ -58,11 +57,8 @@ class ShowNamespacesSuite extends command.ShowNamespacesSuiteBase with CommandSu
       exception = intercept[AnalysisException] {
         sql("SHOW NAMESPACES in testcat_no_namespace")
       },
-      condition = "_LEGACY_ERROR_TEMP_1184",
-      parameters = Map(
-        "plugin" -> "testcat_no_namespace",
-        "ability" -> "namespaces"
-      )
+      condition = "MISSING_CATALOG_ABILITY.NAMESPACES",
+      parameters = Map("plugin" -> "testcat_no_namespace")
     )
   }
 }

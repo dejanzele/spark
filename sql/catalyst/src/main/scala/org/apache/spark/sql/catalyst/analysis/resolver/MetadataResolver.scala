@@ -17,15 +17,24 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import java.util.ArrayDeque
-
-import org.apache.spark.sql.catalyst.analysis.{RelationResolution, UnresolvedRelation}
-import org.apache.spark.sql.catalyst.expressions.{Expression, SubqueryExpression}
+import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.analysis.{
+  RelationResolution,
+  UnresolvedRelation,
+  UnresolvedStarExceptOrReplace
+}
 import org.apache.spark.sql.catalyst.plans.logical.{
   AnalysisHelper,
   LogicalPlan,
+  OneRowRelation,
+  Project,
   SubqueryAlias,
   UnresolvedWith
+}
+import org.apache.spark.sql.catalyst.trees.TreePattern.{
+  UNRESOLVED_RELATION,
+  UNRESOLVED_STAR_EXCEPT_OR_REPLACE,
+  UNRESOLVED_WITH
 }
 import org.apache.spark.sql.connector.catalog.CatalogManager
 
@@ -44,7 +53,8 @@ class MetadataResolver(
     override val catalogManager: CatalogManager,
     override val relationResolution: RelationResolution,
     override val extensions: Seq[ResolverExtension] = Seq.empty)
-    extends RelationMetadataProvider
+    extends SQLConfHelper
+    with RelationMetadataProvider
     with DelegatesResolutionToExtensions {
   override val relationsWithResolvedMetadata = new RelationsWithResolvedMetadata
 
@@ -63,89 +73,123 @@ class MetadataResolver(
    * extensions.
    */
   override def resolve(unresolvedPlan: LogicalPlan): Unit = {
-    traverseLogicalPlanTree(unresolvedPlan) {
-      case unresolvedRelation: UnresolvedRelation =>
-        val relationId = relationIdFromUnresolvedRelation(unresolvedRelation)
+    handleAllUnresolvedRelations(unresolvedPlan)
+  }
 
-        if (!relationsWithResolvedMetadata.containsKey(relationId)) {
-          val relationAfterDefaultResolution =
-            resolveRelation(unresolvedRelation).getOrElse(unresolvedRelation)
+  /**
+   * Traverse the `unresolvedPlan` and handle all the [[UnresolvedRelation]]s.
+   *
+   * [[UnresolvedWith]]s are matched explicitly, because they don't expose their CTE definitions
+   * as children. Operators carrying an [[UnresolvedStarExceptOrReplace]] are matched explicitly for
+   * the same reason: it is a leaf expression, so its replacement expressions (e.g. a scalar
+   * subquery in a pipe `|> SET` target) are not children and relations nested in them would
+   * otherwise be invisible to this traversal.
+   */
+  private def handleAllUnresolvedRelations(unresolvedPlan: LogicalPlan): Unit = {
+    AnalysisHelper.allowInvokingTransformsInAnalyzer {
+      unresolvedPlan.transformDownWithSubqueriesAndPruning(
+        _.containsAnyPattern(
+          UNRESOLVED_RELATION,
+          UNRESOLVED_STAR_EXCEPT_OR_REPLACE,
+          UNRESOLVED_WITH
+        )
+      ) {
+        case unresolvedRelation: UnresolvedRelation =>
+          tryResolveRelation(unresolvedRelation)
 
-          val relationAfterExtensionResolution = relationAfterDefaultResolution match {
-            case subqueryAlias: SubqueryAlias =>
-              tryDelegateResolutionToExtension(subqueryAlias.child, prohibitedResolver).map {
-                relation =>
-                  subqueryAlias.copy(child = relation)
-              }
-            case _ =>
-              tryDelegateResolutionToExtension(relationAfterDefaultResolution, prohibitedResolver)
+          unresolvedRelation
+
+        case unresolvedWith: UnresolvedWith =>
+          for (cteRelation <- unresolvedWith.cteRelations) {
+            handleAllUnresolvedRelations(cteRelation.plan)
           }
 
-          relationAfterExtensionResolution.getOrElse(relationAfterDefaultResolution) match {
-            case _: UnresolvedRelation =>
-            case relationWithResolvedMetadata =>
-              relationsWithResolvedMetadata.put(
-                relationId,
-                relationWithResolvedMetadata
-              )
-          }
-        }
-      case _ =>
+          unresolvedWith
+
+        case operator if carriesStarExceptOrReplace(operator) =>
+          handleStarExceptOrReplaceReplacements(operator)
+
+          operator
+      }
     }
   }
 
   /**
+   * True if `operator`'s own expressions carry an [[UnresolvedStarExceptOrReplace]]. Matched on the
+   * node's tree pattern so this is a cheap bit test rather than an expression-tree walk.
+   */
+  private def carriesStarExceptOrReplace(operator: LogicalPlan): Boolean =
+    operator.expressions.exists(_.containsPattern(UNRESOLVED_STAR_EXCEPT_OR_REPLACE))
+
+  /**
+   * Resolves metadata of relations nested in the replacement expressions of every
+   * [[UnresolvedStarExceptOrReplace]] carried by `operator`. The replacements are wrapped in a
+   * synthetic [[Project]] so the standard relation traversal descends into their subqueries.
+   */
+  private def handleStarExceptOrReplaceReplacements(operator: LogicalPlan): Unit = {
+    operator.expressions.foreach(_.foreach {
+      case star: UnresolvedStarExceptOrReplace =>
+        star.replacements.foreach { replacements =>
+          handleAllUnresolvedRelations(Project(replacements, OneRowRelation()))
+        }
+      case _ =>
+    })
+  }
+
+  def tryResolveRelation(unresolvedRelation: UnresolvedRelation): Unit = {
+    val relationId = relationIdFromUnresolvedRelation(unresolvedRelation)
+
+    if (!relationsWithResolvedMetadata.containsKey(relationId)) {
+      val relationAfterDefaultResolution = resolveRelation(unresolvedRelation)
+
+      val relationAfterExtensionResolution = tryDelegateResolutionToExtension(
+        relationAfterDefaultResolution
+      )
+
+      relationAfterExtensionResolution.getOrElse(relationAfterDefaultResolution) match {
+        case _: UnresolvedRelation =>
+        case relationWithResolvedMetadata =>
+          relationsWithResolvedMetadata.put(
+            relationId,
+            relationWithResolvedMetadata
+          )
+      }
+    }
+  }
+  /**
    * Resolves the metadata for the given unresolved relation and returns a relation with the
    * resolved metadata. This method is blocking.
    */
-  private def resolveRelation(unresolvedRelation: UnresolvedRelation): Option[LogicalPlan] =
-    AnalysisHelper.allowInvokingTransformsInAnalyzer {
-      relationResolution.resolveRelation(
-        u = unresolvedRelation
-      )
+  private def resolveRelation(unresolvedRelation: UnresolvedRelation): LogicalPlan = {
+    relationResolution
+      .resolveRelation(unresolvedRelation)
+      .getOrElse(unresolvedRelation)
+  }
+
+  private def tryDelegateResolutionToExtension(
+      relationAfterDefaultResolution: LogicalPlan): Option[LogicalPlan] = {
+    relationAfterDefaultResolution match {
+      case subqueryAlias: SubqueryAlias =>
+        runExtensions(subqueryAlias.child).map { relation =>
+          subqueryAlias.copy(child = relation)
+        }
+      case _ =>
+        runExtensions(relationAfterDefaultResolution)
     }
+  }
 
-  /**
-   * Traverse the logical plan tree from `root` in a pre-order DFS manner and apply `visitor` to
-   * each node. This function handles the whole operator tree, its child expression subqueries and
-   * inner children (e.g. [[UnresolvedWith]] CTE definitions).
-   */
-  private def traverseLogicalPlanTree(root: LogicalPlan)(visitor: LogicalPlan => Unit) = {
-    val stack = new ArrayDeque[Either[LogicalPlan, Expression]]
-    stack.push(Left(root))
+  private def runExtensions(relationAfterDefaultResolution: LogicalPlan): Option[LogicalPlan] = {
+    super.tryDelegateResolutionToExtension(relationAfterDefaultResolution, prohibitedResolver)
+  }
 
-    while (!stack.isEmpty) {
-      stack.pop() match {
-        case Left(logicalPlan) =>
-          visitor(logicalPlan)
-
-          logicalPlan match {
-            case unresolvedWith: UnresolvedWith =>
-              for (cteRelation <- unresolvedWith.cteRelations) {
-                stack.push(Left(cteRelation._2))
-              }
-
-              stack.push(Left(unresolvedWith.child))
-            case _ =>
-              for (child <- logicalPlan.children) {
-                stack.push(Left(child))
-              }
-
-              for (expression <- logicalPlan.expressions) {
-                stack.push(Right(expression))
-              }
-          }
-        case Right(expression) =>
-          for (child <- expression.children) {
-            stack.push(Right(child))
-          }
-
-          expression match {
-            case subqueryExpression: SubqueryExpression =>
-              stack.push(Left(subqueryExpression.plan))
-            case _ =>
-          }
+  private[sql] object TestOnly {
+    def getRelationsWithResolvedMetadata: RelationsWithResolvedMetadata = {
+      val result = new RelationsWithResolvedMetadata
+      relationsWithResolvedMetadata.forEach {
+        case (relationId, relationWithResolvedMetadata) =>
+          result.put(relationId, relationWithResolvedMetadata)
       }
+      result
     }
   }
 }

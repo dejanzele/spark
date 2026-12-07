@@ -17,12 +17,12 @@
 import warnings
 from abc import ABC, abstractmethod
 from enum import Enum
-from typing import Dict, Optional, TypeVar, cast, Iterable, TYPE_CHECKING, List
+from pickle import PicklingError
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Optional, TypeVar, cast
 
 from pyspark.errors.exceptions.tblib import Traceback
 from pyspark.errors.utils import ErrorClassesReader
 from pyspark.logger import PySparkLogger
-from pickle import PicklingError
 
 if TYPE_CHECKING:
     from pyspark.sql.types import Row
@@ -49,7 +49,7 @@ class PySparkException(Exception):
 
         if message is None:
             self._message = self._error_reader.get_error_message(
-                cast(str, errorClass), cast(Dict[str, str], messageParameters)
+                cast(str, errorClass), messageParameters or {}
             )
         else:
             self._message = message
@@ -110,7 +110,7 @@ class PySparkException(Exception):
         """
         Returns an SQLSTATE as a string.
 
-        Errors generated in Python have no SQLSTATE, so it always returns None.
+        If the errorClass has no corresponding SQLSTATE, it returns None.
 
         .. versionadded:: 3.4.0
 
@@ -121,7 +121,7 @@ class PySparkException(Exception):
         :meth:`PySparkException.getMessageParameters`
         :meth:`PySparkException.getQueryContext`
         """
-        return None
+        return self._error_reader.get_sqlstate(self._errorClass)
 
     def getMessage(self) -> str:
         """
@@ -137,6 +137,23 @@ class PySparkException(Exception):
         :meth:`PySparkException.getSqlState`
         """
         return f"[{self.getCondition()}] {self._message}"
+
+    def getBreakingChangeInfo(self) -> Optional[Dict[str, Any]]:
+        """
+        Returns the breaking change info for an error, or None.
+
+        Breaking change info is a dict with two fields:
+
+        migration_message: list of str
+            A message explaining how the user can migrate their job to work
+                with the breaking change.
+
+        mitigation_config:
+            A dict with key: str and value: str fields.
+            A spark config flag that can be used to mitigate the
+                breaking change.
+        """
+        return self._error_reader.get_breaking_change_info(self._errorClass)
 
     def getQueryContext(self) -> List["QueryContext"]:
         """
@@ -159,6 +176,7 @@ class PySparkException(Exception):
         if context:
             if context.contextType().name == "DataFrame":
                 logger = PySparkLogger.getLogger("DataFrameQueryContextLogger")
+                logger.propagate = False
                 call_site = context.callSite().split(":")
                 line = call_site[1] if len(call_site) == 2 else ""
                 logger.exception(
@@ -170,6 +188,7 @@ class PySparkException(Exception):
                 )
             else:
                 logger = PySparkLogger.getLogger("SQLQueryContextLogger")
+                logger.propagate = False
                 logger.exception(
                     self.getMessage(),
                     errorClass=self.getCondition(),
@@ -348,13 +367,6 @@ class PySparkPicklingError(PySparkException, PicklingError):
     """
 
 
-class RetriesExceeded(PySparkException):
-    """
-    Represents an exception which is considered retriable, but retry limits
-    were exceeded
-    """
-
-
 class PySparkKeyError(PySparkException, KeyError):
     """
     Wrapper class for KeyError to support error classes.
@@ -422,14 +434,18 @@ class QueryContext(ABC):
     @abstractmethod
     def startIndex(self) -> int:
         """
-        The starting index in the query text which throws the exception. The index starts from 0.
+        The starting index in the query text which throws the exception.
+
+        The index is a 0-based Unicode code-point offset.
         """
         ...
 
     @abstractmethod
     def stopIndex(self) -> int:
         """
-        The stopping index in the query which throws the exception. The index starts from 0.
+        The stopping index in the query text which throws the exception.
+
+        The index is a 0-based Unicode code-point offset, inclusive.
         """
         ...
 

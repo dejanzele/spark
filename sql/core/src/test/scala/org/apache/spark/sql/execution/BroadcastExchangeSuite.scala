@@ -32,8 +32,7 @@ import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.ExtendedSQLTest
 
 @ExtendedSQLTest
-class BroadcastExchangeSuite extends SparkPlanTest
-  with SharedSparkSession
+class BroadcastExchangeSuite extends SharedSparkSession
   with AdaptiveSparkPlanHelper {
 
   import testImplicits._
@@ -96,6 +95,32 @@ class BroadcastExchangeSuite extends SparkPlanTest
         joinDF.queryExecution.executedPlan) { case p: BroadcastExchangeExec => p }
       assert(broadcastExchangeExec.size == 1, "one and only BroadcastExchangeExec")
       assert(joinDF.collect().length == 1)
+    }
+  }
+
+  test("SPARK-52962: broadcast exchange should not reset metrics") {
+    val df = spark.range(1).toDF()
+    val joinDF = df.join(broadcast(df), "id")
+    joinDF.collect()
+    val broadcastExchangeExec = collect(
+      joinDF.queryExecution.executedPlan) { case p: BroadcastExchangeExec => p }
+    assert(broadcastExchangeExec.size == 1, "one and only BroadcastExchangeExec")
+
+    val broadcastExchangeNode = broadcastExchangeExec.head
+    val metrics = broadcastExchangeNode.metrics
+    assert(metrics("numOutputRows").value == 1)
+    broadcastExchangeNode.resetMetrics()
+    assert(metrics("numOutputRows").value == 1)
+  }
+
+  test("SPARK-56455: broadcast should fail when table size exceeds maxBroadcastTableSize") {
+    withSQLConf(SQLConf.MAX_BROADCAST_TABLE_SIZE.key -> "100") {
+      val df = spark.range(1000).toDF()
+      val joinDF = df.join(broadcast(df), "id")
+      val ex = intercept[SparkException] {
+        joinDF.collect()
+      }
+      assert(ex.getCondition == "_LEGACY_ERROR_TEMP_2249")
     }
   }
 }

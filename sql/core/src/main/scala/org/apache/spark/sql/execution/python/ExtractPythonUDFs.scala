@@ -22,14 +22,15 @@ import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.SparkException
 import org.apache.spark.api.python.PythonEvalType
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.REASON
 import org.apache.spark.sql.catalyst.expressions._
+import org.apache.spark.sql.catalyst.expressions.PythonUDF.{canonicalizeDeterministic,
+  correctEvalType, isScalarPythonUDF}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateExpression
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
-import org.apache.spark.sql.types._
 
 
 /**
@@ -48,14 +49,16 @@ object ExtractPythonUDFFromAggregate extends Rule[LogicalPlan] {
 
   private def hasPythonUdfOverAggregate(expr: Expression, agg: Aggregate): Boolean = {
     expr.exists {
-      e => PythonUDF.isScalarPythonUDF(e) &&
-        (e.references.isEmpty || e.exists(belongAggregate(_, agg)))
+      e => isScalarPythonUDF(e) && (e.references.isEmpty || e.exists(belongAggregate(_, agg)))
     }
   }
 
   private def extract(agg: Aggregate): LogicalPlan = {
     val projList = new ArrayBuffer[NamedExpression]()
     val aggExpr = new ArrayBuffer[NamedExpression]()
+    // Equal deterministic expressions share an alias, so that equal calls over them stay equal
+    // and are evaluated once.
+    val aliases = mutable.HashMap[Expression, NamedExpression]()
     agg.aggregateExpressions.foreach { expr =>
       if (hasPythonUdfOverAggregate(expr, agg)) {
         // Python UDF can only be evaluated after aggregate
@@ -63,9 +66,13 @@ object ExtractPythonUDFFromAggregate extends Rule[LogicalPlan] {
           case e: Expression if belongAggregate(e, agg) =>
             val alias = e match {
               case a: NamedExpression => a
+              case o if o.deterministic =>
+                aliases.getOrElseUpdate(o.canonicalized, Alias(o, "agg")())
               case o => Alias(e, "agg")()
             }
-            aggExpr += alias
+            if (!aggExpr.exists(_.exprId == alias.exprId)) {
+              aggExpr += alias
+            }
             alias.toAttribute
         }
         projList += newE.asInstanceOf[NamedExpression]
@@ -92,7 +99,7 @@ object ExtractPythonUDFFromAggregate extends Rule[LogicalPlan] {
  */
 object ExtractGroupingPythonUDFFromAggregate extends Rule[LogicalPlan] {
   private def hasScalarPythonUDF(e: Expression): Boolean = {
-    e.exists(PythonUDF.isScalarPythonUDF)
+    e.exists(isScalarPythonUDF)
   }
 
   private def extract(agg: Aggregate): LogicalPlan = {
@@ -166,28 +173,92 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
   private type EvalTypeChecker = EvalType => Boolean
 
   private def hasScalarPythonUDF(e: Expression): Boolean = {
-    e.exists(PythonUDF.isScalarPythonUDF)
+    e.exists(isScalarPythonUDF)
   }
 
+  /**
+   * Return true if we should extract the current expression, including all of its current
+   * children (including UDF expression, and all others), to a logical node.
+   * The children of the expression can be UDF expressions, this would be nested chaining.
+   * If child UDF expressions were already extracted before, then this will just extract
+   * the current UDF expression, so they will end up in separate logical nodes. The child
+   * expressions will have been transformed to Attribute expressions referencing the child plan
+   * node's output.
+   *
+   * Return false if there is no single continuous chain of UDFs that can be extracted:
+   * - if there are other expression in-between, return false. In
+   *   below example, the caller will have to extract bar(baz()) separately first:
+   *   Query: foo(1 + bar(baz()))
+   *   Plan:
+   *   - PythonUDF (foo)
+   *      - Project
+   *         - PythonUDF (bar)
+   *           - PythonUDF (baz)
+   * - if the eval types of the UDF expressions in the chain differ, return false.
+   * - if the element-wise nesting depths of the UDF expressions in the chain differ, return false.
+   *   The worker runs a chain as one function under the outermost UDF's depth. In
+   *   transform(arr, x -> transform(f(x), y -> g(y))), g lifts to depth 2 and f to depth 1.
+   * - if a UDF has more than one child, e.g. foo(bar(), baz()), return false
+   * If we return false here, the expectation is that the recursive calls of
+   * collectEvaluableUDFsFromExpressions will then visit the children and extract them first to
+   * separate nodes.
+   */
   @scala.annotation.tailrec
-  private def canEvaluateInPython(e: PythonUDF): Boolean = {
+  private def shouldExtractUDFExpressionTree(
+      e: PythonUDF,
+      pythonUDFArrowFallbackOnUDT: Boolean): Boolean = {
     e.children match {
-      // single PythonUDF child could be chained and evaluated in Python
-      case Seq(u: PythonUDF) => correctEvalType(e) == correctEvalType(u) && canEvaluateInPython(u)
+      case Seq(child: PythonUDF) =>
+        correctEvalType(e, pythonUDFArrowFallbackOnUDT) ==
+          correctEvalType(child, pythonUDFArrowFallbackOnUDT) &&
+          e.elementwiseNestingDepth == child.elementwiseNestingDepth &&
+          shouldExtractUDFExpressionTree(child, pythonUDFArrowFallbackOnUDT)
       // Python UDF can't be evaluated directly in JVM
       case children => !children.exists(hasScalarPythonUDF)
     }
   }
 
-  private def collectEvaluableUDFsFromExpressions(expressions: Seq[Expression]): Seq[PythonUDF] = {
-    // If first UDF is SQL_SCALAR_PANDAS_ITER_UDF, then only return this UDF,
+  /**
+   * We use the following terminology:
+   * - chaining is the act of combining multiple UDFs into a single logical node. This can be
+   *   accomplished in different cases, for example:
+   *   - parallel chaining: if the UDFs are siblings, e.g., foo(x), bar(x),
+   *     where multiple independent UDFs are evaluated together over the same input
+   *   - nested chaining: if the UDFs are nested, e.g., foo(bar(...)),
+   *     where the output of one UDF feeds into the next in a sequential pipeline
+   *
+   * collectEvaluableUDFsFromExpressions returns a list of UDF expressions that can be planned
+   * together into one plan node. collectEvaluableUDFsFromExpressions will be called multiple times
+   * by recursive calls of extract(plan), until no more evaluable UDFs are found.
+   *
+   * As an example, consider the following expression tree:
+   * udf1(udf2(udf3(x)), udf4(x))), where all UDFs are PythonUDFs of the same evaltype.
+   * We can only fuse UDFs of the same eval type, and never UDFs of SQL_SCALAR_PANDAS_ITER_UDF.
+   * The following udf expressions will be returned:
+   * - First, we will return Seq(udf3, udf4), as these two UDFs must be evaluated first.
+   *   We return both in one Seq, as it is possible to do parallel fusing for udf3 an udf4.
+   * - As we can only chain UDFs with exactly one child, we will not fuse udf2 with its children.
+   *   But we can chain udf1 and udf2, so a later call to collectEvaluableUDFsFromExpressions will
+   *   return Seq(udf1, udf2).
+   */
+  private def collectEvaluableUDFsFromExpressions(
+      expressions: Seq[Expression],
+      pythonUDFArrowFallbackOnUDT: Boolean): Seq[PythonUDF] = {
+    // If first UDF is SQL_SCALAR_PANDAS_ITER_UDF or SQL_SCALAR_ARROW_ITER_UDF,
+    // then only return this UDF,
     // otherwise check if subsequent UDFs are of the same type as the first UDF. (since we can only
     // extract UDFs of the same eval type)
 
     var firstVisitedScalarUDFEvalType: Option[Int] = None
 
-    def canChainUDF(evalType: Int): Boolean = {
-      if (evalType == PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF) {
+    def canChainWithParallelUDFs(evalType: Int): Boolean = {
+      if (evalType == PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF ||
+        evalType == PythonEvalType.SQL_SCALAR_ARROW_ITER_UDF ||
+        // The lifted iterator flavors carry the same one-UDF-per-operator constraint as their base
+        // iterator types: the worker feeds a single iterator UDF, so they must not be
+        // parallel-fused with siblings (e.g. `transform(arr, x -> f(x) + g(x))` for iterator UDFs).
+        evalType == PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF ||
+        evalType == PythonEvalType.SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF) {
         false
       } else {
         evalType == firstVisitedScalarUDFEvalType.get
@@ -195,12 +266,14 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
     }
 
     def collectEvaluableUDFs(expr: Expression): Seq[PythonUDF] = expr match {
-      case udf: PythonUDF if PythonUDF.isScalarPythonUDF(udf) && canEvaluateInPython(udf)
+      case udf: PythonUDF if isScalarPythonUDF(udf)
+        && shouldExtractUDFExpressionTree(udf, pythonUDFArrowFallbackOnUDT)
         && firstVisitedScalarUDFEvalType.isEmpty =>
-        firstVisitedScalarUDFEvalType = Some(correctEvalType(udf))
+        firstVisitedScalarUDFEvalType = Some(correctEvalType(udf, pythonUDFArrowFallbackOnUDT))
         Seq(udf)
-      case udf: PythonUDF if PythonUDF.isScalarPythonUDF(udf) && canEvaluateInPython(udf)
-        && canChainUDF(correctEvalType(udf)) =>
+      case udf: PythonUDF if isScalarPythonUDF(udf)
+        && shouldExtractUDFExpressionTree(udf, pythonUDFArrowFallbackOnUDT)
+        && canChainWithParallelUDFs(correctEvalType(udf, pythonUDFArrowFallbackOnUDT)) =>
         Seq(udf)
       case e => e.children.flatMap(collectEvaluableUDFs)
     }
@@ -227,43 +300,33 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
     }
   }
 
-  private def canonicalizeDeterministic(u: PythonUDF) = {
-    if (u.deterministic) {
-      u.canonicalized.asInstanceOf[PythonUDF]
-    } else {
-      u
-    }
-  }
-
-  private def correctEvalType(udf: PythonUDF): Int = {
-    if (udf.evalType == PythonEvalType.SQL_ARROW_BATCHED_UDF) {
-      if (conf.pythonUDFArrowFallbackOnUDT &&
-        (containsUDT(udf.dataType) || udf.children.exists(expr => containsUDT(expr.dataType)))) {
-        PythonEvalType.SQL_BATCHED_UDF
-      } else {
-        PythonEvalType.SQL_ARROW_BATCHED_UDF
-      }
-    } else {
-      udf.evalType
-    }
-  }
-
-  private def containsUDT(dataType: DataType): Boolean = dataType match {
-    case _: UserDefinedType[_] => true
-    case ArrayType(elementType, _) => containsUDT(elementType)
-    case StructType(fields) => fields.exists(field => containsUDT(field.dataType))
-    case MapType(keyType, valueType, _) => containsUDT(keyType) || containsUDT(valueType)
-    case _ => false
-  }
-
   /**
    * Extract all the PythonUDFs from the current operator and evaluate them before the operator.
    */
   private def extract(plan: LogicalPlan): LogicalPlan = {
-    val udfs = ExpressionSet(collectEvaluableUDFsFromExpressions(plan.expressions))
+    val pythonUDFArrowFallbackOnUDT = conf.pythonUDFArrowFallbackOnUDT
+
+    // An `ExpressionSet` keeps every nondeterministic expression, so a nondeterministic call
+    // that the operator holds twice, as when a `Column` is selected twice, is in it twice. It is
+    // one call, with one `resultId`, and is evaluated once.
+    val udfs0 = ExpressionSet(
+      collectEvaluableUDFsFromExpressions(plan.expressions, pythonUDFArrowFallbackOnUDT))
       // ignore the PythonUDF that come from second/third aggregate, which is not used
       .filter(udf => udf.references.subsetOf(plan.inputSet))
-      .toSeq.asInstanceOf[Seq[PythonUDF]]
+      .toSeq.asInstanceOf[Seq[PythonUDF]].distinct
+    // Evaluate together only the UDFs that need the same condition (see `EvalOnlyWhen`), and
+    // the others in later calls of `extract`.
+    val conditions = EvalOnlyWhen.udfConditions(
+      plan.expressions,
+      isScalarPythonUDF,
+      e => canonicalizeDeterministic(e.asInstanceOf[PythonUDF]))
+    def conditionOf(udf: PythonUDF): Option[Expression] =
+      conditions.getOrElse(canonicalizeDeterministic(udf), None)
+    def sameCondition(a: Option[Expression], b: Option[Expression]): Boolean =
+      a.isDefined == b.isDefined && a.forall(x => b.exists(_.semanticEquals(x)))
+    // The condition of the group is the first UDF's; the eval node below reuses this value.
+    val groupCondition = udfs0.headOption.flatMap(conditionOf)
+    val udfs = udfs0.filter(udf => sameCondition(conditionOf(udf), groupCondition))
     if (udfs.isEmpty) {
       // If there aren't any, we are done.
       plan
@@ -278,20 +341,21 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
         }
         if (validUdfs.nonEmpty) {
           require(
-            validUdfs.forall(PythonUDF.isScalarPythonUDF),
+            validUdfs.forall(isScalarPythonUDF),
             "Can only extract scalar vectorized udf or sql batch udf")
 
           val resultAttrs = validUdfs.zipWithIndex.map { case (u, i) =>
             AttributeReference(s"pythonUDF$i", u.dataType)()
           }
 
-          val evalTypes = validUdfs.map(correctEvalType).toSet
+          val evalTypes = validUdfs.map(correctEvalType(_, pythonUDFArrowFallbackOnUDT)).toSet
           if (evalTypes.size != 1) {
             throw SparkException.internalError(
               "Expected udfs have the same evalType but got different evalTypes: " +
               evalTypes.mkString(","))
           }
           val evalType = evalTypes.head
+          val evalCondition = groupCondition.filter(_.references.subsetOf(child.outputSet))
           val evaluation = evalType match {
             case PythonEvalType.SQL_BATCHED_UDF =>
               if (validUdfs.exists(_.evalType != PythonEvalType.SQL_BATCHED_UDF)) {
@@ -300,10 +364,19 @@ object ExtractPythonUDFs extends Rule[LogicalPlan] with Logging {
                   log"${MDC(REASON, "UDT input or return type")}. " +
                   log"Falling back to non-Arrow-optimized UDF execution.")
               }
-              BatchEvalPython(validUdfs, resultAttrs, child)
-            case PythonEvalType.SQL_SCALAR_PANDAS_UDF | PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF
-                 | PythonEvalType.SQL_ARROW_BATCHED_UDF =>
-              ArrowEvalPython(validUdfs, resultAttrs, child, evalType)
+              BatchEvalPython(validUdfs, child.output, resultAttrs, child, evalCondition)
+            case PythonEvalType.SQL_SCALAR_PANDAS_UDF
+                 | PythonEvalType.SQL_SCALAR_PANDAS_ITER_UDF
+                 | PythonEvalType.SQL_ARROW_BATCHED_UDF
+                 | PythonEvalType.SQL_ARROW_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_BATCHED_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_SCALAR_PANDAS_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_SCALAR_PANDAS_ITER_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_SCALAR_ARROW_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_SCALAR_ARROW_ITER_ELEMENTWISE_UDF
+                 | PythonEvalType.SQL_SCALAR_ARROW_UDF
+                 | PythonEvalType.SQL_SCALAR_ARROW_ITER_UDF =>
+              ArrowEvalPython(validUdfs, child.output, resultAttrs, child, evalType, evalCondition)
             case _ =>
               throw SparkException.internalError("Unexpected UDF evalType")
           }
@@ -352,6 +425,10 @@ object ExtractPythonUDTFs extends Rule[LogicalPlan] {
           BatchEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child)
         case PythonEvalType.SQL_ARROW_TABLE_UDF =>
           ArrowEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child, func.evalType)
+        case PythonEvalType.SQL_ARROW_UDTF =>
+          ArrowEvalPythonUDTF(func, g.requiredChildOutput, g.generatorOutput, child, func.evalType)
+        case _ =>
+          throw SparkException.internalError(s"Unsupported UDTF eval type: ${func.evalType}")
       }
     }
   }

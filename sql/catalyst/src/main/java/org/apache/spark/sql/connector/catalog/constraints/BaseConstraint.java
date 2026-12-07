@@ -19,6 +19,7 @@ package org.apache.spark.sql.connector.catalog.constraints;
 
 import java.util.StringJoiner;
 
+import org.apache.spark.sql.catalyst.util.QuotingUtils;
 import org.apache.spark.sql.connector.expressions.NamedReference;
 
 abstract class BaseConstraint implements Constraint {
@@ -63,12 +64,16 @@ abstract class BaseConstraint implements Constraint {
 
   @Override
   public String toDDL() {
+    // The validation status is not included in the DDL output as it's not part of
+    // the Spark SQL syntax for constraints.
+    return "CONSTRAINT " + QuotingUtils.quoteIfNeeded(name) + " " + toDescription();
+  }
+
+  public String toDescription() {
     return String.format(
-        "CONSTRAINT %s %s %s %s %s",
-        name,
+        "%s %s %s",
         definition(),
         enforced ? "ENFORCED" : "NOT ENFORCED",
-        validationStatus,
         rely ? "RELY" : "NORELY");
   }
 

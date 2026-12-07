@@ -42,12 +42,30 @@ case class JavaMainAppResource(primaryResource: Option[String])
 
 @Stable
 @DeveloperApi
-@Since("2.4.0")
-case class PythonMainAppResource(primaryResource: String)
-  extends MainAppResource with NonJVMResource
+@Since("4.2.0")
+object JavaMainAppResource {
+  /** Java-friendly factory: creates with a specific resource path. */
+  def of(primaryResource: String): JavaMainAppResource =
+    JavaMainAppResource(Some(primaryResource))
+
+  /** Java-friendly factory: creates with no resource (uses spark-internal). */
+  def create(): JavaMainAppResource =
+    JavaMainAppResource(None)
+}
 
 @Stable
 @DeveloperApi
 @Since("2.4.0")
+case class PythonMainAppResource(primaryResource: String)
+  extends MainAppResource with NonJVMResource
+
+/**
+ * SparkR was removed in Apache Spark 5.0.0. This class is kept so that code referring to it
+ * still compiles, but building a driver pod for it fails.
+ */
+@Stable
+@DeveloperApi
+@Since("2.4.0")
+@deprecated("SparkR was removed in Apache Spark 5.0.0", "5.0.0")
 case class RMainAppResource(primaryResource: String)
   extends MainAppResource with NonJVMResource

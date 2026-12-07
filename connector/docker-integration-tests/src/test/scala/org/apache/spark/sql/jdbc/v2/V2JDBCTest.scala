@@ -17,23 +17,29 @@
 
 package org.apache.spark.sql.jdbc.v2
 
+import java.sql.SQLException
+
 import org.apache.logging.log4j.Level
 
+import org.apache.spark.SparkException
+import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.{AnalysisException, DataFrame}
 import org.apache.spark.sql.catalyst.analysis.{IndexAlreadyExistsException, NoSuchIndexException}
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Filter, Sample, Sort}
+import org.apache.spark.sql.connector.DataSourcePushdownTestUtils
 import org.apache.spark.sql.connector.catalog.{Catalogs, Identifier, TableCatalog}
 import org.apache.spark.sql.connector.catalog.index.SupportsIndex
 import org.apache.spark.sql.connector.expressions.NullOrdering
-import org.apache.spark.sql.connector.expressions.aggregate.GeneralAggregateFunc
-import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2ScanRelation, V1ScanWrapper}
+import org.apache.spark.sql.execution.datasources.jdbc.JDBCRDD
+import org.apache.spark.sql.execution.datasources.v2.jdbc.JDBCTableCatalog
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.jdbc.DockerIntegrationFunSuite
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
-import org.apache.spark.tags.DockerTest
 
-@DockerTest
-private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFunSuite {
+private[v2] trait V2JDBCTest
+  extends DataSourcePushdownTestUtils
+  with DockerIntegrationFunSuite
+  with SharedSparkSession {
   import testImplicits._
 
   val catalogName: String
@@ -53,6 +59,7 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       jdbcClientType: String = "STRING"): Metadata = new MetadataBuilder()
     .putLong("scale", 0)
     .putBoolean("isTimestampNTZ", false)
+    .putBoolean("preferTimestampNanos", false)
     .putBoolean("isSigned", dataType.isInstanceOf[NumericType])
     .putString("jdbcClientType", jdbcClientType)
     .build()
@@ -136,6 +143,60 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
         "url" -> "jdbc:.*",
         "tableName" -> s"`$tbl`")
     )
+  }
+
+  case class PartitioningInfo(
+      numPartitions: String,
+      lowerBound: String,
+      upperBound: String,
+      partitionColumn: String)
+  val tableNameToPartinioningOptions: Map[String, PartitioningInfo] = Map(
+    "employee" -> PartitioningInfo("4", "1", "8", "dept"),
+    // new_table is used in "SPARK-37038,SPARK-57040: Test TABLESAMPLE" test
+    "new_table" -> PartitioningInfo("4", "1", "20", "col1")
+  )
+
+  protected def getPartitioningInfo(testTableName: String): (String, Option[PartitioningInfo]) = {
+    tableNameToPartinioningOptions.get(testTableName) match {
+      case Some(partitionInfo) =>
+        val partitioningInfoString = Seq(
+          s"'numPartitions' '${partitionInfo.numPartitions}'",
+          s"'lowerBound' '${partitionInfo.lowerBound}'",
+          s"'upperBound' '${partitionInfo.upperBound}'",
+          s"'partitionColumn' '${partitionInfo.partitionColumn}'"
+        ).mkString(",")
+        (s"WITH ($partitioningInfoString)", Some(partitionInfo))
+      case _ => ("", None)
+    }
+  }
+
+  private def getTableOptions(
+      tableName: String,
+      partitioningEnabled: Boolean): (String, Option[PartitioningInfo]) = {
+    if (partitioningEnabled) {
+      getPartitioningInfo(tableName)
+    } else {
+      ("", None)
+    }
+  }
+
+  // This method is used to verify that the number of JDBCRDD partitions is
+  // equal to numPartitions
+  def multiplePartitionAdditionalCheck(
+      df: DataFrame,
+      partitioningInfo: Option[PartitioningInfo]): Unit = {
+    @scala.annotation.tailrec
+    def getJDBCRDD(rdd: RDD[_]): Option[JDBCRDD] = {
+      rdd match {
+        case jdbcRdd: JDBCRDD => Some(jdbcRdd)
+        case _ if rdd.firstParent != null => getJDBCRDD(rdd.firstParent)
+        case _ => None
+      }
+    }
+
+    val jdbcRdd = getJDBCRDD(df.rdd)
+    assert(jdbcRdd.isDefined && jdbcRdd.get.getNumPartitions ==
+      partitioningInfo.get.numPartitions.toInt)
   }
 
   test("SPARK-33034: ALTER TABLE ... add new columns") {
@@ -413,43 +474,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
 
   def supportsTableSample: Boolean = false
 
-  private def checkSamplePushed(df: DataFrame, pushed: Boolean = true): Unit = {
-    val sample = df.queryExecution.optimizedPlan.collect {
-      case s: Sample => s
-    }
-    if (pushed) {
-      assert(sample.isEmpty)
-    } else {
-      assert(sample.nonEmpty)
-    }
-  }
+  def supportsTableSampleSystem: Boolean = false
 
-  protected def checkFilterPushed(df: DataFrame, pushed: Boolean = true): Unit = {
-    val filter = df.queryExecution.optimizedPlan.collect {
-      case f: Filter => f
-    }
-    if (pushed) {
-      assert(filter.isEmpty)
-    } else {
-      assert(filter.nonEmpty)
-    }
-  }
+  /**
+   * Columns of the `ts_filter` table that Spark reads as TimestampType. A suite that returns a
+   * non-empty list must create `ts_filter (id, <columns>)` holding [[timestampFilterRows]] as UTC
+   * instants (zoned columns) or UTC wall-clock values (zoneless columns).
+   */
+  def timestampFilterColumns: Seq[String] = Nil
 
-  private def checkLimitPushed(df: DataFrame, limit: Option[Int]): Unit = {
-    df.queryExecution.optimizedPlan.collect {
-      case relation: DataSourceV2ScanRelation => relation.scan match {
-        case v1: V1ScanWrapper =>
-          assert(v1.pushedDownOperators.limit == limit)
-      }
-    }
-  }
-
-  private def checkColumnPruned(df: DataFrame, col: String): Unit = {
-    val scan = df.queryExecution.optimizedPlan.collectFirst {
-      case s: DataSourceV2ScanRelation => s
-    }.get
-    assert(scan.schema.names.sameElements(Seq(col)))
-  }
+  /** (id, UTC wall clock) rows of `ts_filter`, spread across the UTC, Chicago and LA day edges. */
+  protected val timestampFilterRows: Seq[(Int, String)] = Seq(
+    "2026-06-25 20:00:00", "2026-06-26 02:00:00", "2026-06-26 05:00:00",
+    "2026-06-26 12:00:00", "2026-06-26 20:00:00", "2026-06-26 23:00:00",
+    "2026-06-27 03:00:00", "2026-06-27 05:00:00").zipWithIndex.map(_.swap)
 
   test("SPARK-48172: Test CONTAINS") {
     val df1 = spark.sql(
@@ -680,58 +718,151 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
     assert(rows12(5).getString(0) === "special_character_underscorenot_present")
   }
 
-  test("SPARK-37038: Test TABLESAMPLE") {
+  // Whether the dialect can push down IS [NOT] NULL over a predicate operand, e.g.
+  // `(a = 10000) IS NULL`. MsSqlServer has no boolean type, so it cannot and Spark evaluates it.
+  protected def supportsIsNullOverPredicate: Boolean = true
+
+  test("SPARK-57243: IS [NOT] NULL over a composite operand is pushed down") {
+    val tbl = s"$catalogName.composite_is_null"
+    withTable(tbl) {
+      // b is a string label so the result type is the same across dialects (an INT column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (a INT, b VARCHAR(8))")
+      Seq[(Option[Int], String)]((Some(10000), "x"), (Some(20000), "y"), (None, "z"))
+        .toDF("a", "b").write.insertInto(tbl)
+
+      // Binary comparison operand must be parenthesized as `(a = 10000) IS [NOT] NULL`.
+      // The NULL row exercises the IS NULL branch: (NULL = 10000) is NULL, so it matches
+      // IS NULL and not IS NOT NULL. Dialects without a boolean type (e.g. SQL Server) cannot
+      // push this, but Spark evaluates it and returns the same rows.
+      val df1 = sql(s"SELECT b FROM $tbl WHERE (a = 10000) IS NOT NULL")
+      checkFilterPushed(df1, supportsIsNullOverPredicate)
+      assert(df1.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df2 = sql(s"SELECT b FROM $tbl WHERE (a = 10000) IS NULL")
+      checkFilterPushed(df2, supportsIsNullOverPredicate)
+      assert(df2.collect().map(_.getString(0)) === Array("z"))
+
+      // An arithmetic operand is not a predicate, so it is pushed down by every dialect.
+      val df3 = sql(s"SELECT b FROM $tbl WHERE (a + 10000) IS NOT NULL")
+      checkFilterPushed(df3)
+      assert(df3.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df4 = sql(s"SELECT b FROM $tbl WHERE (a + 10000) IS NULL")
+      checkFilterPushed(df4)
+      assert(df4.collect().map(_.getString(0)) === Array("z"))
+    }
+  }
+
+  test("SPARK-57988: IS [NOT] NULL over an IN operand is pushed down") {
+    val tbl = s"$catalogName.in_is_null"
+    withTable(tbl) {
+      // b is a string label so the result type is the same across dialects (an INT column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (a INT, b VARCHAR(8))")
+      Seq[(Option[Int], String)]((Some(10000), "x"), (Some(20000), "y"), (None, "z"))
+        .toDF("a", "b").write.insertInto(tbl)
+
+      // An IN operand must be parenthesized as `(a IN (...)) IS [NOT] NULL`; the unwrapped
+      // rendering `a IN (...) IS NOT NULL` is a syntax error on engines such as PostgreSQL.
+      // The NULL row exercises the IS NULL branch: (NULL IN (...)) is NULL, so it matches
+      // IS NULL and not IS NOT NULL. Dialects without a boolean type (e.g. SQL Server) cannot
+      // push this, but Spark evaluates it and returns the same rows.
+      val df1 = sql(s"SELECT b FROM $tbl WHERE (a IN (10000, 20000)) IS NOT NULL")
+      checkFilterPushed(df1, supportsIsNullOverPredicate)
+      assert(df1.collect().map(_.getString(0)).sorted === Array("x", "y"))
+
+      val df2 = sql(s"SELECT b FROM $tbl WHERE (a IN (10000, 20000)) IS NULL")
+      checkFilterPushed(df2, supportsIsNullOverPredicate)
+      assert(df2.collect().map(_.getString(0)) === Array("z"))
+    }
+  }
+
+  test("SPARK-57040: TABLESAMPLE with replacement is not pushed down") {
+    withTable(s"$catalogName.new_table") {
+      sql(s"CREATE TABLE $catalogName.new_table (col1 INT, col2 INT)")
+      spark.range(10).select($"id" * 2, $"id" * 2 + 1).write.insertInto(s"$catalogName.new_table")
+      val df = spark.read.table(s"$catalogName.new_table")
+        .sample(withReplacement = true, fraction = 0.5, seed = 12345)
+      checkSamplePushed(df, false)
+      assert(df.collect().length > 0)
+    }
+  }
+
+  val partitioningEnabledTestCase = Seq(true, false)
+  gridTest(
+    "SPARK-37038,SPARK-57040: Test TABLESAMPLE"
+  )(partitioningEnabledTestCase) { partitioningEnabled =>
     if (supportsTableSample) {
       withTable(s"$catalogName.new_table") {
         sql(s"CREATE TABLE $catalogName.new_table (col1 INT, col2 INT)")
         spark.range(10).select($"id" * 2, $"id" * 2 + 1).write.insertInto(s"$catalogName.new_table")
 
+        val (tableOptions, partitionInfo) = getTableOptions("new_table", partitioningEnabled)
         // sample push down + column pruning
-        val df1 = sql(s"SELECT col1 FROM $catalogName.new_table TABLESAMPLE (BUCKET 6 OUT OF 10)" +
-          " REPEATABLE (12345)")
+        val df1 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions " +
+          s"TABLESAMPLE (BUCKET 6 OUT OF 10) REPEATABLE (12345)")
         checkSamplePushed(df1)
         checkColumnPruned(df1, "col1")
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df1.collect().length < 10)
 
         // sample push down only
-        val df2 = sql(s"SELECT * FROM $catalogName.new_table TABLESAMPLE (50 PERCENT)" +
-          " REPEATABLE (12345)")
+        val df2 = sql(s"SELECT * FROM $catalogName.new_table $tableOptions " +
+          s"TABLESAMPLE (50 PERCENT) REPEATABLE (12345)")
         checkSamplePushed(df2)
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df2.collect().length < 10)
 
         // sample(BUCKET ... OUT OF) push down + limit push down + column pruning
-        val df3 = sql(s"SELECT col1 FROM $catalogName.new_table TABLESAMPLE (BUCKET 6 OUT OF 10)" +
-          " LIMIT 2")
+        val df3 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions " +
+          s"TABLESAMPLE (BUCKET 6 OUT OF 10) LIMIT 2")
         checkSamplePushed(df3)
         checkLimitPushed(df3, Some(2))
         checkColumnPruned(df3, "col1")
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df3.collect().length <= 2)
 
         // sample(... PERCENT) push down + limit push down + column pruning
-        val df4 = sql(s"SELECT col1 FROM $catalogName.new_table" +
+        val df4 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions" +
           " TABLESAMPLE (50 PERCENT) REPEATABLE (12345) LIMIT 2")
         checkSamplePushed(df4)
         checkLimitPushed(df4, Some(2))
         checkColumnPruned(df4, "col1")
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df4.collect().length <= 2)
 
         // sample push down + filter push down + limit push down
-        val df5 = sql(s"SELECT * FROM $catalogName.new_table" +
+        val df5 = sql(s"SELECT * FROM $catalogName.new_table $tableOptions" +
           " TABLESAMPLE (BUCKET 6 OUT OF 10) WHERE col1 > 0 LIMIT 2")
         checkSamplePushed(df5)
         checkFilterPushed(df5)
         checkLimitPushed(df5, Some(2))
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df5.collect().length <= 2)
 
         // sample + filter + limit + column pruning
         // sample pushed down, filer/limit not pushed down, column pruned
         // Todo: push down filter/limit
-        val df6 = sql(s"SELECT col1 FROM $catalogName.new_table" +
+        val df6 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions" +
           " TABLESAMPLE (BUCKET 6 OUT OF 10) WHERE col1 > 0 LIMIT 2")
         checkSamplePushed(df6)
         checkFilterPushed(df6, false)
         checkLimitPushed(df6, None)
         checkColumnPruned(df6, "col1")
+        if (partitioningEnabled) {
+          multiplePartitionAdditionalCheck(df1, partitionInfo)
+        }
         assert(df6.collect().length <= 2)
 
         // sample + limit
@@ -748,30 +879,51 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
         checkSamplePushed(df8, false)
         checkFilterPushed(df8)
         assert(df8.collect().length < 10)
+
+        // SYSTEM sampling pushdown
+        if (supportsTableSampleSystem) {
+          val df9 = sql(s"SELECT * FROM $catalogName.new_table $tableOptions " +
+            "TABLESAMPLE SYSTEM (50 PERCENT)")
+          checkSamplePushed(df9)
+          if (partitioningEnabled) {
+            multiplePartitionAdditionalCheck(df1, partitionInfo)
+          }
+          assert(df9.collect().length <= 10)
+
+          // SYSTEM sampling + column pruning
+          val df10 = sql(s"SELECT col1 FROM $catalogName.new_table $tableOptions " +
+            "TABLESAMPLE SYSTEM (50 PERCENT)")
+          checkSamplePushed(df10)
+          checkColumnPruned(df10, "col1")
+          if (partitioningEnabled) {
+            multiplePartitionAdditionalCheck(df1, partitionInfo)
+          }
+          assert(df10.collect().length <= 10)
+        }
       }
     }
   }
 
-  private def checkSortRemoved(df: DataFrame): Unit = {
-    val sorts = df.queryExecution.optimizedPlan.collect {
-      case s: Sort => s
-    }
-    assert(sorts.isEmpty)
-  }
-
-  private def checkOffsetPushed(df: DataFrame, offset: Option[Int]): Unit = {
-    df.queryExecution.optimizedPlan.collect {
-      case relation: DataSourceV2ScanRelation => relation.scan match {
-        case v1: V1ScanWrapper =>
-          assert(v1.pushedDownOperators.offset == offset)
-      }
-    }
-  }
-
-  test("simple scan with LIMIT") {
+  gridTest("simple scan")(partitioningEnabledTestCase) { partitioningEnabled =>
+    val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
     val df = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-      s"${caseConvert("employee")} WHERE dept > 0 LIMIT 1")
+      s"${caseConvert("employee")} $tableOptions")
+    checkFilterPushed(df)
+    if (partitioningEnabled) {
+      multiplePartitionAdditionalCheck(df, partitionInfo)
+    }
+    val rows = df.collect()
+    assert(rows.length == 5)
+  }
+
+  gridTest("simple scan with LIMIT")(partitioningEnabledTestCase) { partitioningEnabled =>
+    val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
+    val df = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
+      s"${caseConvert("employee")} $tableOptions WHERE dept > 0 LIMIT 1")
     checkLimitPushed(df, Some(1))
+    if (partitioningEnabled) {
+      multiplePartitionAdditionalCheck(df, partitionInfo)
+    }
     val rows = df.collect()
     assert(rows.length === 1)
     assert(rows(0).getString(0) === "amy")
@@ -779,12 +931,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
     assert(rows(0).getDouble(2) === 1000d)
   }
 
-  test("simple scan with top N") {
+  gridTest("simple scan with top N")(partitioningEnabledTestCase) { partitioningEnabled =>
     Seq(NullOrdering.values()).flatten.foreach { nullOrdering =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df1 = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-        s"${caseConvert("employee")} WHERE dept > 0 ORDER BY salary $nullOrdering LIMIT 1")
-      checkLimitPushed(df1, Some(1))
-      checkSortRemoved(df1)
+        s"${caseConvert("employee")} $tableOptions " +
+        s"WHERE dept > 0 ORDER BY salary $nullOrdering LIMIT 1")
+      if (partitioningEnabled) {
+        checkLimitRemoved(df1, false)
+        checkSortRemoved(df1, false)
+        multiplePartitionAdditionalCheck(df1, partitionInfo)
+      } else {
+        checkLimitPushed(df1, Some(1))
+        checkSortRemoved(df1)
+      }
       val rows1 = df1.collect()
       assert(rows1.length === 1)
       assert(rows1(0).getString(0) === "cathy")
@@ -792,9 +952,16 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(rows1(0).getDouble(2) === 1200d)
 
       val df2 = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-        s"${caseConvert("employee")} WHERE dept > 0 ORDER BY bonus DESC $nullOrdering LIMIT 1")
-      checkLimitPushed(df2, Some(1))
-      checkSortRemoved(df2)
+        s"${caseConvert("employee")} $tableOptions " +
+        s"WHERE dept > 0 ORDER BY bonus DESC $nullOrdering LIMIT 1")
+      if (partitioningEnabled) {
+        checkLimitRemoved(df2, false)
+        checkSortRemoved(df2, false)
+        multiplePartitionAdditionalCheck(df2, partitionInfo)
+      } else {
+        checkLimitPushed(df2, Some(1))
+        checkSortRemoved(df2)
+      }
       val rows2 = df2.collect()
       assert(rows2.length === 1)
       assert(rows2(0).getString(0) === "david")
@@ -803,22 +970,40 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
     }
   }
 
-  test("simple scan with OFFSET") {
+  gridTest("simple scan with OFFSET")(partitioningEnabledTestCase) { partitioningEnabled =>
+    val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
     val df = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-      s"${caseConvert("employee")} WHERE dept > 0 OFFSET 4")
-    checkOffsetPushed(df, Some(4))
+      s"${caseConvert("employee")} $tableOptions WHERE dept > 0 OFFSET 4")
+    if (partitioningEnabled) {
+      // Offset is not supported when numPartitions > 1
+      checkOffsetRemoved(df, false)
+      multiplePartitionAdditionalCheck(df, partitionInfo)
+    } else {
+      checkOffsetPushed(df, Some(4))
+    }
     val rows = df.collect()
     assert(rows.length === 1)
+    assert(rows(0).getString(0) === "jen")
     assert(rows(0).getString(0) === "jen")
     assert(rows(0).getDecimal(1) === new java.math.BigDecimal("12000.00"))
     assert(rows(0).getDouble(2) === 1200d)
   }
 
-  test("simple scan with LIMIT and OFFSET") {
+  gridTest(
+    "simple scan with LIMIT and OFFSET"
+  )(partitioningEnabledTestCase) { partitioningEnabled =>
+    val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
     val df = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-      s"${caseConvert("employee")} WHERE dept > 0 LIMIT 1 OFFSET 2")
-    checkLimitPushed(df, Some(3))
-    checkOffsetPushed(df, Some(2))
+      s"${caseConvert("employee")} $tableOptions WHERE dept > 0 LIMIT 1 OFFSET 2")
+    if (partitioningEnabled) {
+      // Limit and Offset is not pushed down when numPartitions > 1
+      checkLimitRemoved(df, false)
+      checkOffsetRemoved(df, false)
+      multiplePartitionAdditionalCheck(df, partitionInfo)
+    } else {
+      checkLimitPushed(df, Some(3))
+      checkOffsetPushed(df, Some(2))
+    }
     val rows = df.collect()
     assert(rows.length === 1)
     assert(rows(0).getString(0) === "cathy")
@@ -826,14 +1011,25 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
     assert(rows(0).getDouble(2) === 1200d)
   }
 
-  test("simple scan with paging: top N and OFFSET") {
+  gridTest("simple scan with paging: top N and OFFSET")(partitioningEnabledTestCase) {
+    partitioningEnabled =>
     Seq(NullOrdering.values()).flatten.foreach { nullOrdering =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df1 = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-        s"${caseConvert("employee")}" +
+        s"${caseConvert("employee")} $tableOptions" +
         s" WHERE dept > 0 ORDER BY salary $nullOrdering, bonus LIMIT 1 OFFSET 2")
-      checkLimitPushed(df1, Some(3))
-      checkOffsetPushed(df1, Some(2))
-      checkSortRemoved(df1)
+      if (partitioningEnabled) {
+        // Sort is not supported when numPartitions > 1 and therefore limit and offset are
+        // not removed as well.
+        checkLimitRemoved(df1, false)
+        checkOffsetRemoved(df1, false)
+        checkSortRemoved(df1, false)
+        multiplePartitionAdditionalCheck(df1, partitionInfo)
+      } else {
+        checkLimitPushed(df1, Some(3))
+        checkOffsetPushed(df1, Some(2))
+        checkSortRemoved(df1)
+      }
       val rows1 = df1.collect()
       assert(rows1.length === 1)
       assert(rows1(0).getString(0) === "david")
@@ -841,37 +1037,24 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(rows1(0).getDouble(2) === 1300d)
 
       val df2 = sql(s"SELECT name, salary, bonus FROM $catalogAndNamespace." +
-        s"${caseConvert("employee")}" +
+        s"${caseConvert("employee")} $tableOptions" +
         s" WHERE dept > 0 ORDER BY salary DESC $nullOrdering, bonus LIMIT 1 OFFSET 2")
-      checkLimitPushed(df2, Some(3))
-      checkOffsetPushed(df2, Some(2))
-      checkSortRemoved(df2)
+
+      if (tableOptions.isEmpty) {
+        checkLimitPushed(df2, Some(3))
+        checkOffsetPushed(df2, Some(2))
+        checkSortRemoved(df2)
+      } else {
+        checkLimitRemoved(df2, false)
+        checkOffsetRemoved(df2, false)
+        checkSortRemoved(df2, false)
+        multiplePartitionAdditionalCheck(df2, partitionInfo)
+      }
       val rows2 = df2.collect()
       assert(rows2.length === 1)
       assert(rows2(0).getString(0) === "amy")
       assert(rows2(0).getDecimal(1) === new java.math.BigDecimal("10000.00"))
       assert(rows2(0).getDouble(2) === 1000d)
-    }
-  }
-
-  private def checkAggregateRemoved(df: DataFrame): Unit = {
-    val aggregates = df.queryExecution.optimizedPlan.collect {
-      case agg: Aggregate => agg
-    }
-    assert(aggregates.isEmpty)
-  }
-
-  private def checkAggregatePushed(df: DataFrame, funcName: String): Unit = {
-    df.queryExecution.optimizedPlan.collect {
-      case DataSourceV2ScanRelation(_, scan, _, _, _) =>
-        assert(scan.isInstanceOf[V1ScanWrapper])
-        val wrapper = scan.asInstanceOf[V1ScanWrapper]
-        assert(wrapper.pushedDownOperators.aggregation.isDefined)
-        val aggregationExpressions =
-          wrapper.pushedDownOperators.aggregation.get.aggregateExpressions()
-        assert(aggregationExpressions.length == 1)
-        assert(aggregationExpressions(0).isInstanceOf[GeneralAggregateFunc])
-        assert(aggregationExpressions(0).asInstanceOf[GeneralAggregateFunc].name() == funcName)
     }
   }
 
@@ -881,12 +1064,19 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
     val distinct = if (isDistinct) "DISTINCT " else ""
     val withOrWithout = if (isDistinct) "with" else "without"
 
-    test(s"scan with aggregate push-down: VAR_POP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: VAR_POP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(s"SELECT VAR_POP(${distinct}bonus) FROM $catalogAndNamespace." +
-        s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+        s"${caseConvert("employee")} $tableOptions " +
+        s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "VAR_POP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 10000.0)
@@ -894,13 +1084,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).getDouble(0) === 0.0)
     }
 
-    test(s"scan with aggregate push-down: VAR_SAMP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: VAR_SAMP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT VAR_SAMP(${distinct}bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "VAR_SAMP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 20000.0)
@@ -908,13 +1105,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: STDDEV_POP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: STDDEV_POP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT STDDEV_POP(${distinct}bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "STDDEV_POP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 100.0)
@@ -922,13 +1126,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).getDouble(0) === 0.0)
     }
 
-    test(s"scan with aggregate push-down: STDDEV_SAMP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: STDDEV_SAMP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT STDDEV_SAMP(${distinct}bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "STDDEV_SAMP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 141.4213562373095)
@@ -936,13 +1147,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: COVAR_POP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: COVAR_POP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT COVAR_POP(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "COVAR_POP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 10000.0)
@@ -950,13 +1168,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).getDouble(0) === 0.0)
     }
 
-    test(s"scan with aggregate push-down: COVAR_SAMP $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: COVAR_SAMP $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT COVAR_SAMP(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "COVAR_SAMP")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 20000.0)
@@ -964,13 +1189,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: CORR $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: CORR $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT CORR(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "CORR")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 1.0)
@@ -978,13 +1210,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: REGR_INTERCEPT $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: REGR_INTERCEPT $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT REGR_INTERCEPT(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "REGR_INTERCEPT")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 0.0)
@@ -992,13 +1231,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: REGR_SLOPE $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: REGR_SLOPE $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT REGR_SLOPE(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "REGR_SLOPE")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 1.0)
@@ -1006,13 +1252,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: REGR_R2 $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: REGR_R2 $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT REGR_R2(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "REGR_R2")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 1.0)
@@ -1020,13 +1273,20 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       assert(row(2).isNullAt(0))
     }
 
-    test(s"scan with aggregate push-down: REGR_SXY $withOrWithout DISTINCT") {
+    gridTest(
+      s"scan with aggregate push-down: REGR_SXY $withOrWithout DISTINCT"
+    )(partitioningEnabledTestCase) { partitioningEnabled =>
+      val (tableOptions, partitionInfo) = getTableOptions("employee", partitioningEnabled)
       val df = sql(
         s"SELECT REGR_SXY(${distinct}bonus, bonus) FROM $catalogAndNamespace." +
-          s"${caseConvert("employee")} WHERE dept > 0 GROUP BY dept ORDER BY dept")
+          s"${caseConvert("employee")} $tableOptions " +
+          s"WHERE dept > 0 GROUP BY dept ORDER BY dept")
       checkFilterPushed(df)
       checkAggregateRemoved(df)
       checkAggregatePushed(df, "REGR_SXY")
+      if (partitioningEnabled) {
+        multiplePartitionAdditionalCheck(df, partitionInfo)
+      }
       val row = df.collect()
       assert(row.length === 3)
       assert(row(0).getDouble(0) === 20000.0)
@@ -1046,6 +1306,32 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
         },
         condition = "TABLE_OR_VIEW_ALREADY_EXISTS",
         parameters = Map("relationName" -> "`tbl1`")
+      )
+    }
+  }
+
+  test("SPARK-48618: Test table does not exists error") {
+    val tbl = s"$catalogName.tbl1"
+    val sqlStatement = s"SELECT * FROM $tbl"
+    val startPos = sqlStatement.indexOf(tbl)
+
+    withTable(tbl) {
+      sql(s"CREATE TABLE $tbl (col1 INT, col2 INT)")
+      sql(s"INSERT INTO $tbl VALUES (1, 2)")
+      val df = sql(sqlStatement)
+      val row = df.collect()
+      assert(row.length === 1)
+
+      // Drop the table
+      sql(s"DROP TABLE IF EXISTS $tbl")
+
+      checkError(
+        exception = intercept[AnalysisException] {
+          sql(sqlStatement).collect()
+        },
+        condition = "TABLE_OR_VIEW_NOT_FOUND",
+        parameters = Map("relationName" -> s"`$catalogName`.`tbl1`"),
+        context = ExpectedContext(tbl, startPos, startPos + tbl.length - 1)
       )
     }
   }
@@ -1090,6 +1376,134 @@ private[v2] trait V2JDBCTest extends SharedSparkSession with DockerIntegrationFu
       testBinaryLiteral("<=>", binary, 1)
       testBinaryLiteral("<=>", lessThanBinary, 0)
       testBinaryLiteral("<=>", greaterThanBinary, 0)
+    }
+  }
+
+  // Whether this database rounds a fractional to integral cast rather than truncating like Spark.
+  protected def roundsIntegralCast: Boolean = false
+
+  // Whether a cast of `col` to `target` is pushed down.
+  protected def pushesIntegralCast(col: String, target: String): Boolean = true
+
+  // Whether this database accepts the SQL that Spark 4.4 pushed for a cast to `target`.
+  protected def acceptsLegacyIntegralCast(target: String): Boolean = true
+
+  // `table` holds 1.6, 2.6 and -1.6 in each of `cols`, labeled a, b and c. A pushed filter cast
+  // truncates like Spark, so only 2.6 becomes 2. So does an aggregate: 1 + 2 + (-1) = 2.
+  protected def checkIntegralCastsTruncate(table: String, cols: Seq[String]): Unit = {
+    for (col <- cols; target <- Seq("INT", "BIGINT")) {
+      val pushed = pushesIntegralCast(col, target)
+      val filtered = sql(s"SELECT label FROM $table WHERE CAST($col AS $target) = 2")
+      checkFilterPushed(filtered, pushed)
+      assert(filtered.collect().map(_.getString(0)) === Array("b"))
+
+      val aggregated = sql(s"SELECT SUM(CAST($col AS $target)) FROM $table")
+      checkAggregateRemoved(aggregated, pushed)
+      assert(aggregated.collect().map(_.getLong(0)) === Array(2L))
+    }
+  }
+
+  test("SPARK-58372: fractional to integral cast pushed down truncates toward zero like Spark") {
+    val tbl = s"$catalogName.integral_cast"
+    withTable(tbl) {
+      // label is a string so the result type is the same across dialects (a numeric column
+      // comes back as BigDecimal on some engines such as Oracle).
+      sql(s"CREATE TABLE $tbl (double_col DOUBLE, decimal_col DECIMAL(10, 2), label VARCHAR(8))")
+      // .6 magnitudes make the result independent of tie-breaking: rounding gives 2, truncation 1.
+      sql(s"INSERT INTO $tbl VALUES (1.6, 1.6, 'a'), (2.6, 2.6, 'b'), (-1.6, -1.6, 'c')")
+
+      // A projected cast is evaluated locally, not pushed down, so this guards end-to-end
+      // correctness. Spark truncates toward zero, so -1.6, 1.6 and 2.6 become -1, 1 and 2.
+      Seq("double_col", "decimal_col").foreach { col =>
+        val projected = sql(s"SELECT CAST($col AS INT) FROM $tbl ORDER BY $col")
+        assert(projected.collect().map(_.getInt(0)) === Array(-1, 1, 2))
+      }
+
+      checkIntegralCastsTruncate(tbl, Seq("double_col", "decimal_col"))
+
+      // Legacy behavior: the conf restores the previous pushed SQL. A rounding database then
+      // rounds, so a filter matches 1.6 and a sum is 2 + 3 + (-2) = 3.
+      if (roundsIntegralCast) {
+        withSQLConf(SQLConf.LEGACY_JDBC_ROUND_INTEGRAL_CAST_PUSHDOWN.key -> "true") {
+          for (col <- Seq("double_col", "decimal_col"); target <- Seq("INT", "BIGINT")) {
+            val aggregated = sql(s"SELECT SUM(CAST($col AS $target)) FROM $tbl")
+            if (acceptsLegacyIntegralCast(target)) {
+              val filtered = sql(s"SELECT label FROM $tbl WHERE CAST($col AS $target) = 2")
+              checkFilterPushed(filtered)
+              assert(filtered.collect().map(_.getString(0)) === Array("a"))
+              checkAggregateRemoved(aggregated)
+              assert(aggregated.collect().map(_.getLong(0)) === Array(3L))
+            } else {
+              // The database rejects the previous SQL, so Spark evaluates the aggregate.
+              checkAggregateRemoved(aggregated, pushed = false)
+              assert(aggregated.collect().map(_.getLong(0)) === Array(2L))
+            }
+          }
+        }
+      }
+    }
+  }
+
+  test("SPARK-52262: FAILED_JDBC.TABLE_EXISTS not thrown on connection error") {
+    val invalidTableName = s"$catalogName.invalid"
+    val originalUrl = spark.conf.get(s"spark.sql.catalog.$catalogName.url")
+    val invalidUrl = originalUrl.replace("localhost", "nonexistenthost")
+      .replace("127.0.0.1", "1.2.3.4")
+
+    withSQLConf(s"spark.sql.catalog.$catalogName.url" -> invalidUrl) {
+      // Ideally we would catch SQLException, but analyzer wraps it
+      val e = intercept[AnalysisException] {
+        sql(s"SELECT * FROM $invalidTableName")
+      }
+      assert(e.getCondition !== "FAILED_JDBC.TABLE_EXISTS")
+    }
+  }
+
+  test("SPARK-61543: pushed timestamp filters match Spark's own evaluation") {
+    assume(timestampFilterColumns.nonEmpty)
+    val tbl = s"$catalogAndNamespace.${caseConvert("ts_filter")}"
+    // The test JVM zone is America/Los_Angeles, so both session zones differ from it.
+    for (sessionTz <- Seq("UTC", "America/Chicago"); java8Api <- Seq(true, false);
+         col <- timestampFilterColumns) {
+      withSQLConf(
+          SQLConf.SESSION_LOCAL_TIMEZONE.key -> sessionTz,
+          SQLConf.DATETIME_JAVA8API_ENABLED.key -> java8Api.toString) {
+        val filter = s"$col >= DATE '2026-06-26' AND $col < DATE '2026-06-27'"
+        val pushed = sql(s"SELECT ${caseConvert("id")} FROM $tbl WHERE $filter")
+        checkFilterPushed(pushed)
+        val expected = spark.read.option("pushDownPredicate", "false").table(tbl)
+          .where(filter).select(caseConvert("id"))
+        checkFilterPushed(expected, pushed = false)
+        withClue(s"session=$sessionTz java8API=$java8Api col=$col") {
+          checkAnswer(pushed, expected)
+        }
+      }
+    }
+  }
+
+  protected def withRestrictedUser(f: String => Unit): Unit
+
+  test("SPARK-61982: loadTable reports a permission error for a restricted user") {
+    withRestrictedUser { restrictedUrl =>
+      val restrictedCatalog = s"${catalogName}_restricted"
+      val namespace = namespaceOpt.map(ns => s"$ns.").getOrElse("")
+      withSQLConf(
+          s"spark.sql.catalog.$restrictedCatalog" -> classOf[JDBCTableCatalog].getName,
+          s"spark.sql.catalog.$restrictedCatalog.url" -> restrictedUrl) {
+        val e = intercept[SparkException] {
+          spark.table(s"$restrictedCatalog.$namespace${caseConvert("employee")}")
+        }
+        checkError(
+          exception = e,
+          condition = "JDBC_EXTERNAL_ENGINE_PERMISSION_ERROR.DURING_OUTPUT_SCHEMA_RESOLUTION",
+          sqlState = Some("42501"),
+          parameters = Map(
+            "jdbcQuery" -> s"SELECT \\* FROM .*${caseConvert("employee")}.* WHERE 1=0",
+            "externalEngineError" -> "[\\s\\S]+",
+            "externalEngineSqlState" -> ".+"),
+          matchPVals = true)
+        assert(e.getCause.isInstanceOf[SQLException])
+      }
     }
   }
 }

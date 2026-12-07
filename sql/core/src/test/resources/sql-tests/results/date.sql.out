@@ -53,10 +53,9 @@ struct<>
 -- !query output
 org.apache.spark.SparkDateTimeException
 {
-  "errorClass" : "DATETIME_FIELD_OUT_OF_BOUNDS.WITH_SUGGESTION",
+  "errorClass" : "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
   "sqlState" : "22023",
   "messageParameters" : {
-    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
     "rangeMessage" : "Invalid value for MonthOfYear (valid values 1 - 12): 13"
   }
 }
@@ -69,10 +68,9 @@ struct<>
 -- !query output
 org.apache.spark.SparkDateTimeException
 {
-  "errorClass" : "DATETIME_FIELD_OUT_OF_BOUNDS.WITH_SUGGESTION",
+  "errorClass" : "DATETIME_FIELD_OUT_OF_BOUNDS.WITHOUT_SUGGESTION",
   "sqlState" : "22023",
   "messageParameters" : {
-    "ansiConfig" : "\"spark.sql.ansi.enabled\"",
     "rangeMessage" : "Invalid value for DayOfMonth (valid values 1 - 28/31): 33"
   }
 }
@@ -802,7 +800,7 @@ struct<(2001-10-01 - DATE '2001-09-28'):interval day>
 -- !query
 select date '2001-09-28' - null
 -- !query schema
-struct<date_sub(DATE '2001-09-28', NULL):date>
+struct<(DATE '2001-09-28' - NULL):interval day>
 -- !query output
 NULL
 
@@ -886,7 +884,7 @@ org.apache.spark.sql.catalyst.ExtendedAnalysisException
 -- !query
 select date'2011-11-11' + null
 -- !query schema
-struct<date_add(DATE '2011-11-11', NULL):date>
+struct<DATE '2011-11-11' + NULL:timestamp>
 -- !query output
 NULL
 
@@ -894,7 +892,7 @@ NULL
 -- !query
 select null + date'2011-11-11'
 -- !query schema
-struct<date_add(DATE '2011-11-11', NULL):date>
+struct<DATE '2011-11-11' + NULL:timestamp>
 -- !query output
 NULL
 
@@ -1217,3 +1215,129 @@ org.apache.spark.sql.catalyst.parser.ParseException
     "fragment" : "datediff('YEAR', date'2022-02-25', date'2023-02-25')"
   } ]
 }
+
+
+-- !query
+select datediff(date_from_unix_date(2147483647), date_from_unix_date(0))
+-- !query schema
+struct<datediff(date_from_unix_date(2147483647), date_from_unix_date(0)):int>
+-- !query output
+2147483647
+
+
+-- !query
+select datediff(date_from_unix_date(2147483647), date_from_unix_date(-1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 73,
+    "fragment" : "datediff(date_from_unix_date(2147483647), date_from_unix_date(-1))"
+  } ]
+}
+
+
+-- !query
+select date_diff(date_from_unix_date(-2), date_from_unix_date(2147483647))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "subtract DATE '+5881580-07-11' from DATE '1969-12-30'"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 74,
+    "fragment" : "date_diff(date_from_unix_date(-2), date_from_unix_date(2147483647))"
+  } ]
+}
+
+
+-- !query
+select datediff(date_from_unix_date(-2147483648), date_from_unix_date(1))
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "subtract DATE '1970-01-02' from DATE '-5877641-06-23'"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 73,
+    "fragment" : "datediff(date_from_unix_date(-2147483648), date_from_unix_date(1))"
+  } ]
+}
+
+
+-- !query
+select date_from_unix_date(2147483647) - date_from_unix_date(-1)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 64,
+    "fragment" : "date_from_unix_date(2147483647) - date_from_unix_date(-1)"
+  } ]
+}
+
+
+-- !query
+select date_from_unix_date(-2147483648) - date_from_unix_date(0)
+-- !query schema
+struct<>
+-- !query output
+org.apache.spark.SparkArithmeticException
+{
+  "errorClass" : "DATETIME_OVERFLOW",
+  "sqlState" : "22008",
+  "messageParameters" : {
+    "operation" : "subtract DATE '1970-01-01' from DATE '-5877641-06-23'"
+  },
+  "queryContext" : [ {
+    "objectType" : "",
+    "objectName" : "",
+    "startIndex" : 8,
+    "stopIndex" : 64,
+    "fragment" : "date_from_unix_date(-2147483648) - date_from_unix_date(0)"
+  } ]
+}
+
+
+-- !query
+select try_subtract(date_from_unix_date(2147483647), date_from_unix_date(-1))
+-- !query schema
+struct<try_subtract(date_from_unix_date(2147483647), date_from_unix_date(-1)):interval day>
+-- !query output
+NULL

@@ -17,6 +17,7 @@
 
 package org.apache.spark.ml.clustering
 
+import java.io.{DataInputStream, DataOutputStream}
 import java.util.Locale
 
 import breeze.linalg.normalize
@@ -31,7 +32,8 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.ml.{Estimator, Model}
 import org.apache.spark.ml.linalg._
 import org.apache.spark.ml.param._
-import org.apache.spark.ml.param.shared.{HasCheckpointInterval, HasFeaturesCol, HasMaxIter, HasSeed}
+import org.apache.spark.ml.param.shared.{HasCheckpointInterval, HasFeaturesCol,
+  HasIntermediateStorageLevel, HasMaxIter, HasSeed}
 import org.apache.spark.ml.util._
 import org.apache.spark.ml.util.DatasetUtils._
 import org.apache.spark.ml.util.DefaultParamsReader.Metadata
@@ -53,7 +55,7 @@ import org.apache.spark.util.PeriodicCheckpointer
 import org.apache.spark.util.VersionUtils
 
 private[clustering] trait LDAParams extends Params with HasFeaturesCol with HasMaxIter
-  with HasSeed with HasCheckpointInterval {
+  with HasSeed with HasCheckpointInterval with HasIntermediateStorageLevel {
 
   /**
    * Param for the number of topics (clusters) to infer. Must be &gt; 1. Default: 10.
@@ -156,7 +158,7 @@ private[clustering] trait LDAParams extends Params with HasFeaturesCol with HasM
 
   /** Supported values for Param [[optimizer]]. */
   @Since("1.6.0")
-  final val supportedOptimizers: Array[String] = Array("online", "em")
+  final val supportedOptimizers: Array[String] = LDA.supportedOptimizers
 
   /**
    * Optimizer or inference algorithm used to estimate the LDA model.
@@ -179,7 +181,7 @@ private[clustering] trait LDAParams extends Params with HasFeaturesCol with HasM
   @Since("1.6.0")
   final val optimizer = new Param[String](this, "optimizer", "Optimizer or inference" +
     " algorithm used to estimate the LDA model. Supported: " + supportedOptimizers.mkString(", "),
-    (value: String) => supportedOptimizers.contains(value.toLowerCase(Locale.ROOT)))
+    (value: String) => LDA.supportedOptimizers.contains(value.toLowerCase(Locale.ROOT)))
 
   /** @group getParam */
   @Since("1.6.0")
@@ -354,7 +356,7 @@ private[clustering] trait LDAParams extends Params with HasFeaturesCol with HasM
       }
     }
     SchemaUtils.validateVectorCompatibleColumn(schema, getFeaturesCol)
-    SchemaUtils.appendColumn(schema, $(topicDistributionCol), new VectorUDT)
+    SchemaUtils.appendColumn(schema, $(topicDistributionCol), SQLDataTypes.VectorType)
   }
 
   private[clustering] def getOldOptimizer: OldLDAOptimizer =
@@ -639,16 +641,50 @@ class LocalLDAModel private[ml] (
   override def toString: String = {
     s"LocalLDAModel: uid=$uid, k=${$(k)}, numFeatures=$vocabSize"
   }
+
+  private[spark] override def estimatedSize: Long = {
+    var size = estimateMatadataSize
+    if (oldLocalModel != null) {
+      // topicsMatrix: Matrix
+      if (oldLocalModel.topicsMatrix != null) {
+        size += oldLocalModel.topicsMatrix.asML.getSizeInBytes
+      }
+      // docConcentration: Vector
+      if (oldLocalModel.docConcentration != null) {
+        size += oldLocalModel.docConcentration.asML.getSizeInBytes
+      }
+    }
+    size
+  }
 }
 
 @Since("1.6.0")
 object LocalLDAModel extends MLReadable[LocalLDAModel] {
-  private case class LocalModelData(
+  private[ml] case class LocalModelData(
     vocabSize: Int,
     topicsMatrix: Matrix,
     docConcentration: Vector,
     topicConcentration: Double,
     gammaShape: Double)
+
+  private[ml] def serializeData(data: LocalModelData, dos: DataOutputStream): Unit = {
+    import ReadWriteUtils._
+    dos.writeInt(data.vocabSize)
+    serializeMatrix(data.topicsMatrix, dos)
+    serializeVector(data.docConcentration, dos)
+    dos.writeDouble(data.topicConcentration)
+    dos.writeDouble(data.gammaShape)
+  }
+
+  private[ml] def deserializeData(dis: DataInputStream): LocalModelData = {
+    import ReadWriteUtils._
+    val vocabSize = dis.readInt()
+    val topicsMatrix = deserializeMatrix(dis)
+    val docConcentration = deserializeVector(dis)
+    val topicConcentration = dis.readDouble()
+    val gammaShape = dis.readDouble()
+    LocalModelData(vocabSize, topicsMatrix, docConcentration, topicConcentration, gammaShape)
+  }
 
   private[LocalLDAModel]
   class LocalLDAModelWriter(instance: LocalLDAModel) extends MLWriter {
@@ -661,7 +697,7 @@ object LocalLDAModel extends MLReadable[LocalLDAModel] {
         oldModel.topicConcentration, oldModel.gammaShape
       )
       val dataPath = new Path(path, "data").toString
-      ReadWriteUtils.saveObject[LocalModelData](dataPath, data, sparkSession)
+      ReadWriteUtils.saveObject[LocalModelData](dataPath, data, sparkSession, serializeData)
     }
   }
 
@@ -673,7 +709,9 @@ object LocalLDAModel extends MLReadable[LocalLDAModel] {
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
       val dataPath = new Path(path, "data").toString
 
-      val data = ReadWriteUtils.loadObject[LocalModelData](dataPath, sparkSession)
+      val data = ReadWriteUtils.loadObject[LocalModelData](
+        dataPath, sparkSession, deserializeData
+      )
       val oldModel = new OldLocalLDAModel(
         data.topicsMatrix,
         data.docConcentration,
@@ -804,9 +842,16 @@ class DistributedLDAModel private[ml] (
     s"DistributedLDAModel: uid=$uid, k=${$(k)}, numFeatures=$vocabSize"
   }
 
-  override def estimatedSize: Long = {
-    // TODO: Implement this method.
-    throw new UnsupportedOperationException
+  private[spark] override def estimatedSize: Long = {
+    var size = estimateMatadataSize
+    // oldDistributedModel: metadata, global topic totals, graph vertices, and graph edges.
+    oldDistributedModel.toInternals.foreach {
+      case df: org.apache.spark.sql.classic.DataFrame =>
+        size += df.toArrowBatchRdd.map(_.length.toLong).reduce(_ + _)
+      case o => throw new UnsupportedOperationException(
+        s"Unsupported dataframe type: ${o.getClass.getName}")
+    }
+    size
   }
 }
 
@@ -818,14 +863,23 @@ object DistributedLDAModel extends MLReadable[DistributedLDAModel] {
   class DistributedWriter(instance: DistributedLDAModel) extends MLWriter {
 
     override protected def saveImpl(path: String): Unit = {
-      if (ReadWriteUtils.localSavingModeState.get()) {
-        throw new UnsupportedOperationException(
-          "DistributedLDAModel does not support saving to local filesystem path."
-        )
-      }
-      DefaultParamsWriter.saveMetadata(instance, path, sparkSession)
       val modelPath = new Path(path, "oldModel").toString
-      instance.oldDistributedModel.save(sc, modelPath)
+      DefaultParamsWriter.saveMetadata(instance, path, sparkSession)
+      if (ReadWriteUtils.localSavingModeState.get()) {
+        val Seq(metadataDF, globalTopicTotalsDF, verticesDF, edgesDF) =
+          instance.oldDistributedModel.toInternals
+
+        ReadWriteUtils.saveDataFrame(
+          new Path(modelPath, "old-metadata").toString, metadataDF)
+        ReadWriteUtils.saveDataFrame(
+          new Path(modelPath, "old-global-topic-totals").toString, globalTopicTotalsDF)
+        ReadWriteUtils.saveDataFrame(
+          new Path(modelPath, "old-vertices").toString, verticesDF)
+        ReadWriteUtils.saveDataFrame(
+          new Path(modelPath, "old-edges").toString, edgesDF)
+      } else {
+        instance.oldDistributedModel.save(sc, modelPath)
+      }
     }
   }
 
@@ -834,14 +888,23 @@ object DistributedLDAModel extends MLReadable[DistributedLDAModel] {
     private val className = classOf[DistributedLDAModel].getName
 
     override def load(path: String): DistributedLDAModel = {
-      if (ReadWriteUtils.localSavingModeState.get()) {
-        throw new UnsupportedOperationException(
-          "DistributedLDAModel does not support loading from local filesystem path."
-        )
-      }
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
       val modelPath = new Path(path, "oldModel").toString
-      val oldModel = OldDistributedLDAModel.load(sc, modelPath)
+      val oldModel = if (ReadWriteUtils.localSavingModeState.get()) {
+        val metadataDF = ReadWriteUtils.loadDataFrame(
+          new Path(modelPath, "old-metadata").toString, sparkSession)
+        val globalTopicTotalsDF = ReadWriteUtils.loadDataFrame(
+          new Path(modelPath, "old-global-topic-totals").toString, sparkSession)
+        val verticesDF = ReadWriteUtils.loadDataFrame(
+          new Path(modelPath, "old-vertices").toString, sparkSession)
+        val edgesDF = ReadWriteUtils.loadDataFrame(
+          new Path(modelPath, "old-edges").toString, sparkSession)
+
+        OldDistributedLDAModel.fromInternals(
+          Seq(metadataDF, globalTopicTotalsDF, verticesDF, edgesDF))
+      } else {
+        OldDistributedLDAModel.load(sc, modelPath)
+      }
       val model = new DistributedLDAModel(metadata.uid, oldModel.vocabSize,
         oldModel, sparkSession, None)
       LDAParams.getAndSetParams(model, metadata)
@@ -953,6 +1016,15 @@ class LDA @Since("1.6.0") (
   @Since("2.0.0")
   def setKeepLastCheckpoint(value: Boolean): this.type = set(keepLastCheckpoint, value)
 
+  /**
+   * Sets the storage level for intermediate datasets when using the online optimizer.
+   * Default is "MEMORY_AND_DISK".
+   *
+   * @group expertSetParam
+   */
+  @Since("4.5.0")
+  def setIntermediateStorageLevel(value: String): this.type = set(intermediateStorageLevel, value)
+
   @Since("1.6.0")
   override def copy(extra: ParamMap): LDA = defaultCopy(extra)
 
@@ -964,7 +1036,7 @@ class LDA @Since("1.6.0") (
     instr.logDataset(dataset)
     instr.logParams(this, featuresCol, topicDistributionCol, k, maxIter, subsamplingRate,
       checkpointInterval, keepLastCheckpoint, optimizeDocConcentration, topicConcentration,
-      learningDecay, optimizer, learningOffset, seed)
+      learningDecay, optimizer, learningOffset, seed, intermediateStorageLevel)
 
     val oldData = LDA.getOldDataset(dataset, $(featuresCol))
       .setName("training instances")
@@ -976,7 +1048,7 @@ class LDA @Since("1.6.0") (
     val handlePersistence = dataset.storageLevel == StorageLevel.NONE &&
       getOptimizer.toLowerCase(Locale.ROOT) == "online"
     if (handlePersistence) {
-      oldData.persist(StorageLevel.MEMORY_AND_DISK)
+      oldData.persist(StorageLevel.fromString($(intermediateStorageLevel)))
     }
 
     val oldLDA = new OldLDA()
@@ -1011,6 +1083,8 @@ class LDA @Since("1.6.0") (
 
 @Since("2.0.0")
 object LDA extends MLReadable[LDA] {
+
+  private[clustering] val supportedOptimizers: Array[String] = Array("online", "em")
 
   /** Get dataset for spark.mllib LDA */
   private[clustering] def getOldDataset(

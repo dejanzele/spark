@@ -206,7 +206,7 @@ section {
 }
 
 .spark-run-now .nav-link:focus,
-.nav-link:hover {
+.spark-run-now .nav-link:hover {
   color: #ffffff;
   border: 1px solid transparent;
 }
@@ -488,6 +488,10 @@ a:hover {
     orphans: 3;
     widows: 3;
     page-break-after: avoid;
+  }
+
+  .navbar {
+    display: none;
   }
 }
 
@@ -834,6 +838,7 @@ blockquote {
   line-height: 1.6;
   padding-left: 30px;
   min-height: 100vh;
+  overflow-x: auto;
 }
 
 .left-menu-wrapper {
@@ -850,6 +855,8 @@ blockquote {
   overflow-y: scroll;
   padding-right: 20px;
   font-size: 0.9em !important;
+  z-index: 2;
+  background-color: #FFF;
 }
 
 .left-menu h3 {

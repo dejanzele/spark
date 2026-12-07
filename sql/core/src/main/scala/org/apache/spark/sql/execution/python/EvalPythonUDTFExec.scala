@@ -22,6 +22,7 @@ import java.io.File
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.{SparkEnv, TaskContext}
+import org.apache.spark.internal.config.Python.PYTHON_UDF_PIPELINED_EXECUTION
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions._
@@ -59,8 +60,11 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
 
       // The queue used to buffer input rows so we can drain it to
       // combine input with output from Python.
+      // In pipelined mode the queue's add() runs in the writer thread and remove() runs in
+      // the task thread; use lock-free mode to skip per-row synchronization.
+      val pipelined = SparkEnv.get.conf.get(PYTHON_UDF_PIPELINED_EXECUTION)
       val queue = HybridRowQueue(context.taskMemoryManager(),
-        new File(Utils.getLocalDir(SparkEnv.get.conf)), child.output.length)
+        new File(Utils.getLocalDir(SparkEnv.get.conf)), child.output.length, lockFree = pipelined)
       context.addTaskCompletionListener[Unit] { ctx =>
         queue.close()
       }
@@ -68,7 +72,9 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
       // flatten all the arguments
       val allInputs = new ArrayBuffer[Expression]
       val dataTypes = new ArrayBuffer[DataType]
-      val argMetas = udtf.children.map { e =>
+      val argMetas = udtf.children.zip(
+        udtf.tableArguments.getOrElse(Seq.fill(udtf.children.length)(false))
+      ).map { case (e: Expression, isTableArg: Boolean) =>
         val (key, value) = e match {
           case NamedArgumentExpression(key, value) =>
             (Some(key), value)
@@ -76,11 +82,11 @@ trait EvalPythonUDTFExec extends UnaryExecNode {
             (None, e)
         }
         if (allInputs.exists(_.semanticEquals(value))) {
-          ArgumentMetadata(allInputs.indexWhere(_.semanticEquals(value)), key)
+          ArgumentMetadata(allInputs.indexWhere(_.semanticEquals(value)), key, isTableArg)
         } else {
           allInputs += value
           dataTypes += value.dataType
-          ArgumentMetadata(allInputs.length - 1, key)
+          ArgumentMetadata(allInputs.length - 1, key, isTableArg)
         }
       }.toArray
       val projection = MutableProjection.create(allInputs.toSeq, child.output)

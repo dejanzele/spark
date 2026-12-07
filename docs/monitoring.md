@@ -128,10 +128,16 @@ The compaction tries to exclude the events which point to the outdated data. As 
 * Events for the executor which is terminated
 * Events for the SQL execution which is finished, and related job/stage/tasks events
 
+Spark History Server skips the compaction if it cannot read all the events in the target files, since it
+would not be able to tell which events are still needed. As the target files always start from the oldest one,
+compaction of that application then stays skipped. If an event log line in the target files is longer than
+<code>spark.history.fs.eventLog.maxLineLength</code>, compaction is skipped until the limit is increased and
+a new event log file is rolled.
+
 Once rewriting is done, original log files will be deleted, via best-effort manner. The History Server may not be able to delete
 the original log files, but it will not affect the operation of the History Server.
 
-Please note that Spark History Server may not compact the old event log files if figures out not a lot of space
+Please note that Spark History Server may not compact the old event log files if it figures out that not a lot of space
 would be reduced during compaction. For streaming query we normally expect compaction
 will run as each micro-batch will trigger one or more jobs which will be finished shortly, but compaction won't run
 in many cases for batch query.
@@ -170,8 +176,28 @@ Security options for the Spark History Server are covered more detail in the
     logs to load. This can be a local <code>file://</code> path,
     an HDFS path <code>hdfs://namenode/shared/spark-logs</code>
     or that of an alternative filesystem supported by the Hadoop APIs.
+    Multiple directories can be specified as a comma-separated list
+    (e.g., <code>hdfs:///logs/prod,s3a://bucket/logs/staging</code>).
+    Directories can be on the same or different filesystems.
+    The directories should be disjoint (not nested within each other).
+    If event log files with the same name exist in different directories,
+    each file is indexed separately based on its source directory.
+    When multiple directories are configured, all existing
+    <code>spark.history.fs.*</code> settings apply globally across all directories
+    (there are no per-directory configurations).
     </td>
     <td>1.1.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.logDirectory.names</td>
+    <td>(none)</td>
+    <td>
+    Optional comma-separated list of display names for the log directories specified
+    in <code>spark.history.fs.logDirectory</code>. Names correspond to directories by position.
+    If not set, the full path is shown in the UI. Empty entries fall back to the full path.
+    Duplicate display names are rejected at startup.
+    </td>
+    <td>4.2.0</td>
   </tr>
   <tr>
     <td>spark.history.fs.update.interval</td>
@@ -182,8 +208,25 @@ Security options for the Spark History Server are covered more detail in the
       at the expense of more server load re-reading updated applications.
       As soon as an update has completed, listings of the completed and incomplete applications
       will reflect the changes.
+      When multiple log directories are configured, one scan cycle covers all directories
+      sequentially.
     </td>
     <td>1.4.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.update.scanDisabledPathPatterns</td>
+    <td>(none)</td>
+    <td>
+      Comma-separated list of regular expressions matched against log directory paths.
+      Directories whose full path matches any pattern will not be scanned periodically
+      (e.g., <code>s3a://.*,gs://.*</code> disables scanning for all S3 and GCS directories).
+      Applications in these directories rely on on-demand loading instead of scanning and
+      will not appear in the listing until accessed by appId. When accessed, accurate metadata
+      is populated immediately. Logs that are never accessed are not subject to the cleaner;
+      use external lifecycle management (e.g., S3 Lifecycle Policies, GCS Object Lifecycle
+      Management) for those.
+    </td>
+    <td>4.2.0</td>
   </tr>
   <tr>
     <td>spark.history.retainedApplications</td>
@@ -255,6 +298,7 @@ Security options for the Spark History Server are covered more detail in the
       They are also deleted if the number of files is more than
       <code>spark.history.fs.cleaner.maxNum</code>, Spark tries to clean up the completed attempts
       from the applications based on the order of their oldest attempt time.
+      When multiple log directories are configured, one cleaner cycle covers all directories.
     </td>
     <td>1.4.0</td>
   </tr>
@@ -263,6 +307,8 @@ Security options for the Spark History Server are covered more detail in the
     <td>7d</td>
     <td>
       When <code>spark.history.fs.cleaner.enabled=true</code>, job history files older than this will be deleted when the filesystem history cleaner runs.
+      When multiple log directories are configured, this age threshold applies to files across
+      all directories.
     </td>
     <td>1.4.0</td>
   </tr>
@@ -273,7 +319,10 @@ Security options for the Spark History Server are covered more detail in the
       When <code>spark.history.fs.cleaner.enabled=true</code>, specifies the maximum number of files in the event log directory.
       Spark tries to clean up the completed attempt logs to maintain the log directory under this limit.
       This should be smaller than the underlying file system limit like
-      `dfs.namenode.fs-limits.max-directory-items` in HDFS.
+      <code>dfs.namenode.fs-limits.max-directory-items</code> in HDFS.
+      When multiple log directories are configured, this limit applies to the total number of
+      files across all directories. The oldest completed attempts are deleted first regardless
+      of which directory they belong to.
     </td>
     <td>3.0.0</td>
   </tr>
@@ -326,8 +375,20 @@ Security options for the Spark History Server are covered more detail in the
     <td>25% of available cores</td>
     <td>
       Number of threads that will be used by history server to process event logs.
+      When multiple log directories are configured, the thread pool is shared across
+      all directories.
     </td>
     <td>2.0.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.numCompactThreads</td>
+    <td>25% of available cores</td>
+    <td>
+      Number of threads that will be used by history server to compact event logs.
+      When multiple log directories are configured, the thread pool is shared across
+      all directories.
+    </td>
+    <td>4.1.0</td>
   </tr>
   <tr>
     <td>spark.history.store.maxDiskUsage</td>
@@ -368,7 +429,10 @@ Security options for the Spark History Server are covered more detail in the
         see which patterns are supported, if any. This configuration has no effect on a live application, it only
         affects the history server.
         <p/>
-        For now, only YARN mode supports this configuration
+        For now, only the YARN and K8s cluster managers support this configuration. For K8s, the
+        <code>&#123;&#123;APP_ID&#125;&#125;</code> and <code>&#123;&#123;EXECUTOR_ID&#125;&#125;</code> patterns
+        are available when the application sets <code>spark.ui.custom.executor.log.url</code>. See the
+        <a href="running-on-kubernetes.html#accessing-logs">Kubernetes documentation</a> for examples.
     </td>
     <td>3.0.0</td>
   </tr>
@@ -377,11 +441,71 @@ Security options for the Spark History Server are covered more detail in the
     <td>true</td>
     <td>
         Specifies whether to apply custom spark executor log URL to incomplete applications as well.
-        If executor logs for running applications should be provided as origin log URLs, set this to `false`.
+        If executor logs for running applications should be provided as origin log URLs, set this to <code>false</code>.
         Please note that incomplete applications may include applications which didn't shutdown gracefully.
-        Even this is set to `true`, this configuration has no effect on a live application, it only affects the history server.
+        Even this is set to <code>true</code>, this configuration has no effect on a live application, it only affects the history server.
     </td>
     <td>3.0.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.custom.driver.log.url</td>
+    <td>(none)</td>
+    <td>
+        Specifies custom spark driver log URL for supporting external log service instead of using
+        cluster managers' driver log URLs in the history server. The pattern can use the attributes
+        recorded together with the driver log URLs in the event log.
+        <code>&#123;&#123;APP_ID&#125;&#125;</code>, the application ID, is provided to every
+        driver that recorded no log URLs, e.g. on Kubernetes and in client or local mode. So in a
+        history server that reads the event logs of several cluster managers, a pattern that uses
+        only <code>&#123;&#123;APP_ID&#125;&#125;</code> links all of these drivers, and in local
+        mode, where tasks run on the driver, also their task rows. If this is not set or not
+        applied to an incomplete application, or if the pattern cannot be filled,
+        <code>spark.history.custom.executor.log.url</code> applies to the driver as to the
+        executors, and if that cannot be filled either, the original driver log URLs are shown.
+        Whether this applies to incomplete applications is controlled by
+        <code>spark.history.custom.driver.log.url.applyIncompleteApplication</code>.
+        This configuration has no effect on a live application, it only affects the history server.
+        <p/>
+        For example, on Kubernetes, where the driver records no log URLs:
+        <code>https://log-server/log?appId=&#123;&#123;APP_ID&#125;&#125;&amp;execId=driver</code>
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.custom.driver.log.url.applyIncompleteApplication</td>
+    <td><code>spark.history.custom.executor.log.url.applyIncompleteApplication</code></td>
+    <td>
+        Specifies whether to apply custom spark driver log URL to incomplete applications as well.
+        If this is set to <code>false</code>, the driver of an incomplete application is handled as if
+        <code>spark.history.custom.driver.log.url</code> were not set, so
+        <code>spark.history.custom.executor.log.url</code> applies to it as specified by
+        <code>spark.history.custom.executor.log.url.applyIncompleteApplication</code>. This has no
+        effect if <code>spark.history.custom.driver.log.url</code> is not set.
+        Please note that incomplete applications may include applications which
+        didn't shut down gracefully. Even if this is set to <code>true</code>, this configuration has no effect
+        on a live application, it only affects the history server.
+    </td>
+    <td>4.5.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.eventLog.maxLineLength</td>
+    <td>256m</td>
+    <td>
+      Maximum UTF-8 byte length of a single event log line during replay, excluding the line
+      ending. Longer lines are skipped with a warning, which bounds the memory replay
+      can use when an event log is corrupt or unexpectedly large. Buffer growth, UTF-16 storage
+      and JSON parsing can require several times this limit in heap space. Buffer capacity grows
+      in steps: reducing 256m to 200m or 150m may not reduce the retained buffer; use 128m to
+      reach a smaller capacity. Values at or below
+      0, or above 536870912, use the maximum supported limit of 536870912 bytes (512 MiB).
+      This cap avoids JVM array-size limits but does not guarantee sufficient heap space.
+      If a longer line is in the event log files to compact, compaction of the rolling event
+      log files of that application is skipped until the limit is increased and a new event log
+      file is rolled.<br/>
+      Introduced in 4.3.0; also available in 3.5.10, 4.0.5, 4.1.4 and 4.2.1; and in all
+      versions after 4.3.0.
+    </td>
+    <td>4.3.0</td>
   </tr>
   <tr>
     <td>spark.history.fs.eventLog.rolling.maxFilesToRetain</td>
@@ -390,8 +514,26 @@ Security options for the Spark History Server are covered more detail in the
       The maximum number of event log files which will be retained as non-compacted. By default,
       all event log files will be retained. The lowest value is 1 for technical reason.<br/>
       Please read the section of "Applying compaction of old event log files" for more details.
+      When multiple log directories are configured, this setting applies independently to each
+      directory.
     </td>
     <td>3.0.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.eventLog.rolling.onDemandLoadEnabled</td>
+    <td>true</td>
+    <td>
+      Whether to look up rolling event log locations on demand manner before listing files.
+    </td>
+    <td>4.1.0</td>
+  </tr>
+  <tr>
+    <td>spark.history.fs.eventLog.onDemandLoadEnabled</td>
+    <td>true</td>
+    <td>
+      Whether to look up single event log locations on demand manner before listing files.
+    </td>
+    <td>4.3.0</td>
   </tr>
   <tr>
     <td>spark.history.store.hybridStore.enabled</td>
@@ -428,6 +570,8 @@ Security options for the Spark History Server are covered more detail in the
       This controls each scan process to be completed within a reasonable time, and such
       prevent the initial scan from running too long and blocking new eventlog files to
       be scanned in time in large environments.
+      When multiple log directories are configured, this batch size applies independently
+      to each directory's scan.
     </td>
     <td>3.4.0</td>
   </tr>
@@ -582,6 +726,19 @@ can be identified by their `[attempt-id]`. In the API listed below, when running
     <td>A list of all(active and dead) executors for the given application.</td>
   </tr>
   <tr>
+    <td><code>/applications/[app-id]/holdstatus</code></td>
+    <td>
+      Whether the given application is held, as <code>supported</code> (whether the deployment
+      allows holding), <code>held</code>, and <code>draining</code> (the number of executors
+      that have not exited yet). An application is held and resumed through the
+      <code>/jobs/hold/</code> and <code>/jobs/resume/</code> endpoints of its web UI,
+      which require modify permissions and the per-UI <code>csrfToken</code> parameter
+      rendered into the jobs page, and accept GET in addition to POST only when
+      <code>spark.ui.actionsViaGetEnabled</code> is on, while reading this status only
+      requires view permissions. Not available via the history server.
+    </td>
+  </tr>
+  <tr>
     <td><code>/applications/[app-id]/storage/rdd</code></td>
     <td>A list of stored RDDs for the given application.</td>
   </tr>
@@ -646,6 +803,30 @@ can be identified by their `[attempt-id]`. In the API listed below, when running
     <br>
     <code>?planDescription=[true (default) | false]</code> enables/disables Physical <code>planDescription</code> on demand for the given query when Physical Plan size is high.
     </td>
+  </tr>
+  <tr>
+    <td><code>/applications/[app-id]/connect/sessions</code></td>
+    <td>A list of all Spark Connect sessions for a given application.
+    <br>
+    <code>?offset=[offset]&length=[len]</code> lists sessions in the given range.
+    </td>
+  </tr>
+  <tr>
+    <td><code>/applications/[app-id]/connect/sessions/[session-id]?userId=[user-id]</code></td>
+    <td>Details for the given Spark Connect session. A session is identified by the composite
+    <code>(userId, sessionId)</code>, so <code>userId</code> is required and must be passed as an
+    unpadded base64url-encoded string.</td>
+  </tr>
+  <tr>
+    <td><code>/applications/[app-id]/connect/operations</code></td>
+    <td>A list of all Spark Connect operations for a given application.
+    <br>
+    <code>?offset=[offset]&length=[len]</code> lists operations in the given range.
+    </td>
+  </tr>
+  <tr>
+    <td><code>/applications/[app-id]/connect/operations/detail?jobTag=[job-tag]</code></td>
+    <td>Details for the Spark Connect operation with the given job tag.</td>
   </tr>
   <tr>
     <td><code>/applications/[app-id]/environment</code></td>
@@ -1237,6 +1418,11 @@ This is the component with the largest amount of instrumented metrics
   - queue.eventLog.numDroppedEvents.count
   - queue.eventLog.size
   - queue.executorManagement.listenerProcessingTime (timer)
+  - queue.executorManagement.numDroppedEvents.count
+  - queue.executorManagement.size
+  - queue.shared.listenerProcessingTime (timer)
+  - queue.shared.numDroppedEvents.count
+  - queue.shared.size
 
 - namespace=appStatus (all metrics of type=counter)
   - **note:** Introduced in Spark 3.0. Conditional to a configuration parameter:

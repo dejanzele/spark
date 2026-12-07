@@ -76,8 +76,20 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
   private var recoveryLocalDir: File = _
   protected var tempDir: File = _
+  // The NM local dir set as yarn.nodemanager.local-dirs. ExternalShuffleBlockResolver only
+  // accepts executor localDirs that canonicalize to a path contained under this root and that
+  // contain the registering appId as a path segment (see validateLocalDirs). Tests build such
+  // paths via appLocalDir below.
+  protected var nmLocalDir: File = _
 
   protected def shuffleDBBackend(): DBBackend
+
+  // Build an executor/merge local dir under the NM local dir (nmLocalDir) scoped to the given
+  // application, mirroring the real YARN layout <nm-local-dir>/usercache/<user>/appcache/<appId>.
+  // This satisfies the local-dir validation done at the RPC boundary (LocalDirValidator): the path
+  // is contained under the configured NM local dir and contains the appId as a path segment.
+  protected def appLocalDir(appId: String, suffix: String): String =
+    new File(nmLocalDir, s"usercache/u/appcache/$appId/$suffix").getAbsolutePath
 
   override def beforeEach(): Unit = {
     super.beforeEach()
@@ -91,6 +103,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     yarnConfig.setInt(SHUFFLE_SERVICE_PORT.key, 0)
     yarnConfig.setBoolean(YarnShuffleService.STOP_ON_FAILURE_KEY, true)
     val localDir = Utils.createTempDir()
+    nmLocalDir = localDir
     yarnConfig.set(YarnConfiguration.NM_LOCAL_DIRS, localDir.getAbsolutePath)
     yarnConfig.set("spark.shuffle.push.server.mergedShuffleFileManagerImpl",
       "org.apache.spark.network.shuffle.RemoteBlockPushResolver")
@@ -129,12 +142,12 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
       reduceId: Int,
       blockId: String): AppShufflePartitionInfo = {
     val dataFile = ShuffleTestAccessor.getMergedShuffleDataFile(mergeManager, partitionId, reduceId)
-    dataFile.getParentFile.mkdirs()
+    Utils.createDirectory(dataFile.getParentFile)
     val indexFile =
       ShuffleTestAccessor.getMergedShuffleIndexFile(mergeManager, partitionId, reduceId)
-    indexFile.getParentFile.mkdirs()
+    Utils.createDirectory(indexFile.getParentFile)
     val metaFile = ShuffleTestAccessor.getMergedShuffleMetaFile(mergeManager, partitionId, reduceId)
-    metaFile.getParentFile.mkdirs()
+    Utils.createDirectory(metaFile.getParentFile)
     val partitionInfo = ShuffleTestAccessor.getOrCreateAppShufflePartitionInfo(
       mergeManager, partitionId, reduceId, blockId)
 
@@ -203,15 +216,19 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     secretsFile should not be (null)
     val mergeMgrFile = s1.mergeManagerFile
     mergeMgrFile should not be (null)
-    val shuffleInfo1 = new ExecutorShuffleInfo(Array("/foo", "/bar"), 3, SORT_MANAGER)
-    val shuffleInfo2 = new ExecutorShuffleInfo(Array("/bippy"), 5, SORT_MANAGER)
+    val shuffleInfo1 =
+      new ExecutorShuffleInfo(
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3, SORT_MANAGER)
+    val shuffleInfo2 =
+      new ExecutorShuffleInfo(Array(appLocalDir(app2Id.toString, "bippy/bippy")), 5, SORT_MANAGER)
     val mergedShuffleInfo3 =
       new ExecutorShuffleInfo(
-        Array(new File(tempDir, "foo/foo").getAbsolutePath,
-          new File(tempDir, "bar/bar").getAbsolutePath), 3,
+        Array(appLocalDir(app3Id.toString, "foo/foo"),
+          appLocalDir(app3Id.toString, "bar/bar")), 3,
         SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
     val mergedShuffleInfo4 =
-      new ExecutorShuffleInfo(Array(new File(tempDir, "bippy/bippy").getAbsolutePath),
+      new ExecutorShuffleInfo(Array(appLocalDir(app4Id.toString, "bippy/bippy")),
         5, SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
 
     val blockHandler = s1.blockHandler
@@ -237,9 +254,9 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     mergeManager.registerExecutor(app3Id.toString, mergedShuffleInfo3)
     mergeManager.registerExecutor(app4Id.toString, mergedShuffleInfo4)
 
-    val localDirs3 = Array(new File(tempDir, "foo/merge_manager_1").getAbsolutePath,
-      new File(tempDir, "bar/merge_manager_1").getAbsolutePath)
-    val localDirs4 = Array(new File(tempDir, "bippy/merge_manager_1").getAbsolutePath)
+    val localDirs3 = Array(appLocalDir(app3Id.toString, "foo/merge_manager_1"),
+      appLocalDir(app3Id.toString, "bar/merge_manager_1"))
+    val localDirs4 = Array(appLocalDir(app4Id.toString, "bippy/merge_manager_1"))
     val appPathsInfo3 = new AppPathsInfo(localDirs3, 3)
     val appPathsInfo4 = new AppPathsInfo(localDirs4, 5)
 
@@ -354,15 +371,19 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
     val execStateFile = s1.registeredExecutorFile
     execStateFile should not be (null)
-    val shuffleInfo1 = new ExecutorShuffleInfo(Array("/foo", "/bar"), 3, SORT_MANAGER)
-    val shuffleInfo2 = new ExecutorShuffleInfo(Array("/bippy"), 5, SORT_MANAGER)
+    val shuffleInfo1 =
+      new ExecutorShuffleInfo(
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3, SORT_MANAGER)
+    val shuffleInfo2 =
+      new ExecutorShuffleInfo(Array(appLocalDir(app2Id.toString, "bippy/bippy")), 5, SORT_MANAGER)
     val mergedShuffleInfo3 =
       new ExecutorShuffleInfo(
-        Array(new File(tempDir, "foo/foo").getAbsolutePath,
-          new File(tempDir, "bar/bar").getAbsolutePath),
+        Array(appLocalDir(app3Id.toString, "foo/foo"),
+          appLocalDir(app3Id.toString, "bar/bar")),
       3, SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
     val mergedShuffleInfo4 =
-      new ExecutorShuffleInfo(Array(new File(tempDir, "bippy/bippy").getAbsolutePath),
+      new ExecutorShuffleInfo(Array(appLocalDir(app4Id.toString, "bippy/bippy")),
         5, SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
 
     val blockHandler = s1.blockHandler
@@ -407,7 +428,10 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     s1.initializeApplication(app1Data)
 
     val execStateFile = s1.registeredExecutorFile
-    val shuffleInfo1 = new ExecutorShuffleInfo(Array("/foo", "/bar"), 3, SORT_MANAGER)
+    val shuffleInfo1 =
+      new ExecutorShuffleInfo(
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3, SORT_MANAGER)
 
     val blockHandler = s1.blockHandler
     val blockResolver = ShuffleTestAccessor.getBlockResolver(blockHandler)
@@ -437,7 +461,8 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     val app2Id = ApplicationId.newInstance(0, 2)
     val app2Data = makeAppInfo("user", app2Id)
     s2.initializeApplication(app2Data)
-    val shuffleInfo2 = new ExecutorShuffleInfo(Array("/bippy"), 5, SORT_MANAGER)
+    val shuffleInfo2 =
+      new ExecutorShuffleInfo(Array(appLocalDir(app2Id.toString, "bippy/bippy")), 5, SORT_MANAGER)
     resolver2.registerExecutor(app2Id.toString, "exec-2", shuffleInfo2)
     ShuffleTestAccessor.getExecutorInfo(app2Id, "exec-2", resolver2) should be (Some(shuffleInfo2))
     s2.stop()
@@ -490,8 +515,12 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     execStateFile should not be (null)
     val secretsFile = s1.secretsFile
     secretsFile should not be (null)
-    val shuffleInfo1 = new ExecutorShuffleInfo(Array("/foo", "/bar"), 3, SORT_MANAGER)
-    val shuffleInfo2 = new ExecutorShuffleInfo(Array("/bippy"), 5, SORT_MANAGER)
+    val shuffleInfo1 =
+      new ExecutorShuffleInfo(
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3, SORT_MANAGER)
+    val shuffleInfo2 =
+      new ExecutorShuffleInfo(Array(appLocalDir(app2Id.toString, "bippy/bippy")), 5, SORT_MANAGER)
 
     val blockHandler = s1.blockHandler
     val blockResolver = ShuffleTestAccessor.getBlockResolver(blockHandler)
@@ -616,35 +645,35 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     val mergeManager1DB = ShuffleTestAccessor.mergeManagerDB(mergeManager1)
     ShuffleTestAccessor.recoveryFile(mergeManager1) should be (mergeMgrFile)
 
-    ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1).size() equals 0
-    ShuffleTestAccessor.reloadAppShuffleInfo(
-      mergeManager1, mergeManager1DB).size() equals 0
+    assert(ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1).size() equals 0)
+    assert(ShuffleTestAccessor.reloadAppShuffleInfo(
+      mergeManager1, mergeManager1DB).size() equals 0)
 
     mergeManager1.registerExecutor(app1Id.toString, mergedShuffleInfo1)
     var appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     var appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 1
+    assert(appShuffleInfoAfterReload.size() equals 1)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
 
     mergeManager1.registerExecutor(app2Attempt1Id.toString, mergedShuffleInfo2Attempt1)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 2
+    assert(appShuffleInfo.size() equals 2)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfo.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 2
+    assert(appShuffleInfoAfterReload.size() equals 2)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfoAfterReload.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
 
     mergeManager1.registerExecutor(app3IdNoAttemptId.toString, mergedShuffleInfo3NoAttemptId)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 3
+    assert(appShuffleInfo.size() equals 3)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfo.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
@@ -652,7 +681,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
       app3IdNoAttemptId.toString).getAppPathsInfo should be (appPathsInfo3NoAttempt)
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 3
+    assert(appShuffleInfoAfterReload.size() equals 3)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfoAfterReload.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
@@ -661,7 +690,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
     mergeManager1.registerExecutor(app2Attempt2Id.toString, mergedShuffleInfo2Attempt2)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 3
+    assert(appShuffleInfo.size() equals 3)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfo.get(
       app2Attempt2Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt2)
@@ -669,7 +698,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
       app3IdNoAttemptId.toString).getAppPathsInfo should be (appPathsInfo3NoAttempt)
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 3
+    assert(appShuffleInfoAfterReload.size() equals 3)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfoAfterReload.get(
       app2Attempt2Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt2)
@@ -678,14 +707,14 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
     mergeManager1.applicationRemoved(app2Attempt2Id.toString, true)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 2
+    assert(appShuffleInfo.size() equals 2)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     assert(!appShuffleInfo.containsKey(app2Attempt2Id.toString))
     appShuffleInfo.get(
       app3IdNoAttemptId.toString).getAppPathsInfo should be (appPathsInfo3NoAttempt)
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 2
+    assert(appShuffleInfoAfterReload.size() equals 2)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     assert(!appShuffleInfoAfterReload.containsKey(app2Attempt2Id.toString))
     appShuffleInfoAfterReload.get(
@@ -725,9 +754,9 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     val mergeManager1DB = ShuffleTestAccessor.mergeManagerDB(mergeManager1)
     ShuffleTestAccessor.recoveryFile(mergeManager1) should be (mergeMgrFile)
 
-    ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1).size() equals 0
-    ShuffleTestAccessor.reloadAppShuffleInfo(
-      mergeManager1, mergeManager1DB).size() equals 0
+    assert(ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1).size() equals 0)
+    assert(ShuffleTestAccessor.reloadAppShuffleInfo(
+      mergeManager1, mergeManager1DB).size() equals 0)
 
     mergeManager1.registerExecutor(app1Id.toString, mergedShuffleInfo1)
     mergeManager1.registerExecutor(app2Attempt1Id.toString, mergedShuffleInfo2Attempt1)
@@ -737,7 +766,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     prepareAppShufflePartition(mergeManager1, partitionId2, 2, "4")
 
     var appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 2
+    assert(appShuffleInfo.size() equals 2)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfo.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
@@ -745,7 +774,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     assert(!appShuffleInfo.get(app2Attempt1Id.toString).getShuffles.get(2).isFinalized)
     var appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 2
+    assert(appShuffleInfoAfterReload.size() equals 2)
     appShuffleInfoAfterReload.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfoAfterReload.get(
       app2Attempt1Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
@@ -765,12 +794,12 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
     mergeManager1.applicationRemoved(app1Id.toString, true)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     assert(!appShuffleInfo.containsKey(app1Id.toString))
     assert(appShuffleInfo.get(app2Attempt1Id.toString).getShuffles.get(2).isFinalized)
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 1
+    assert(appShuffleInfoAfterReload.size() equals 1)
     assert(!appShuffleInfoAfterReload.containsKey(app1Id.toString))
     assert(appShuffleInfoAfterReload.get(app2Attempt1Id.toString).getShuffles.get(2).isFinalized)
 
@@ -844,7 +873,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     prepareAppShufflePartition(mergeManager1, partitionId2, 2, "4")
 
     var appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 2
+    assert(appShuffleInfo.size() equals 2)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     appShuffleInfo.get(
       app2Id.toString).getAppPathsInfo should be (appPathsInfo2Attempt1)
@@ -867,20 +896,20 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     mergeManager1.applicationRemoved(app1Id.toString, true)
 
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     assert(!appShuffleInfo.containsKey(app1Id.toString))
     assert(appShuffleInfo.get(app2Id.toString).getShuffles.get(2).isFinalized)
     // Clear the AppsShuffleInfo hashmap and reload the hashmap from DB
     appShuffleInfoAfterReload =
       ShuffleTestAccessor.reloadAppShuffleInfo(mergeManager1, mergeManager1DB)
-    appShuffleInfoAfterReload.size() equals 1
+    assert(appShuffleInfoAfterReload.size() equals 1)
     assert(!appShuffleInfoAfterReload.containsKey(app1Id.toString))
     assert(appShuffleInfoAfterReload.get(app2Id.toString).getShuffles.get(2).isFinalized)
 
     // Register application app1Id again and reload the DB again
     mergeManager1.registerExecutor(app1Id.toString, mergedShuffleInfo1)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 2
+    assert(appShuffleInfo.size() equals 2)
     appShuffleInfo.get(app1Id.toString).getAppPathsInfo should be (appPathsInfo1)
     assert(appShuffleInfo.get(app1Id.toString).getShuffles.isEmpty)
     assert(appShuffleInfo.get(app2Id.toString).getShuffles.get(2).isFinalized)
@@ -924,7 +953,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     prepareAppShufflePartition(mergeManager1, partitionId1, 2, "4")
 
     var appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     appShuffleInfo.get(
       app1Id.toString).getAppPathsInfo should be (appPathsInfo1Attempt1)
     assert(!appShuffleInfo.get(app1Id.toString).getShuffles.get(2).isFinalized)
@@ -938,7 +967,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     prepareAppShufflePartition(mergeManager1, partitionId2, 2, "4")
 
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     appShuffleInfo.get(
       app1Id.toString).getAppPathsInfo should be (appPathsInfo1Attempt2)
     assert(!appShuffleInfo.get(app1Id.toString).getShuffles.get(2).isFinalized)
@@ -973,7 +1002,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     val mergeManager3 = s3.shuffleMergeManager.asInstanceOf[RemoteBlockPushResolver]
     val mergeManager3DB = ShuffleTestAccessor.mergeManagerDB(mergeManager3)
     appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager3)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     appShuffleInfo.get(
       app1Id.toString).getAppPathsInfo should be (appPathsInfo1Attempt2)
     assert(appShuffleInfo.get(app1Id.toString).getShuffles.get(2).isFinalized)
@@ -1014,7 +1043,7 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     mergeManager1.registerExecutor(app1Id.toString, mergedShuffleInfo1Attempt2)
 
     val appShuffleInfo = ShuffleTestAccessor.getAppsShuffleInfo(mergeManager1)
-    appShuffleInfo.size() equals 1
+    assert(appShuffleInfo.size() equals 1)
     appShuffleInfo.get(
       app1Id.toString).getAppPathsInfo should be (appPathsInfo1Attempt2)
 
@@ -1148,11 +1177,11 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
 
     val execShuffleInfo1 =
       new ExecutorShuffleInfo(
-        Array(new File(tempDir, "foo/foo").getAbsolutePath,
-          new File(tempDir, "bar/bar").getAbsolutePath), 3,
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3,
         SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
     val execShuffleInfo2 =
-      new ExecutorShuffleInfo(Array(new File(tempDir, "bippy/bippy").getAbsolutePath),
+      new ExecutorShuffleInfo(Array(appLocalDir(app2Id.toString, "bippy/bippy")),
         3, SORT_MANAGER_WITH_MERGE_SHUFFLE_META_WithAttemptID1)
 
     val blockHandler = s1.blockHandler
@@ -1167,9 +1196,9 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     val mergeManager = s1.shuffleMergeManager.asInstanceOf[RemoteBlockPushResolver]
     mergeManager.registerExecutor(app1Id.toString, execShuffleInfo1)
     mergeManager.registerExecutor(app2Id.toString, execShuffleInfo2)
-    val localDirsApp1 = Array(new File(tempDir, "foo/merge_manager_1").getAbsolutePath,
-      new File(tempDir, "bar/merge_manager_1").getAbsolutePath)
-    val localDirsApp2 = Array(new File(tempDir, "bippy/merge_manager_1").getAbsolutePath)
+    val localDirsApp1 = Array(appLocalDir(app1Id.toString, "foo/merge_manager_1"),
+      appLocalDir(app1Id.toString, "bar/merge_manager_1"))
+    val localDirsApp2 = Array(appLocalDir(app2Id.toString, "bippy/merge_manager_1"))
     val appPathsInfo1 = new AppPathsInfo(localDirsApp1, 3)
     val appPathsInfo2 = new AppPathsInfo(localDirsApp2, 3)
 
@@ -1238,8 +1267,8 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     s1.initializeApplication(app1Data)
     val execShuffleInfo1 =
       new ExecutorShuffleInfo(
-        Array(new File(tempDir, "foo/foo").getAbsolutePath,
-          new File(tempDir, "bar/bar").getAbsolutePath), 3, SORT_MANAGER)
+        Array(appLocalDir(app1Id.toString, "foo/foo"),
+          appLocalDir(app1Id.toString, "bar/bar")), 3, SORT_MANAGER)
     val blockHandler = s1.blockHandler
     val blockResolver = ShuffleTestAccessor.getBlockResolver(blockHandler)
     blockResolver.registerExecutor(app1Id.toString, "exec-1", execShuffleInfo1)
@@ -1254,6 +1283,25 @@ abstract class YarnShuffleServiceSuite extends SparkFunSuite with Matchers {
     ShuffleTestAccessor.getExecutorInfo(app1Id, "exec-1", resolver2) should be(None)
     s2.stopApplication(new ApplicationTerminationContext(app1Id))
     s2.stop()
+  }
+
+  test("SPARK-62392: NM local dirs given as file URIs") {
+    yarnConfig.set(YarnConfiguration.NM_LOCAL_DIRS, nmLocalDir.toURI.toString)
+    s1 = createYarnShuffleService()
+    val appId = ApplicationId.newInstance(0, 1).toString
+    // Must not throw: the local dir is under the NM local dir, which is given as a file: URI.
+    s1.blockHandler.validateLocalDirs(Array(appLocalDir(appId, "blockmgr-x")), appId)
+  }
+
+  test("SPARK-62392: NM local dirs given as file URIs still reject dirs outside them") {
+    yarnConfig.set(YarnConfiguration.NM_LOCAL_DIRS, "file://" + nmLocalDir.getAbsolutePath)
+    s1 = createYarnShuffleService()
+    val appId = ApplicationId.newInstance(0, 1).toString
+    val outside =
+      new File(Utils.createTempDir(), s"usercache/u/appcache/$appId/blockmgr-x").getAbsolutePath
+    intercept[IllegalArgumentException] {
+      s1.blockHandler.validateLocalDirs(Array(outside), appId)
+    }
   }
 }
 

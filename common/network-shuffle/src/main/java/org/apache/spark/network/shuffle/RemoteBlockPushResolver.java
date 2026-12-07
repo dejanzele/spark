@@ -55,7 +55,6 @@ import com.codahale.metrics.Meter;
 import com.codahale.metrics.Metric;
 import com.codahale.metrics.MetricSet;
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Preconditions;
 import com.google.common.cache.CacheBuilder;
 import com.google.common.cache.CacheLoader;
 import com.google.common.cache.LoadingCache;
@@ -119,6 +118,9 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
     new BlockPushReturnCode(ReturnCode.SUCCESS.id(), "").toByteBuffer().asReadOnlyBuffer();
 
   private static final ObjectMapper mapper = new ObjectMapper();
+
+  private static final TypeReference<Map<String, String>> SHUFFLE_MANAGER_META_TYPE_REF =
+    new TypeReference<Map<String, String>>(){};
 
   /**
    * This a common prefix to the key for each app shuffle partition we add to leveldb, so they
@@ -187,8 +189,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
     db = DBProvider.initDB(dbBackend, this.recoveryFile, CURRENT_VERSION, mapper);
     if (db != null) {
       logger.info("Use {} as the implementation of {}",
-        MDC.of(LogKeys.SHUFFLE_DB_BACKEND_NAME$.MODULE$, dbBackend),
-        MDC.of(LogKeys.SHUFFLE_DB_BACKEND_KEY$.MODULE$, Constants.SHUFFLE_SERVICE_DB_BACKEND));
+        MDC.of(LogKeys.SHUFFLE_DB_BACKEND_NAME, dbBackend),
+        MDC.of(LogKeys.SHUFFLE_DB_BACKEND_KEY, Constants.SHUFFLE_SERVICE_DB_BACKEND));
       reloadAndCleanUpAppShuffleInfo(db);
     }
     this.pushMergeMetrics = new PushMergeMetrics();
@@ -211,7 +213,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
   protected AppShuffleInfo validateAndGetAppShuffleInfo(String appId) {
     // TODO: [SPARK-33236] Change the message when this service is able to handle NM restart
     AppShuffleInfo appShuffleInfo = appsShuffleInfo.get(appId);
-    Preconditions.checkArgument(appShuffleInfo != null,
+    JavaUtils.checkArgument(appShuffleInfo != null,
       "application " + appId + " is not registered or NM was restarted.");
     return appShuffleInfo;
   }
@@ -234,10 +236,10 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         if (mergePartitionsInfo == null) {
           logger.info("{} attempt {} shuffle {} shuffleMerge {}: creating a new shuffle " +
             "merge metadata",
-            MDC.of(LogKeys.APP_ID$.MODULE$, appShuffleInfo.appId),
-            MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, appShuffleInfo.attemptId),
-            MDC.of(LogKeys.SHUFFLE_ID$.MODULE$, shuffleId),
-            MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, shuffleMergeId));
+            MDC.of(LogKeys.APP_ID, appShuffleInfo.appId),
+            MDC.of(LogKeys.APP_ATTEMPT_ID, appShuffleInfo.attemptId),
+            MDC.of(LogKeys.SHUFFLE_ID, shuffleId),
+            MDC.of(LogKeys.SHUFFLE_MERGE_ID, shuffleMergeId));
           return new AppShuffleMergePartitionsInfo(shuffleMergeId, false);
         } else {
           int latestShuffleMergeId = mergePartitionsInfo.shuffleMergeId;
@@ -256,10 +258,10 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
                     shuffleId, latestShuffleMergeId);
             logger.info("{}: creating a new shuffle merge metadata since received " +
               "shuffleMergeId {} is higher than latest shuffleMergeId {}",
-              MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$,
+              MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID,
                 currentAppAttemptShuffleMergeId),
-              MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, shuffleMergeId),
-              MDC.of(LogKeys.LATEST_SHUFFLE_MERGE_ID$.MODULE$, latestShuffleMergeId));
+              MDC.of(LogKeys.SHUFFLE_MERGE_ID, shuffleMergeId),
+              MDC.of(LogKeys.LATEST_SHUFFLE_MERGE_ID, latestShuffleMergeId));
             submitCleanupTask(() ->
                 closeAndDeleteOutdatedPartitions(currentAppAttemptShuffleMergeId,
                     mergePartitionsInfo.shuffleMergePartitions));
@@ -293,13 +295,13 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       } catch (IOException e) {
         logger.error("{} attempt {} shuffle {} shuffleMerge {}: cannot create merged shuffle " +
           "partition with data file {}, index file {}, and meta file {}",
-          MDC.of(LogKeys.APP_ID$.MODULE$, appShuffleInfo.appId),
-          MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, appShuffleInfo.attemptId),
-          MDC.of(LogKeys.SHUFFLE_ID$.MODULE$, shuffleId),
-          MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, shuffleMergeId),
-          MDC.of(LogKeys.DATA_FILE$.MODULE$, dataFile.getAbsolutePath()),
-          MDC.of(LogKeys.INDEX_FILE$.MODULE$, indexFile.getAbsolutePath()),
-          MDC.of(LogKeys.META_FILE$.MODULE$, metaFile.getAbsolutePath()));
+          MDC.of(LogKeys.APP_ID, appShuffleInfo.appId),
+          MDC.of(LogKeys.APP_ATTEMPT_ID, appShuffleInfo.attemptId),
+          MDC.of(LogKeys.SHUFFLE_ID, shuffleId),
+          MDC.of(LogKeys.SHUFFLE_MERGE_ID, shuffleMergeId),
+          MDC.of(LogKeys.DATA_FILE, dataFile.getAbsolutePath()),
+          MDC.of(LogKeys.INDEX_FILE, indexFile.getAbsolutePath()),
+          MDC.of(LogKeys.META_FILE, metaFile.getAbsolutePath()));
         throw new RuntimeException(
           String.format("Cannot initialize merged shuffle partition for appId %s shuffleId %s "
             + "shuffleMergeId %s reduceId %s", appShuffleInfo.appId, shuffleId, shuffleMergeId,
@@ -411,8 +413,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
   @Override
   public void applicationRemoved(String appId, boolean cleanupLocalDirs) {
     logger.info("Application {} removed, cleanupLocalDirs = {}",
-      MDC.of(LogKeys.APP_ID$.MODULE$, appId),
-      MDC.of(LogKeys.CLEANUP_LOCAL_DIRS$.MODULE$, cleanupLocalDirs));
+      MDC.of(LogKeys.APP_ID, appId),
+      MDC.of(LogKeys.CLEANUP_LOCAL_DIRS, cleanupLocalDirs));
     // Cleanup the DB within critical section to gain the consistency between
     // DB and in-memory hashmap.
     AtomicReference<AppShuffleInfo> ref = new AtomicReference<>(null);
@@ -523,7 +525,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         db.delete(key);
       } catch (Exception e) {
         logger.error("Failed to remove the application attempt {} local path in DB", e,
-          MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, appAttemptId));
+          MDC.of(LogKeys.APP_ATTEMPT_ID, appAttemptId));
       }
     }
   }
@@ -593,10 +595,10 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       }
     }
     logger.info("Delete {} data files, {} index files, {} meta files for {}",
-      MDC.of(LogKeys.NUM_DATA_FILES$.MODULE$, dataFilesDeleteCnt),
-      MDC.of(LogKeys.NUM_INDEX_FILES$.MODULE$, indexFilesDeleteCnt),
-      MDC.of(LogKeys.NUM_META_FILES$.MODULE$, metaFilesDeleteCnt),
-      MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId));
+      MDC.of(LogKeys.NUM_DATA_FILES, dataFilesDeleteCnt),
+      MDC.of(LogKeys.NUM_INDEX_FILES, indexFilesDeleteCnt),
+      MDC.of(LogKeys.NUM_META_FILES, metaFilesDeleteCnt),
+      MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId));
   }
 
   /**
@@ -609,7 +611,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         db.delete(getDbAppAttemptShufflePartitionKey(appAttemptShuffleMergeId));
       } catch (Exception e) {
         logger.error("Error deleting {} from application shuffle merged partition info in DB", e,
-          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId));
+          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId));
       }
     }
   }
@@ -629,7 +631,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         }
       } catch (Exception e) {
         logger.error("Failed to delete directory: {}", e,
-          MDC.of(LogKeys.PATH$.MODULE$, localDir));
+          MDC.of(LogKeys.PATH, localDir));
       }
     }
   }
@@ -759,10 +761,10 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
   @Override
   public MergeStatuses finalizeShuffleMerge(FinalizeShuffleMerge msg) {
     logger.info("{} attempt {} shuffle {} shuffleMerge {}: finalize shuffle merge",
-      MDC.of(LogKeys.APP_ID$.MODULE$, msg.appId),
-      MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, msg.appAttemptId),
-      MDC.of(LogKeys.SHUFFLE_ID$.MODULE$, msg.shuffleId),
-      MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, msg.shuffleMergeId));
+      MDC.of(LogKeys.APP_ID, msg.appId),
+      MDC.of(LogKeys.APP_ATTEMPT_ID, msg.appAttemptId),
+      MDC.of(LogKeys.SHUFFLE_ID, msg.shuffleId),
+      MDC.of(LogKeys.SHUFFLE_MERGE_ID, msg.shuffleMergeId));
     AppShuffleInfo appShuffleInfo = validateAndGetAppShuffleInfo(msg.appId);
     if (appShuffleInfo.attemptId != msg.appAttemptId) {
       // If finalizeShuffleMerge from a former application attempt, it is considered late,
@@ -846,12 +848,12 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
           } catch (IOException ioe) {
             logger.warn("{} attempt {} shuffle {} shuffleMerge {}: exception while " +
               "finalizing shuffle partition {}. Exception message: {}",
-              MDC.of(LogKeys.APP_ID$.MODULE$, msg.appId),
-              MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, msg.appAttemptId),
-              MDC.of(LogKeys.SHUFFLE_ID$.MODULE$, msg.shuffleId),
-              MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, msg.shuffleMergeId),
-              MDC.of(LogKeys.REDUCE_ID$.MODULE$, partition.reduceId),
-              MDC.of(LogKeys.EXCEPTION$.MODULE$, ioe.getMessage()));
+              MDC.of(LogKeys.APP_ID, msg.appId),
+              MDC.of(LogKeys.APP_ATTEMPT_ID, msg.appAttemptId),
+              MDC.of(LogKeys.SHUFFLE_ID, msg.shuffleId),
+              MDC.of(LogKeys.SHUFFLE_MERGE_ID, msg.shuffleMergeId),
+              MDC.of(LogKeys.REDUCE_ID, partition.reduceId),
+              MDC.of(LogKeys.EXCEPTION, ioe.getMessage()));
           } finally {
             partition.cleanable.clean();
           }
@@ -863,10 +865,10 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       appShuffleInfo.shuffles.get(msg.shuffleId).setReduceIds(Ints.toArray(reduceIds));
     }
     logger.info("{} attempt {} shuffle {} shuffleMerge {}: finalization of shuffle merge completed",
-      MDC.of(LogKeys.APP_ID$.MODULE$, msg.appId),
-      MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$,  msg.appAttemptId),
-      MDC.of(LogKeys.SHUFFLE_ID$.MODULE$, msg.shuffleId),
-      MDC.of(LogKeys.SHUFFLE_MERGE_ID$.MODULE$, msg.shuffleMergeId));
+      MDC.of(LogKeys.APP_ID, msg.appId),
+      MDC.of(LogKeys.APP_ATTEMPT_ID,  msg.appAttemptId),
+      MDC.of(LogKeys.SHUFFLE_ID, msg.shuffleId),
+      MDC.of(LogKeys.SHUFFLE_MERGE_ID, msg.shuffleMergeId));
     return mergeStatuses;
   }
 
@@ -882,10 +884,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       String mergeDirInfo =
         shuffleManagerMeta.substring(shuffleManagerMeta.indexOf(SHUFFLE_META_DELIMITER) + 1);
       try {
-        ObjectMapper mapper = new ObjectMapper();
-        TypeReference<Map<String, String>> typeRef
-          = new TypeReference<Map<String, String>>(){};
-        Map<String, String> metaMap = mapper.readValue(mergeDirInfo, typeRef);
+        Map<String, String> metaMap = mapper.readValue(mergeDirInfo, SHUFFLE_MANAGER_META_TYPE_REF);
         String mergeDir = metaMap.get(MERGE_DIR_KEY);
         int attemptId = Integer.valueOf(
           metaMap.getOrDefault(ATTEMPT_ID_KEY, String.valueOf(UNDEFINED_ATTEMPT_ID)));
@@ -894,6 +893,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
             String.format("Failed to get the merge directory information from the " +
               "shuffleManagerMeta %s in executor registration message", shuffleManagerMeta));
         }
+        validateMergeDirectoryName(mergeDir, shuffleManagerMeta);
         if (attemptId == UNDEFINED_ATTEMPT_ID) {
           // When attemptId is -1, there is no attemptId stored in the ExecutorShuffleInfo.
           // Only the first ExecutorRegister message can register the merge dirs.
@@ -934,8 +934,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
           if (originalAppShuffleInfo.get() != null) {
             AppShuffleInfo appShuffleInfo = originalAppShuffleInfo.get();
             logger.warn("Cleanup shuffle info and merged shuffle files for {}_{} as new " +
-              "application attempt registered", MDC.of(LogKeys.APP_ID$.MODULE$, appId),
-              MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, appShuffleInfo.attemptId));
+              "application attempt registered", MDC.of(LogKeys.APP_ID, appId),
+              MDC.of(LogKeys.APP_ATTEMPT_ID, appShuffleInfo.attemptId));
             // Clean up all the merge shuffle related information in the DB for the former attempt
             submitCleanupTask(
               () -> closeAndDeletePartitionsIfNeeded(appShuffleInfo, true)
@@ -947,6 +947,25 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       }
     } else {
       logger.warn("ExecutorShuffleInfo does not have the expected merge directory information");
+    }
+  }
+
+  /**
+   * Validates the peer-supplied merge directory name. Spark only ever generates a
+   * single directory name here ("merge_manager" or "merge_manager_&lt;attemptId&gt;"), so a
+   * value containing a path separator, a "." or ".." segment, can be rejected.
+   */
+  private static void validateMergeDirectoryName(String mergeDir, String shuffleManagerMeta) {
+    boolean valid = !mergeDir.isEmpty()
+      && !mergeDir.equals(".")
+      && !mergeDir.equals("..")
+      && mergeDir.indexOf('/') < 0
+      && mergeDir.indexOf('\\') < 0
+      && !mergeDir.contains(File.separator);
+    if (!valid) {
+      throw new IllegalArgumentException(
+        String.format("Invalid merge directory name %s from the shuffleManagerMeta %s in " +
+          "executor registration message", mergeDir, shuffleManagerMeta));
     }
   }
 
@@ -992,12 +1011,12 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
       List<Runnable> unfinishedTasks = mergedShuffleCleaner.shutdownNow();
       logger.warn("There are still {} tasks not completed in mergedShuffleCleaner " +
         "after {} ms.",
-         MDC.of(LogKeys.COUNT$.MODULE$, unfinishedTasks.size()),
-         MDC.of(LogKeys.TIMEOUT$.MODULE$, cleanerShutdownTimeout * 1000L));
+         MDC.of(LogKeys.COUNT, unfinishedTasks.size()),
+         MDC.of(LogKeys.TIMEOUT, cleanerShutdownTimeout * 1000L));
       // Wait a while for tasks to respond to being cancelled
       if (!mergedShuffleCleaner.awaitTermination(cleanerShutdownTimeout, TimeUnit.SECONDS)) {
         logger.warn("mergedShuffleCleaner did not terminate in {} ms.",
-          MDC.of(LogKeys.TIMEOUT$.MODULE$, cleanerShutdownTimeout * 1000L));
+          MDC.of(LogKeys.TIMEOUT, cleanerShutdownTimeout * 1000L));
       }
     } catch (InterruptedException ignored) {
       Thread.currentThread().interrupt();
@@ -1017,7 +1036,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         db.put(key, value);
       } catch (Exception e) {
         logger.error("Error saving registered app paths info for {}", e,
-          MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, appAttemptId));
+          MDC.of(LogKeys.APP_ATTEMPT_ID, appAttemptId));
       }
     }
   }
@@ -1035,7 +1054,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         db.put(dbKey, new byte[0]);
       } catch (Exception e) {
         logger.error("Error saving active app shuffle partition {}", e,
-          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId));
+          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId));
       }
     }
   }
@@ -1137,7 +1156,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
                       dbKeysToBeRemoved.add(getDbAppAttemptPathsKey(existingAppAttemptId));
                     } catch (IOException e) {
                       logger.error("Failed to get the DB key for {}", e,
-                        MDC.of(LogKeys.APP_ATTEMPT_ID$.MODULE$, existingAppAttemptId));
+                        MDC.of(LogKeys.APP_ATTEMPT_ID, existingAppAttemptId));
                     }
                   }
                   return new AppShuffleInfo(
@@ -1187,7 +1206,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
                             getDbAppAttemptShufflePartitionKey(appAttemptShuffleMergeId));
                       } catch (Exception e) {
                         logger.error("Error getting the DB key for {}", e, MDC.of(
-                          LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId));
+                          LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId));
                       }
                     }
                     return new AppShuffleMergePartitionsInfo(partitionId.shuffleMergeId, true);
@@ -1216,7 +1235,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
               db.delete(key);
             } catch (Exception e) {
               logger.error("Error deleting dangling key {} in DB", e,
-                MDC.of(LogKeys.KEY$.MODULE$, key));
+                MDC.of(LogKeys.KEY, key));
             }
           }
       );
@@ -1267,12 +1286,12 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         String streamId,
         AppShufflePartitionInfo partitionInfo,
         int mapIndex) {
-      Preconditions.checkArgument(mergeManager != null);
+      JavaUtils.checkArgument(mergeManager != null, "mergeManager is null");
       this.mergeManager = mergeManager;
-      Preconditions.checkArgument(appShuffleInfo != null);
+      JavaUtils.checkArgument(appShuffleInfo != null, "appShuffleInfo is null");
       this.appShuffleInfo = appShuffleInfo;
       this.streamId = streamId;
-      Preconditions.checkArgument(partitionInfo != null);
+      JavaUtils.checkArgument(partitionInfo != null, "partitionInfo is null");
       this.partitionInfo = partitionInfo;
       this.mapIndex = mapIndex;
       abortIfNecessary();
@@ -1599,7 +1618,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
     public void onFailure(String streamId, Throwable throwable) throws IOException {
       if (ERROR_HANDLER.shouldLogError(throwable)) {
         logger.error("Encountered issue when merging {}", throwable,
-          MDC.of(LogKeys.STREAM_ID$.MODULE$, streamId));
+          MDC.of(LogKeys.STREAM_ID, streamId));
       } else {
         logger.debug("Encountered issue when merging {}", streamId, throwable);
       }
@@ -1719,7 +1738,7 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         @JsonProperty("attemptId") int attemptId,
         @JsonProperty("shuffleId") int shuffleId,
         @JsonProperty("shuffleMergeId") int shuffleMergeId) {
-      Preconditions.checkArgument(appId != null, "app id is null");
+      JavaUtils.checkArgument(appId != null, "app id is null");
       this.appId = appId;
       this.attemptId = attemptId;
       this.shuffleId = shuffleId;
@@ -1860,8 +1879,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         indexMetaUpdateFailed = false;
       } catch (IOException ioe) {
         logger.warn("{} reduceId {} update to index/meta failed",
-          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId),
-          MDC.of(LogKeys.REDUCE_ID$.MODULE$, reduceId));
+          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId),
+          MDC.of(LogKeys.REDUCE_ID, reduceId));
         indexMetaUpdateFailed = true;
         // Any exception here is propagated to the caller and the caller can decide whether to
         // abort or not.
@@ -1913,8 +1932,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
     private void deleteAllFiles() {
       if (!dataFile.delete()) {
         logger.info("Error deleting data file for {} reduceId {}",
-          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId),
-          MDC.of(LogKeys.REDUCE_ID$.MODULE$, reduceId));
+          MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId),
+          MDC.of(LogKeys.REDUCE_ID, reduceId));
       }
       metaFile.delete();
       indexFile.delete();
@@ -1983,22 +2002,22 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
           }
         } catch (IOException ioe) {
           logger.warn("Error closing data channel for {} reduceId {}",
-            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId),
-            MDC.of(LogKeys.REDUCE_ID$.MODULE$, reduceId));
+            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId),
+            MDC.of(LogKeys.REDUCE_ID, reduceId));
         }
         try {
           metaFile.close();
         } catch (IOException ioe) {
           logger.warn("Error closing meta file for {} reduceId {}",
-            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId),
-            MDC.of(LogKeys.REDUCE_ID$.MODULE$, reduceId));
+            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId),
+            MDC.of(LogKeys.REDUCE_ID, reduceId));
         }
         try {
           indexFile.close();
         } catch (IOException ioe) {
           logger.warn("Error closing index file for {} reduceId {}",
-            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID$.MODULE$, appAttemptShuffleMergeId),
-            MDC.of(LogKeys.REDUCE_ID$.MODULE$, reduceId));
+            MDC.of(LogKeys.APP_ATTEMPT_SHUFFLE_MERGE_ID, appAttemptShuffleMergeId),
+            MDC.of(LogKeys.REDUCE_ID, reduceId));
         }
       }
     }
@@ -2032,20 +2051,35 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
         String mergeDirectory,
         int subDirsPerLocalDir) {
       activeLocalDirs = Arrays.stream(localDirs)
-        .map(localDir ->
+        .map(localDir -> {
           // Merge directory is created at the same level as block-manager directory. The list of
           // local directories that we get from ExecutorShuffleInfo are paths of each
           // block-manager directory. The mergeDirectory is the merge directory name that we get
           // from ExecutorShuffleInfo. To find out the merge directory location, we first find the
           // parent dir of the block-manager directory and then append merge directory name to it.
-          Paths.get(localDir).getParent().resolve(mergeDirectory).toFile().getPath())
+          Path parent = Paths.get(localDir).getParent();
+          if (parent == null) {
+            throw new IllegalArgumentException(
+              "Invalid local directory without a parent dir: " + localDir);
+          }
+          // The resolved merge directory must remain directly under the
+          // parent of the local dir.
+          Path normalizedParent = parent.normalize();
+          Path resolved = normalizedParent.resolve(mergeDirectory).normalize();
+          if (resolved.equals(normalizedParent) || !resolved.startsWith(normalizedParent)) {
+            throw new IllegalArgumentException(
+              String.format("Merge directory %s escapes the local dir parent %s for " +
+                "application %s", mergeDirectory, normalizedParent, appId));
+          }
+          return resolved.toFile().getPath();
+        })
         .toArray(String[]::new);
       this.subDirsPerLocalDir = subDirsPerLocalDir;
       if (logger.isInfoEnabled()) {
         logger.info("Updated active local dirs {} and sub dirs {} for application {}",
-          MDC.of(LogKeys.PATHS$.MODULE$, Arrays.toString(activeLocalDirs)),
-          MDC.of(LogKeys.NUM_SUB_DIRS$.MODULE$, subDirsPerLocalDir),
-          MDC.of(LogKeys.APP_ID$.MODULE$, appId));
+          MDC.of(LogKeys.PATHS, Arrays.toString(activeLocalDirs)),
+          MDC.of(LogKeys.NUM_SUB_DIRS, subDirsPerLocalDir),
+          MDC.of(LogKeys.APP_ID, appId));
       }
     }
 
@@ -2102,8 +2136,8 @@ public class RemoteBlockPushResolver implements MergedShuffleFileManager {
 
     /**
      * The logic here is consistent with
-     * @see [[org.apache.spark.storage.DiskBlockManager#getMergedShuffleFile(
-     *      org.apache.spark.storage.BlockId, scala.Option)]]
+     * {@code org.apache.spark.storage.DiskBlockManager#getMergedShuffleFile(
+     *      org.apache.spark.storage.BlockId, scala.Option)}
      */
     @VisibleForTesting
     String getFilePath(String filename) {

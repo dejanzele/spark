@@ -29,7 +29,8 @@ class SparkException(
     cause: Throwable,
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext] = Array.empty)
+    context: Array[QueryContext] = Array.empty,
+    sqlState: Option[String] = None)
   extends Exception(message, cause) with SparkThrowable {
 
   def this(message: String, cause: Throwable) =
@@ -37,6 +38,15 @@ class SparkException(
 
   def this(message: String) =
     this(message = message, cause = null)
+
+  def this(
+      message: String,
+      cause: Throwable,
+      errorClass: Option[String],
+      messageParameters: Map[String, String],
+      context: Array[QueryContext]
+  ) =
+    this(message, cause, errorClass, messageParameters, context, None)
 
   def this(
       errorClass: String,
@@ -70,6 +80,8 @@ class SparkException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 
   override def getQueryContext: Array[QueryContext] = context
 }
@@ -131,6 +143,14 @@ object SparkException {
       messageParameters: java.util.Map[String, String]): Map[String, String] = {
     messageParameters.asScala.toMap
   }
+
+  def mustOverrideOneMethodError(methodName: String): RuntimeException = {
+    val msg = s"You must override one `$methodName`. It's preferred to not override the " +
+      "deprecated one."
+    new SparkRuntimeException(
+      "INTERNAL_ERROR",
+      Map("message" -> msg))
+  }
 }
 
 /**
@@ -145,8 +165,8 @@ private[spark] class SparkDriverExecutionException(cause: Throwable)
  * Exception thrown when the main user code is run as a child process (e.g. pyspark) and we want
  * the parent SparkSubmit process to exit with the same exit code.
  */
-private[spark] case class SparkUserAppException(exitCode: Int)
-  extends SparkException(s"User application exited with $exitCode")
+private[spark] case class SparkUserAppException(exitCode: Int, cause: Throwable = null)
+  extends SparkException(s"User application exited with $exitCode", cause)
 
 /**
  * Exception thrown when the relative executor to access is dead.
@@ -155,6 +175,20 @@ private[spark] case class ExecutorDeadException(message: String)
   extends SparkException(errorClass = "INTERNAL_ERROR_NETWORK",
     messageParameters = Map("message" -> message), cause = null)
 
+private[spark] object SparkUpgradeException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      cause: Option[Throwable],
+      sqlState: Option[String]): SparkUpgradeException =
+    new SparkUpgradeException(message, cause, Some(errorClass), messageParameters, sqlState)
+}
+
 /**
  * Exception thrown when Spark returns different result after upgrading to a new version.
  */
@@ -162,7 +196,8 @@ private[spark] class SparkUpgradeException private(
     message: String,
     cause: Option[Throwable],
     errorClass: Option[String],
-    messageParameters: Map[String, String])
+    messageParameters: Map[String, String],
+    sqlState: Option[String] = None)
   extends RuntimeException(message, cause.orNull) with SparkThrowable {
 
   def this(
@@ -177,9 +212,39 @@ private[spark] class SparkUpgradeException private(
     )
   }
 
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    cause: Throwable,
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters),
+      Option(cause),
+      Option(errorClass),
+      messageParameters,
+      sqlState
+    )
+  }
+
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+}
+
+private[spark] object SparkArithmeticException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      sqlState: Option[String]): SparkArithmeticException =
+    new SparkArithmeticException(message, Some(errorClass), messageParameters, context, sqlState)
 }
 
 /**
@@ -189,7 +254,8 @@ private[spark] class SparkArithmeticException private(
     message: String,
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext])
+    context: Array[QueryContext],
+    sqlState: Option[String] = None)
   extends ArithmeticException(message) with SparkThrowable {
 
   def this(
@@ -205,6 +271,20 @@ private[spark] class SparkArithmeticException private(
     )
   }
 
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    context: Array[QueryContext],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, ""),
+      Option(errorClass),
+      messageParameters,
+      context,
+      sqlState
+    )
+  }
+
   def this(
     errorClass: String,
     messageParameters: Map[String, String],
@@ -213,6 +293,9 @@ private[spark] class SparkArithmeticException private(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -222,7 +305,8 @@ private[spark] class SparkArithmeticException private(
 private[spark] class SparkUnsupportedOperationException private(
   message: String,
   errorClass: Option[String],
-  messageParameters: Map[String, String])
+  messageParameters: Map[String, String],
+  sqlState: Option[String] = None)
   extends UnsupportedOperationException(message) with SparkThrowable {
 
   def this(
@@ -232,6 +316,18 @@ private[spark] class SparkUnsupportedOperationException private(
       SparkThrowableHelper.getMessage(errorClass, messageParameters),
       Option(errorClass),
       messageParameters
+    )
+  }
+
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters),
+      Option(errorClass),
+      messageParameters,
+      sqlState
     )
   }
 
@@ -245,15 +341,29 @@ private[spark] class SparkUnsupportedOperationException private(
     this(
       SparkThrowableHelper.getMessage(errorClass, Map.empty[String, String]),
       Option(errorClass),
-      Map.empty)
+      Map.empty,
+      None)
   }
 
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 }
 
 private[spark] object SparkUnsupportedOperationException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      sqlState: Option[String]): SparkUnsupportedOperationException =
+    new SparkUnsupportedOperationException(message, Some(errorClass), messageParameters, sqlState)
+
   def apply(): SparkUnsupportedOperationException = {
     val stackTrace = Thread.currentThread().getStackTrace
     val messageParameters = if (stackTrace.length >= 4) {
@@ -273,7 +383,8 @@ private[spark] object SparkUnsupportedOperationException {
 private[spark] class SparkClassNotFoundException(
     errorClass: String,
     messageParameters: Map[String, String],
-    cause: Throwable = null)
+    cause: Throwable = null,
+    sqlState: Option[String] = None)
   extends ClassNotFoundException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters), cause)
   with SparkThrowable {
@@ -281,6 +392,8 @@ private[spark] class SparkClassNotFoundException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 }
 
 /**
@@ -289,7 +402,8 @@ private[spark] class SparkClassNotFoundException(
 private[spark] class SparkConcurrentModificationException(
     errorClass: String,
     messageParameters: Map[String, String],
-    cause: Throwable = null)
+    cause: Throwable = null,
+    sqlState: Option[String] = None)
   extends ConcurrentModificationException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters), cause)
   with SparkThrowable {
@@ -297,6 +411,24 @@ private[spark] class SparkConcurrentModificationException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+}
+
+private[spark] object SparkDateTimeException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      cause: Option[Throwable],
+      sqlState: Option[String]): SparkDateTimeException =
+    new SparkDateTimeException(
+      message, Some(errorClass), messageParameters, context, cause, sqlState)
 }
 
 /**
@@ -307,7 +439,8 @@ private[spark] class SparkDateTimeException private(
     errorClass: Option[String],
     messageParameters: Map[String, String],
     context: Array[QueryContext],
-    cause: Option[Throwable])
+    cause: Option[Throwable],
+    sqlState: Option[String] = None)
   extends DateTimeException(message, cause.orNull) with SparkThrowable {
 
   def this(
@@ -339,6 +472,23 @@ private[spark] class SparkDateTimeException private(
     )
   }
 
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    context: Array[QueryContext],
+    summary: String,
+    cause: Option[Throwable],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, summary),
+      Option(errorClass),
+      messageParameters,
+      context,
+      cause.orElse(None),
+      sqlState
+    )
+  }
+
   def this(
     errorClass: String,
     messageParameters: Map[String, String],
@@ -347,6 +497,9 @@ private[spark] class SparkDateTimeException private(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -355,7 +508,8 @@ private[spark] class SparkDateTimeException private(
  */
 private[spark] class SparkFileNotFoundException(
     errorClass: String,
-    messageParameters: Map[String, String])
+    messageParameters: Map[String, String],
+    sqlState: Option[String] = None)
   extends FileNotFoundException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters))
   with SparkThrowable {
@@ -363,6 +517,22 @@ private[spark] class SparkFileNotFoundException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+}
+
+private[spark] object SparkNumberFormatException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      sqlState: Option[String]): SparkNumberFormatException =
+    new SparkNumberFormatException(message, Some(errorClass), messageParameters, context, sqlState)
 }
 
 /**
@@ -372,7 +542,8 @@ private[spark] class SparkNumberFormatException private(
     message: String,
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext])
+    context: Array[QueryContext],
+    sqlState: Option[String] = None)
   extends NumberFormatException(message)
   with SparkThrowable {
 
@@ -389,6 +560,20 @@ private[spark] class SparkNumberFormatException private(
     )
   }
 
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    context: Array[QueryContext],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, ""),
+      Option(errorClass),
+      messageParameters,
+      context,
+      sqlState
+    )
+  }
+
   def this(
     errorClass: String,
     messageParameters: Map[String, String],
@@ -397,7 +582,26 @@ private[spark] class SparkNumberFormatException private(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
+}
+
+private[spark] object SparkIllegalArgumentException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      cause: Option[Throwable],
+      sqlState: Option[String]): SparkIllegalArgumentException =
+    new SparkIllegalArgumentException(
+      message, cause, Some(errorClass), messageParameters, context, sqlState)
 }
 
 /**
@@ -408,7 +612,8 @@ private[spark] class SparkIllegalArgumentException private(
     cause: Option[Throwable],
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext])
+    context: Array[QueryContext],
+    sqlState: Option[String] = None)
   extends IllegalArgumentException(message, cause.orNull)
   with SparkThrowable {
 
@@ -424,6 +629,23 @@ private[spark] class SparkIllegalArgumentException private(
       Option(errorClass),
       messageParameters,
       context
+    )
+  }
+
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    context: Array[QueryContext],
+    summary: String,
+    cause: Throwable,
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, summary),
+      Option(cause),
+      Option(errorClass),
+      messageParameters,
+      context,
+      sqlState
     )
   }
 
@@ -449,6 +671,9 @@ private[spark] class SparkIllegalArgumentException private(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -459,7 +684,8 @@ private[spark] class SparkIllegalStateException(
     errorClass: String,
     messageParameters: Map[String, String],
     context: Array[QueryContext] = Array.empty,
-    cause: Throwable = null)
+    cause: Throwable = null,
+    sqlState: Option[String] = None)
   extends IllegalStateException(
       SparkThrowableHelper.getMessage(errorClass, messageParameters), cause)
     with SparkThrowable {
@@ -468,7 +694,25 @@ private[spark] class SparkIllegalStateException(
 
   override def getCondition: String = errorClass
 
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
+}
+
+private[spark] object SparkRuntimeException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      cause: Option[Throwable],
+      sqlState: Option[String]): SparkRuntimeException =
+    new SparkRuntimeException(
+      message, cause, Some(errorClass), messageParameters, context, sqlState)
 }
 
 private[spark] class SparkRuntimeException private(
@@ -476,7 +720,8 @@ private[spark] class SparkRuntimeException private(
     cause: Option[Throwable],
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext])
+    context: Array[QueryContext],
+    sqlState: Option[String])
   extends RuntimeException(message, cause.orNull) with SparkThrowable {
 
   def this(
@@ -490,13 +735,33 @@ private[spark] class SparkRuntimeException private(
       Option(cause),
       Option(errorClass),
       messageParameters,
-      context
+      context,
+      None
+    )
+  }
+
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    cause: Throwable,
+    context: Array[QueryContext],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, ""),
+      Option(cause),
+      Option(errorClass),
+      messageParameters,
+      context,
+      sqlState
     )
   }
 
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -505,7 +770,8 @@ private[spark] class SparkPythonException private(
     cause: Option[Throwable],
     errorClass: Option[String],
     messageParameters: Map[String, String],
-    context: Array[QueryContext])
+    context: Array[QueryContext],
+    sqlState: Option[String])
   extends RuntimeException(message, cause.orNull) with SparkThrowable {
 
   def this(
@@ -519,13 +785,17 @@ private[spark] class SparkPythonException private(
       Option(cause),
       Option(errorClass),
       messageParameters,
-      context
+      context,
+      None
     )
   }
 
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -536,7 +806,8 @@ private[spark] class SparkNoSuchElementException(
     errorClass: String,
     messageParameters: Map[String, String],
     context: Array[QueryContext] = Array.empty,
-    summary: String = "")
+    summary: String = "",
+    sqlState: Option[String] = None)
     extends NoSuchElementException(
       SparkThrowableHelper.getMessage(errorClass, messageParameters, summary))
     with SparkThrowable {
@@ -544,6 +815,8 @@ private[spark] class SparkNoSuchElementException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 
   override def getQueryContext: Array[QueryContext] = context
 }
@@ -553,7 +826,8 @@ private[spark] class SparkNoSuchElementException(
  */
 private[spark] class SparkSecurityException(
     errorClass: String,
-    messageParameters: Map[String, String])
+    messageParameters: Map[String, String],
+    sqlState: Option[String] = None)
   extends SecurityException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters))
   with SparkThrowable {
@@ -561,6 +835,23 @@ private[spark] class SparkSecurityException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+}
+
+private[spark] object SparkArrayIndexOutOfBoundsException {
+  /**
+   * Creates the exception with a message rendered elsewhere, such as by a Spark Connect server
+   * whose error condition this process does not define.
+   */
+  private[spark] def withRenderedMessage(
+      message: String,
+      errorClass: String,
+      messageParameters: Map[String, String],
+      context: Array[QueryContext],
+      sqlState: Option[String]): SparkArrayIndexOutOfBoundsException =
+    new SparkArrayIndexOutOfBoundsException(
+      message, Some(errorClass), messageParameters, context, sqlState)
 }
 
 /**
@@ -570,7 +861,8 @@ private[spark] class SparkArrayIndexOutOfBoundsException private(
   message: String,
   errorClass: Option[String],
   messageParameters: Map[String, String],
-  context: Array[QueryContext])
+  context: Array[QueryContext],
+  sqlState: Option[String] = None)
   extends ArrayIndexOutOfBoundsException(message)
     with SparkThrowable {
 
@@ -587,6 +879,20 @@ private[spark] class SparkArrayIndexOutOfBoundsException private(
     )
   }
 
+  private[spark] def this(
+    errorClass: String,
+    messageParameters: Map[String, String],
+    context: Array[QueryContext],
+    sqlState: Option[String]) = {
+    this(
+      SparkThrowableHelper.getMessage(errorClass, messageParameters, ""),
+      Option(errorClass),
+      messageParameters,
+      context,
+      sqlState
+    )
+  }
+
   def this(
     errorClass: String,
     messageParameters: Map[String, String],
@@ -595,6 +901,9 @@ private[spark] class SparkArrayIndexOutOfBoundsException private(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass.orNull
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
+
   override def getQueryContext: Array[QueryContext] = context
 }
 
@@ -603,7 +912,8 @@ private[spark] class SparkArrayIndexOutOfBoundsException private(
  */
 private[spark] class SparkSQLException(
     errorClass: String,
-    messageParameters: Map[String, String])
+    messageParameters: Map[String, String],
+    sqlState: Option[String] = None)
   extends SQLException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters))
   with SparkThrowable {
@@ -611,6 +921,8 @@ private[spark] class SparkSQLException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 }
 
 /**
@@ -618,7 +930,8 @@ private[spark] class SparkSQLException(
  */
 private[spark] class SparkSQLFeatureNotSupportedException(
     errorClass: String,
-    messageParameters: Map[String, String])
+    messageParameters: Map[String, String],
+    sqlState: Option[String] = None)
   extends SQLFeatureNotSupportedException(
     SparkThrowableHelper.getMessage(errorClass, messageParameters))
   with SparkThrowable {
@@ -626,4 +939,6 @@ private[spark] class SparkSQLFeatureNotSupportedException(
   override def getMessageParameters: java.util.Map[String, String] = messageParameters.asJava
 
   override def getCondition: String = errorClass
+
+  override def getSqlState: String = sqlState.getOrElse(super.getSqlState)
 }

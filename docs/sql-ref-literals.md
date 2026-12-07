@@ -1,7 +1,6 @@
 ---
 layout: global
 title: Literals
-displayTitle: Literals
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -31,12 +30,15 @@ A literal (also known as a constant) represents a fixed data value. Spark SQL su
 
 ### String Literal
 
-A string literal is used to specify a character string value.
+A string literal specifies a character string value of type `STRING`.
+`'ab'` is unbounded `STRING`, not `CHAR(2)` or `VARCHAR(2)`.
+There is no `CHAR` or `VARCHAR` literal syntax; use `CAST` to get a constrained type.
+See [Character String Types](sql-ref-character-string-types.html).
 
 #### Syntax
 
 ```sql
-[ r ] { 'char [ ... ]' | "char [ ... ]" }
+[ r ] { 'char [ ... ]' | "char [ ... ]" } [ ... ]
 ```
 
 #### Parameters
@@ -65,7 +67,30 @@ The following escape sequences are recognized in regular string literals (withou
 
 The unescaping rules above can be turned off by setting the SQL config `spark.sql.parser.escapedStringLiterals` to `true`.
 
+Chains of string literals are coalesced into a single string literal.
+This can be useful when constructing strings that are too long to fit on a single line.
+It also allows mixing of string literals and parameter marker into a single string literal.
+
 #### Examples
+
+```sql
+SELECT TYPEOF('ab') AS col;
++------+
+|   col|
++------+
+|string|
++------+
+
+SET spark.sql.charVarchar.standardSemantics.enabled = true;
+SELECT TYPEOF(CAST('ab' AS CHAR(2))) AS col;
++-------+
+|    col|
++-------+
+|char(2)|
++-------+
+```
+
+By default, `CAST(... AS CHAR(n))` and `CAST(... AS VARCHAR(n))` are `STRING`.
 
 ```sql
 SELECT 'Hello, World!' AS col;
@@ -95,6 +120,20 @@ SELECT r"'\n' represents newline character." AS col;
 +----------------------------------+
 |'\n' represents newline character.|
 +----------------------------------+
+
+SELECT 'Hello' ',' 'World!' AS col;
++-------------+
+|          col|
++-------------+
+|Hello, World!|
++-------------+
+
+EXECUTE IMMEDIATE 'SELECT "Hello, " :p "!" AS col' USING 'World' AS p;
++-------------+
+|          col|
++-------------+
+|Hello, World!|
++-------------+
 ```
 
 ### Binary Literal
@@ -373,7 +412,7 @@ SELECT -3.E-3D AS col;
 
 ### Datetime Literal
 
-A datetime literal is used to specify a date or timestamp value.
+A datetime literal is used to specify a date, time or timestamp value.
 
 #### Date Syntax
 
@@ -408,6 +447,50 @@ SELECT DATE '2011-11-11' AS col;
 +----------+
 |2011-11-11|
 +----------+
+```
+
+#### Time Syntax
+
+```sql
+TIME { '[h]h:[m]m[:]' |
+       '[h]h:[m]m:[s]s[.]' |
+       '[h]h:[m]m:[s]s.[ms][ms][ms][us][us][us][ns][ns][ns]'}
+```
+**Note:** defaults to `00` if hour, minute or second is not specified.
+
+#### Time Examples
+
+```sql
+SELECT TIME'12:00' as col;
++--------+
+|col     |
++--------+
+|12:00:00|
++--------+
+SELECT TIME'2:0' as col;
++--------+
+|col     |
++--------+
+|02:00:00|
++--------+
+SELECT TIME'2:0:3' as col;
++--------+
+|col     |
++--------+
+|02:00:03|
++--------+
+SELECT TIME'23:59:59.999999' as col;
++---------------+
+|col            |
++---------------+
+|23:59:59.999999|
++---------------+
+SELECT TIME'23:59:59.999999999' as col;
++------------------+
+|col               |
++------------------+
+|23:59:59.999999999|
++------------------+
 ```
 
 #### Timestamp Syntax

@@ -14,45 +14,47 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-from pyspark.sql.connect.utils import check_dependencies
-
-check_dependencies(__name__)
-
 import json
-
-from typing import Any, Dict, Optional, List
-
-from pyspark.sql.types import (
-    DataType,
-    ByteType,
-    ShortType,
-    IntegerType,
-    FloatType,
-    DateType,
-    TimestampType,
-    TimestampNTZType,
-    DayTimeIntervalType,
-    YearMonthIntervalType,
-    CalendarIntervalType,
-    MapType,
-    StringType,
-    CharType,
-    VarcharType,
-    StructType,
-    StructField,
-    ArrayType,
-    DoubleType,
-    LongType,
-    DecimalType,
-    BinaryType,
-    BooleanType,
-    NullType,
-    VariantType,
-    UserDefinedType,
-)
-from pyspark.errors import PySparkAssertionError, PySparkValueError
+from typing import Any, Dict, List, Optional
 
 import pyspark.sql.connect.proto as pb2
+from pyspark.errors import PySparkAssertionError, PySparkValueError
+from pyspark.sql.types import (
+    ArrayType,
+    BinaryType,
+    BooleanType,
+    ByteType,
+    CalendarIntervalType,
+    CharType,
+    DataType,
+    DateType,
+    DayTimeIntervalType,
+    DecimalType,
+    DoubleType,
+    FileType,
+    FileTypeMode,
+    FloatType,
+    GeographyType,
+    GeometryType,
+    IntegerType,
+    LongType,
+    MapType,
+    NullType,
+    NumericType,
+    ShortType,
+    StringType,
+    StructField,
+    StructType,
+    TimestampLTZNanosType,
+    TimestampNTZNanosType,
+    TimestampNTZType,
+    TimestampType,
+    TimeType,
+    UserDefinedType,
+    VarcharType,
+    VariantType,
+    YearMonthIntervalType,
+)
 
 
 class UnparsedDataType(DataType):
@@ -128,6 +130,14 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
     ret = pb2.DataType()
     if isinstance(data_type, NullType):
         ret.null.CopyFrom(pb2.DataType.NULL())
+    elif isinstance(data_type, CharType):
+        ret.char.length = data_type.length
+        if data_type.collation is not None:
+            ret.char.collation = data_type.collation
+    elif isinstance(data_type, VarcharType):
+        ret.var_char.length = data_type.length
+        if data_type.collation is not None:
+            ret.var_char.collation = data_type.collation
     elif isinstance(data_type, StringType):
         ret.string.collation = data_type.collation
     elif isinstance(data_type, BooleanType):
@@ -151,10 +161,16 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
         ret.decimal.precision = data_type.precision
     elif isinstance(data_type, DateType):
         ret.date.CopyFrom(pb2.DataType.Date())
+    elif isinstance(data_type, TimeType):
+        ret.time.precision = data_type.precision
     elif isinstance(data_type, TimestampType):
         ret.timestamp.CopyFrom(pb2.DataType.Timestamp())
     elif isinstance(data_type, TimestampNTZType):
         ret.timestamp_ntz.CopyFrom(pb2.DataType.TimestampNTZ())
+    elif isinstance(data_type, TimestampNTZNanosType):
+        ret.timestamp_ntz_nanos.precision = data_type.precision
+    elif isinstance(data_type, TimestampLTZNanosType):
+        ret.timestamp_ltz_nanos.precision = data_type.precision
     elif isinstance(data_type, DayTimeIntervalType):
         ret.day_time_interval.start_field = data_type.startField
         ret.day_time_interval.end_field = data_type.endField
@@ -183,6 +199,15 @@ def pyspark_types_to_proto_types(data_type: DataType) -> pb2.DataType:
         ret.array.contains_null = data_type.containsNull
     elif isinstance(data_type, VariantType):
         ret.variant.CopyFrom(pb2.DataType.Variant())
+    elif isinstance(data_type, FileType):
+        if data_type.mode == FileTypeMode.EXTERNAL:
+            ret.file.mode = pb2.DataType.FILE_TYPE_MODE_EXTERNAL
+        else:
+            ret.file.mode = pb2.DataType.FILE_TYPE_MODE_UNKNOWN
+    elif isinstance(data_type, GeometryType):
+        ret.geometry.srid = data_type.srid
+    elif isinstance(data_type, GeographyType):
+        ret.geography.srid = data_type.srid
     elif isinstance(data_type, UserDefinedType):
         json_value = data_type.jsonValue()
         ret.udt.type = "udt"
@@ -232,15 +257,36 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
         collation = schema.string.collation if schema.string.collation != "" else "UTF8_BINARY"
         return StringType(collation)
     elif schema.HasField("char"):
-        return CharType(schema.char.length)
+        return CharType(
+            schema.char.length,
+            schema.char.collation if schema.char.HasField("collation") else None,
+        )
     elif schema.HasField("var_char"):
-        return VarcharType(schema.var_char.length)
+        return VarcharType(
+            schema.var_char.length,
+            schema.var_char.collation if schema.var_char.HasField("collation") else None,
+        )
     elif schema.HasField("date"):
         return DateType()
+    elif schema.HasField("time"):
+        return TimeType(schema.time.precision) if schema.time.HasField("precision") else TimeType()
     elif schema.HasField("timestamp"):
         return TimestampType()
     elif schema.HasField("timestamp_ntz"):
         return TimestampNTZType()
+    elif schema.HasField("timestamp_ntz_nanos"):
+        # `precision` is optional on the wire; per types.proto it defaults to 9 when omitted.
+        return (
+            TimestampNTZNanosType(schema.timestamp_ntz_nanos.precision)
+            if schema.timestamp_ntz_nanos.HasField("precision")
+            else TimestampNTZNanosType()
+        )
+    elif schema.HasField("timestamp_ltz_nanos"):
+        return (
+            TimestampLTZNanosType(schema.timestamp_ltz_nanos.precision)
+            if schema.timestamp_ltz_nanos.HasField("precision")
+            else TimestampLTZNanosType()
+        )
     elif schema.HasField("day_time_interval"):
         start: Optional[int] = (
             schema.day_time_interval.start_field
@@ -293,6 +339,22 @@ def proto_schema_to_pyspark_data_type(schema: pb2.DataType) -> DataType:
         )
     elif schema.HasField("variant"):
         return VariantType()
+    elif schema.HasField("file"):
+        if schema.file.mode == pb2.DataType.FILE_TYPE_MODE_EXTERNAL:
+            return FileType.external()
+        return FileType()
+    elif schema.HasField("geometry"):
+        srid = schema.geometry.srid
+        if srid == GeometryType.MIXED_SRID:
+            return GeometryType("ANY")
+        else:
+            return GeometryType(srid)
+    elif schema.HasField("geography"):
+        srid = schema.geography.srid
+        if srid == GeographyType.MIXED_SRID:
+            return GeographyType("ANY")
+        else:
+            return GeographyType(srid)
     elif schema.HasField("udt"):
         assert schema.udt.type == "udt"
         json_value = {}
@@ -358,15 +420,42 @@ def verify_col_name(name: str, schema: StructType) -> bool:
     if parts is None or len(parts) == 0:
         return False
 
-    def _quick_verify(parts: List[str], schema: DataType) -> bool:
+    def _quick_verify(parts: List[str], dt: DataType) -> bool:
         if len(parts) == 0:
             return True
 
         _schema: Optional[StructType] = None
-        if isinstance(schema, StructType):
-            _schema = schema
-        elif isinstance(schema, ArrayType) and isinstance(schema.elementType, StructType):
-            _schema = schema.elementType
+        if isinstance(dt, StructType):
+            _schema = dt
+        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, StructType):
+            _schema = dt.elementType
+        else:
+            return False
+
+        part = parts[0]
+        for field in _schema:
+            if field.name == part:
+                return _quick_verify(parts[1:], field.dataType)
+
+        return False
+
+    return _quick_verify(parts, schema)
+
+
+def verify_numeric_col_name(name: str, schema: StructType) -> bool:
+    parts = parse_attr_name(name)
+    if parts is None or len(parts) == 0:
+        return False
+
+    def _quick_verify(parts: List[str], dt: DataType) -> bool:
+        if len(parts) == 0 and isinstance(dt, NumericType):
+            return True
+
+        _schema: Optional[StructType] = None
+        if isinstance(dt, StructType):
+            _schema = dt
+        elif isinstance(dt, ArrayType) and isinstance(dt.elementType, StructType):
+            _schema = dt.elementType
         else:
             return False
 

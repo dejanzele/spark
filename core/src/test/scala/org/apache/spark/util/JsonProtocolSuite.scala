@@ -203,6 +203,35 @@ class JsonProtocolSuite extends SparkFunSuite {
     testEvent(resourceProfileAdded, resourceProfileJsonString)
   }
 
+  test("SPARK-58192: resource profiles with historical zero cpus amounts deserialize") {
+    // Event logs written before cpus amounts were validated can carry a cpus amount of 0;
+    // deserialization must accept them so the history server can replay such applications.
+    val legacyJson =
+      """
+        |{
+        |  "Event":"SparkListenerResourceProfileAdded",
+        |  "Resource Profile Id":7,
+        |  "Executor Resource Requests":{
+        |    "cores":{
+        |      "Resource Name":"cores",
+        |      "Amount":2,
+        |      "Discovery Script":"",
+        |      "Vendor":""
+        |    }
+        |  },
+        |  "Task Resource Requests":{
+        |    "cpus":{
+        |      "Resource Name":"cpus",
+        |      "Amount":0.0
+        |    }
+        |  }
+        |}
+      """.stripMargin
+    val event = JsonProtocol.sparkEventFromJson(legacyJson)
+      .asInstanceOf[SparkListenerResourceProfileAdded]
+    assert(event.resourceProfile.taskResources("cpus").amount === 0.0)
+  }
+
   test("Dependent Classes") {
     val logUrlMap = Map("stderr" -> "mystderr", "stdout" -> "mystdout")
     val attributes = Map("ContainerId" -> "ct1", "User" -> "spark")
@@ -254,6 +283,7 @@ class JsonProtocolSuite extends SparkFunSuite {
     testTaskEndReason(TaskKilled("test"))
     testTaskEndReason(TaskCommitDenied(2, 3, 4))
     testTaskEndReason(ExecutorLostFailure("100", true, Some("Induced failure")))
+    testTaskEndReason(ExecutorShutdownFailure("exec-42"))
     testTaskEndReason(UnknownReason)
 
     // BlockId
@@ -346,6 +376,18 @@ class JsonProtocolSuite extends SparkFunSuite {
     assert(newMetrics.shuffleReadMetrics.recordsRead == 0)
     assert(newMetrics.shuffleReadMetrics.remoteBytesReadToDisk == 0)
     assert(newMetrics.shuffleWriteMetrics.recordsWritten == 0)
+  }
+
+  test("SPARK-43100: Push Based Shuffle metrics should be read correctly") {
+    val metrics = makeTaskMetrics(1L, 2L, 3L, 4L, 5, 6, 0,
+      hasHadoopInput = false, hasOutput = true, hasRecords = false)
+    val expectedTaskMetricsJson =
+      JsonProtocol.toJsonString(JsonProtocol.taskMetricsToJson(metrics, _))
+    val foundTaskMetrics = JsonProtocol.taskMetricsFromJson(parse(expectedTaskMetricsJson))
+    val foundTaskMetricsJson = JsonProtocol.toJsonString(
+      JsonProtocol.taskMetricsToJson(foundTaskMetrics, _))
+    assert(expectedTaskMetricsJson.equals(foundTaskMetricsJson),
+      s"Expected: $expectedTaskMetricsJson, Found: $foundTaskMetricsJson")
   }
 
   test("OutputMetrics backward compatibility") {
@@ -464,6 +506,12 @@ class JsonProtocolSuite extends SparkFunSuite {
       .removeField("Executor ID")
     val expectedExecutorLostFailure = ExecutorLostFailure("Unknown", true, Some("Induced failure"))
     assert(expectedExecutorLostFailure === JsonProtocol.taskEndReasonFromJson(oldEvent))
+  }
+
+  test("SPARK-57465: ExecutorShutdownFailure deserializes from its JSON representation") {
+    val json = """{"Reason":"ExecutorShutdownFailure","Executor ID":"exec-42"}"""
+    val reason = JsonProtocol.taskEndReasonFromJson(json)
+    assert(reason === ExecutorShutdownFailure("exec-42"))
   }
 
   test("SparkListenerJobStart backward compatibility") {
@@ -788,6 +836,19 @@ class JsonProtocolSuite extends SparkFunSuite {
     assert(JsonProtocol.sparkEventFromJson(unknownFieldsJson) === expected)
   }
 
+  test("unknown event types are rejected without static initialization") {
+    val eventJson =
+      """{
+        |  "Event" : "org.apache.spark.util.JsonProtocolStaticInitProbe$"
+        |}""".stripMargin
+    val e = intercept[SparkException] {
+      JsonProtocol.sparkEventFromJson(eventJson)
+    }
+    assert(e.getMessage.contains("Unknown event type"))
+    assert(!JsonProtocolStaticInitProbeFlag.triggered,
+      "static initializer of a non-SparkListenerEvent class must not run")
+  }
+
   test("SPARK-42204: spark.eventLog.includeTaskMetricsAccumulators config") {
     val includeConf = new JsonProtocolOptions(
       new SparkConf().set(EVENT_LOG_INCLUDE_TASK_METRICS_ACCUMULATORS, true))
@@ -995,6 +1056,36 @@ class JsonProtocolSuite extends SparkFunSuite {
     // stages that have completed even before the job start event is emitted.
     testEvent(jobStart, sparkEventToJsonString(jobStart))
   }
+
+  test("SPARK-52381: handle class not found") {
+    val unknownJson =
+      """{
+        |  "Event" : "com.example.UnknownEvent",
+        |  "foo" : "foo"
+        |}""".stripMargin
+    try {
+      JsonProtocol.sparkEventFromJson(unknownJson)
+      fail("Expected ClassNotFoundException for unknown event type")
+    } catch {
+      case e: ClassNotFoundException =>
+    }
+  }
+
+  test("SPARK-52381: only read classes that extend SparkListenerEvent") {
+    val unknownJson =
+      """{
+        |  "Event" : "org.apache.spark.SparkException",
+        |  "foo" : "foo"
+        |}""".stripMargin
+    try {
+      JsonProtocol.sparkEventFromJson(unknownJson)
+      fail("Expected SparkException for unknown event type")
+    } catch {
+      case e: SparkException =>
+        assert(e.getMessage.startsWith("Unknown event type"))
+    }
+  }
+
 }
 
 
@@ -1317,6 +1408,8 @@ private[spark] object JsonProtocolSuite extends Assertions {
         assert(execId1 === execId2)
         assert(exit1CausedByApp === exit2CausedByApp)
         assert(reason1 === reason2)
+      case (ExecutorShutdownFailure(execId1), ExecutorShutdownFailure(execId2)) =>
+        assert(execId1 === execId2)
       case (UnknownReason, UnknownReason) =>
       case _ => fail("Task end reasons don't match in types!")
     }
@@ -1329,7 +1422,7 @@ private[spark] object JsonProtocolSuite extends Assertions {
       case ((key1, values1: scala.collection.Seq[(String, String)]),
         (key2, values2: scala.collection.Seq[(String, String)])) =>
         assert(key1 === key2)
-        values1.zip(values2).foreach { case (v1, v2) => assert(v1 === v2) }
+        assert(values1.toMap == values2.toMap)
     }
   }
 
@@ -3161,3 +3254,17 @@ private[spark] object JsonProtocolSuite extends Assertions {
 }
 
 case class TestListenerEvent(foo: String, bar: Int) extends SparkListenerEvent
+
+/** Records whether [[JsonProtocolStaticInitProbe]] has been statically initialized. */
+private[util] object JsonProtocolStaticInitProbeFlag {
+  @volatile var triggered = false
+}
+
+/**
+ * Probe used to verify that JsonProtocol does not run static initializers of classes named by
+ * the Event field. Only ever referenced by (string) name, so that initialization is observable
+ * exclusively through [[JsonProtocolStaticInitProbeFlag]].
+ */
+private[util] object JsonProtocolStaticInitProbe {
+  JsonProtocolStaticInitProbeFlag.triggered = true
+}

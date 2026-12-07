@@ -17,7 +17,8 @@
 
 package org.apache.spark.unsafe.types
 
-import scala.collection.parallel.immutable.ParSeq
+import java.util.stream.IntStream
+
 import scala.jdk.CollectionConverters.MapHasAsScala
 
 import com.ibm.icu.util.ULocale
@@ -27,13 +28,14 @@ import org.apache.spark.sql.catalyst.util.CollationFactory.fetchCollation
 // scalastyle:off
 import org.scalatest.funsuite.AnyFunSuite
 import org.scalatest.matchers.must.Matchers
+import com.ibm.icu.util.VersionInfo.ICU_VERSION
 
 import org.apache.spark.sql.catalyst.util.CollationFactory._
 import org.apache.spark.unsafe.types.UTF8String.{fromString => toUTF8}
 
 class CollationFactorySuite extends AnyFunSuite with Matchers { // scalastyle:ignore funsuite
 
-  val currentIcuVersion: String = "76.1"
+  val currentIcuVersion: String = s"${ICU_VERSION.getMajor}.${ICU_VERSION.getMinor}"
 
   test("collationId stability") {
     assert(INDETERMINATE_COLLATION_ID == -1)
@@ -138,7 +140,7 @@ class CollationFactorySuite extends AnyFunSuite with Matchers { // scalastyle:ig
 
   case class CollationTestCase[R](collationName: String, s1: String, s2: String, expectedResult: R)
 
-  test("collation aware equality and hash") {
+  test("collation aware equality and sort key") {
     val checks = Seq(
       CollationTestCase("UTF8_BINARY", "aaa", "aaa", true),
       CollationTestCase("UTF8_BINARY", "aaa", "AAA", false),
@@ -193,9 +195,9 @@ class CollationFactorySuite extends AnyFunSuite with Matchers { // scalastyle:ig
       assert(collation.equalsFunction(toUTF8(testCase.s1), toUTF8(testCase.s2)) ==
         testCase.expectedResult)
 
-      val hash1 = collation.hashFunction.applyAsLong(toUTF8(testCase.s1))
-      val hash2 = collation.hashFunction.applyAsLong(toUTF8(testCase.s2))
-      assert((hash1 == hash2) == testCase.expectedResult)
+      val sortKey1 = collation.sortKeyFunction.apply(toUTF8(testCase.s1)).asInstanceOf[Array[Byte]]
+      val sortKey2 = collation.sortKeyFunction.apply(toUTF8(testCase.s2)).asInstanceOf[Array[Byte]]
+      assert(sortKey1.sameElements(sortKey2) == testCase.expectedResult)
     })
   }
 
@@ -292,10 +294,41 @@ class CollationFactorySuite extends AnyFunSuite with Matchers { // scalastyle:ig
     (0 to 10).foreach(_ => {
       val collator = fetchCollation("UNICODE").getCollator
 
-      ParSeq(0 to 100).foreach { _ =>
+      IntStream.rangeClosed(0, 100).parallel().forEach { _ =>
         collator.getCollationKey("aaa")
       }
     })
+  }
+
+  test("test concurrent comparator, sortKeyFunction, and getCollator on ICU collations") {
+    // Thread-local collator instances avoid lock contention on ICU's internal collation buffer.
+    // This test verifies correctness under concurrent access for all three paths:
+    // comparator, sortKeyFunction, and getCollator().
+    val collationNames = Seq("UNICODE", "en", "de", "en_CI", "en_AI")
+    collationNames.foreach { name =>
+      val collation = fetchCollation(name)
+      val s1 = toUTF8("apple")
+      val s2 = toUTF8("banana")
+      val expectedCmp = collation.comparator.compare(s1, s2)
+      val expectedKey = collation.sortKeyFunction.apply(s1).asInstanceOf[Array[Byte]]
+      val expectedCollatorKey =
+        collation.getCollator.getCollationKey(s1.toValidString()).toByteArray
+
+      (0 to 5).foreach(_ => {
+        IntStream.rangeClosed(0, 200).parallel().forEach { _ =>
+          val cmp = collation.comparator.compare(s1, s2)
+          assert(cmp == expectedCmp,
+            s"Comparator returned inconsistent result for $name")
+          val key = collation.sortKeyFunction.apply(s1).asInstanceOf[Array[Byte]]
+          assert(java.util.Arrays.equals(key, expectedKey),
+            s"sortKeyFunction returned inconsistent result for $name")
+          val collatorKey =
+            collation.getCollator.getCollationKey(s1.toValidString()).toByteArray
+          assert(java.util.Arrays.equals(collatorKey, expectedCollatorKey),
+            s"getCollator().getCollationKey() returned inconsistent result for $name")
+        }
+      })
+    }
   }
 
   test("test collation caching") {

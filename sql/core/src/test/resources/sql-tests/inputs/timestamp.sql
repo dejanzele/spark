@@ -25,6 +25,54 @@ SELECT make_timestamp(1, 1, 1, 1, 1, null);
 SELECT make_timestamp(1, 1, 1, 1, 1, 59.999999);
 SELECT make_timestamp(1, 1, 1, 1, 1, 99.999999);
 SELECT make_timestamp(1, 1, 1, 1, 1, 999.999999);
+-- SPARK-60743: seconds whose microseconds do not fit an int must not wrap to a valid value.
+SELECT make_timestamp(1, 1, 1, 1, 1, 4324.967296);
+SELECT try_make_timestamp(1, 1, 1, 1, 1, 4324.967296);
+
+-- SPARK-51415: timestamp date constructor.
+SELECT make_timestamp(make_date(2021, 07, 11));
+SELECT make_timestamp(DATE'1970-01-01');
+SELECT make_timestamp(NULL);
+
+-- SPARK-51415: timestamp date + time constructor.
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678));
+SELECT make_timestamp(DATE'1970-01-01', TIME'00:00:00');
+SELECT make_timestamp(NULL, TIME'00:00:00');
+SELECT make_timestamp(DATE'1970-01-01', NULL);
+SELECT make_timestamp(NULL, NULL);
+
+-- SPARK-51415: timestamp date + time + timezone constructor.
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'MIT');
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'PST');
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'UTC');
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'CET');
+SELECT make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'JST');
+SELECT make_timestamp(DATE'1970-01-01', TIME'00:00:00', 'UTC');
+SELECT make_timestamp(NULL, TIME'00:00:00', 'UTC');
+SELECT make_timestamp(DATE'1970-01-01', NULL, 'UTC');
+SELECT make_timestamp(DATE'1970-01-01', TIME'00:00:00', NULL);
+SELECT make_timestamp(NULL, NULL, 'UTC');
+SELECT make_timestamp(NULL, TIME'00:00:00', NULL);
+SELECT make_timestamp(DATE'1970-01-01', NULL, NULL);
+SELECT make_timestamp(NULL, NULL, NULL);
+
+-- SPARK-51415: unsupported input types.
+SELECT make_timestamp(timestamp '2018-11-17 13:33:33', TIME'0:0:0', 'CET');
+SELECT make_timestamp(timestamp_ntz '2018-11-17 13:33:33', TIME'0:0:0', 'CET');
+SELECT make_timestamp(DATE'1970-01-01', timestamp '2018-11-17 13:33:33', 'CET');
+SELECT make_timestamp(DATE'1970-01-01', timestamp_ntz '2018-11-17 13:33:33', 'CET');
+
+-- SPARK-53113: try_make_timestamp; supported inputs.
+SELECT try_make_timestamp(make_date(2021, 07, 11));
+SELECT try_make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678));
+SELECT try_make_timestamp(make_date(2021, 07, 11), make_time(6, 30, 45.678), 'CET');
+-- SPARK-53113: try_make_timestamp; NULL inputs.
+SELECT try_make_timestamp(NULL);
+SELECT try_make_timestamp(NULL, NULL);
+SELECT try_make_timestamp(NULL, NULL, NULL);
+-- SPARK-53113: try_make_timestamp; unsupported input types.
+SELECT try_make_timestamp(timestamp '2018-11-17 13:33:33', TIME'0:0:0', 'CET');
+SELECT try_make_timestamp(DATE'1970-01-01', timestamp_ntz '2018-11-17 13:33:33', 'CET');
 
 -- [SPARK-31710] TIMESTAMP_SECONDS, TIMESTAMP_MILLISECONDS and TIMESTAMP_MICROSECONDS that always create timestamp_ltz
 select TIMESTAMP_SECONDS(1230219000),TIMESTAMP_SECONDS(-1230219000),TIMESTAMP_SECONDS(null);
@@ -161,6 +209,11 @@ select timestampdiff(SECOND, date'2022-02-15', timestamp'2022-02-14 23:59:59');
 
 select timestampdiff('MINUTE', timestamp'2022-02-14 01:02:03', timestamp'2022-02-14 02:00:03');
 select timestampdiff('YEAR', date'2022-02-15', date'2023-02-15');
+
+-- NANOSECOND is a valid datetimeUnit keyword (timestampadd accepts it for nanosecond-precision
+-- timestamps) but timestampdiff does not support it, so it is rejected at runtime, matching other
+-- add-only units such as DAYOFYEAR.
+select timestampdiff(NANOSECOND, timestamp'2022-02-14 01:02:03', timestamp'2022-02-14 01:02:04');
 
 select timediff(QUARTER, timestamp'2023-08-10 01:02:03', timestamp'2022-01-14 01:02:03');
 select timediff(HOUR, timestamp'2022-02-14 01:02:03', timestamp'2022-02-14 12:00:03');

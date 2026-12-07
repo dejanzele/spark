@@ -21,15 +21,11 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Set;
 
-import com.google.common.base.Preconditions;
-
-import org.apache.spark.memory.MemoryMode;
-import org.apache.spark.sql.execution.vectorized.OffHeapColumnVector;
-import org.apache.spark.sql.execution.vectorized.OnHeapColumnVector;
+import org.apache.spark.network.util.JavaUtils;
+import org.apache.spark.sql.catalyst.types.ops.TypeOps$;
 import org.apache.spark.sql.execution.vectorized.WritableColumnVector;
 import org.apache.spark.sql.types.ArrayType;
 import org.apache.spark.sql.types.DataType;
-import org.apache.spark.sql.catalyst.types.DataTypeUtils;
 import org.apache.spark.sql.types.DataTypes;
 import org.apache.spark.sql.types.MapType;
 import org.apache.spark.sql.types.StructType;
@@ -63,6 +59,9 @@ final class ParquetColumnVector {
   /** Whether this column is primitive (i.e., leaf column) */
   private final boolean isPrimitive;
 
+  /** Whether this column is assembled as a struct, see `isStructBacked` */
+  private final boolean isStructBacked;
+
   /** Reader for this column - only set if 'isPrimitive' is true */
   private VectorizedColumnReader columnReader;
 
@@ -70,20 +69,14 @@ final class ParquetColumnVector {
       ParquetColumn column,
       WritableColumnVector vector,
       int capacity,
-      MemoryMode memoryMode,
       Set<ParquetColumn> missingColumns,
       boolean isTopLevel,
       Object defaultValue) {
-    DataType sparkType = column.sparkType();
-    if (!DataTypeUtils.sameType(sparkType, vector.dataType())) {
-      throw new IllegalArgumentException("Spark type: " + sparkType +
-        " doesn't match the type: " + vector.dataType() + " in column vector");
-    }
-
     this.column = column;
     this.vector = vector;
     this.children = new ArrayList<>();
     this.isPrimitive = column.isPrimitive();
+    this.isStructBacked = isStructBacked(column.sparkType());
 
     if (missingColumns.contains(column)) {
       if (ParquetRowIndexUtil.isRowIndexColumn(column)) {
@@ -92,31 +85,21 @@ final class ParquetColumnVector {
       }
 
       if (defaultValue == null) {
-        vector.setAllNull();
+        vector.setMissing();
         return;
       }
       // For Parquet tables whose columns have associated DEFAULT values, this reader must return
       // those values instead of NULL when the corresponding columns are not present in storage.
-      // Here we write the 'defaultValue' to each element in the new WritableColumnVector using
-      // the appendObjects method. This delegates to some specific append* method depending on the
-      // type of 'defaultValue'; for example, if 'defaultValue' is a Float, then we call the
-      // appendFloats method.
-      if (vector.appendObjects(capacity, defaultValue).isEmpty()) {
-        throw new IllegalArgumentException("Cannot assign default column value to result " +
-          "column batch in vectorized Parquet reader because the data type is not supported: " +
-          defaultValue);
-      } else {
-        vector.setIsConstant();
-      }
+      vector.appendObjects(capacity, defaultValue);
+      vector.setIsConstant();
     }
 
     if (column.variantFileType().isDefined()) {
       ParquetColumn fileContentCol = column.variantFileType().get();
-      WritableColumnVector fileContent = memoryMode == MemoryMode.OFF_HEAP
-          ? new OffHeapColumnVector(capacity, fileContentCol.sparkType())
-          : new OnHeapColumnVector(capacity, fileContentCol.sparkType());
-      ParquetColumnVector contentVector = new ParquetColumnVector(fileContentCol,
-          fileContent, capacity, memoryMode, missingColumns, false, null);
+      WritableColumnVector fileContent = vector.reserveNewColumn(
+        capacity, fileContentCol.sparkType());
+      ParquetColumnVector contentVector = new ParquetColumnVector(fileContentCol, fileContent,
+        capacity, missingColumns, /* isTopLevel= */ false, /* defaultValue= */ null);
       children.add(contentVector);
       variantSchema = SparkShreddingUtils.buildVariantSchema(fileContentCol.sparkType());
       fieldsToExtract = SparkShreddingUtils.getFieldsToExtract(column.sparkType(), variantSchema);
@@ -124,25 +107,33 @@ final class ParquetColumnVector {
       definitionLevels = contentVector.definitionLevels;
     } else if (isPrimitive) {
       if (column.repetitionLevel() > 0) {
-        repetitionLevels = allocateLevelsVector(capacity, memoryMode);
+        repetitionLevels = vector.reserveNewColumn(capacity, DataTypes.IntegerType);
       }
       // We don't need to create and store definition levels if the column is top-level.
       if (!isTopLevel) {
-        definitionLevels = allocateLevelsVector(capacity, memoryMode);
+        definitionLevels = vector.reserveNewColumn(capacity, DataTypes.IntegerType);
       }
     } else {
-      Preconditions.checkArgument(column.children().size() == vector.getNumChildren());
+      // If a child is not present in the allocated vectors, it means we don't care about this
+      // child's data, we just want to read its levels to help assemble some parent struct. So we
+      // create a dummy vector below to hold the child's data. There can only be one such child.
+      JavaUtils.checkArgument(column.children().size() == vector.getNumChildren() ||
+        column.children().size() == vector.getNumChildren() + 1,
+        "The number of column children is not equal to the number of vector children or that + 1");
       boolean allChildrenAreMissing = true;
 
       for (int i = 0; i < column.children().size(); i++) {
-        ParquetColumnVector childCv = new ParquetColumnVector(column.children().apply(i),
-          vector.getChild(i), capacity, memoryMode, missingColumns, false, null);
+        ParquetColumn childColumn = column.children().apply(i);
+        WritableColumnVector childVector = i < vector.getNumChildren()
+          ? vector.getChild(i)
+          : vector.reserveNewColumn(capacity, childColumn.sparkType());
+        ParquetColumnVector childCv = new ParquetColumnVector(childColumn, childVector, capacity,
+          missingColumns, /* isTopLevel= */ false, /* defaultValue= */ null);
         children.add(childCv);
-
 
         // Only use levels from non-missing child, this can happen if only some but not all
         // fields of a struct are missing.
-        if (!childCv.vector.isAllNull()) {
+        if (!childCv.vector.isMissing()) {
           allChildrenAreMissing = false;
           this.repetitionLevels = childCv.repetitionLevels;
           this.definitionLevels = childCv.definitionLevels;
@@ -152,7 +143,7 @@ final class ParquetColumnVector {
       // This can happen if all the fields of a struct are missing, in which case we should mark
       // the struct itself as a missing column
       if (allChildrenAreMissing) {
-        vector.setAllNull();
+        vector.setMissing();
       }
     }
   }
@@ -184,6 +175,15 @@ final class ParquetColumnVector {
   }
 
   /**
+   * Whether a column of `type` is assembled as a struct: a struct, a variant, or a framework type
+   * whose row representation is a struct, such as FILE.
+   */
+  private static boolean isStructBacked(DataType type) {
+    return type instanceof VariantType ||
+      TypeOps$.MODULE$.rowRepresentationOrSelf(type) instanceof StructType;
+  }
+
+  /**
    * Assembles this column and calculate collection offsets recursively.
    * This is a no-op for primitive columns.
    */
@@ -199,7 +199,8 @@ final class ParquetColumnVector {
       }
       return;
     }
-    // nothing to do if the column itself is missing
+    // nothing to do if the column itself is missing or is a NullType column. Unlike `reset()`,
+    // this can skip a NullType column because it is primitive, so there is nothing to assemble.
     if (vector.isAllNull()) return;
 
     DataType type = column.sparkType();
@@ -208,7 +209,7 @@ final class ParquetColumnVector {
         child.assemble();
       }
       assembleCollection();
-    } else if (type instanceof StructType || type instanceof VariantType) {
+    } else if (isStructBacked) {
       for (ParquetColumnVector child : children) {
         child.assemble();
       }
@@ -221,8 +222,9 @@ final class ParquetColumnVector {
    * (used to store values, definition levels, and repetition levels) for this and all its children.
    */
   void reset() {
-    // nothing to do if the column itself is missing
-    if (vector.isAllNull()) return;
+    // nothing to do if the column itself is missing. A NullType column is not missing: its
+    // column reader still writes repetition and definition levels for each batch.
+    if (vector.isMissing()) return;
 
     vector.reset();
     if (repetitionLevels != null) {
@@ -373,13 +375,6 @@ final class ParquetColumnVector {
       }
     }
     vector.addElementsAppended(rowId);
-  }
-
-  private static WritableColumnVector allocateLevelsVector(int capacity, MemoryMode memoryMode) {
-    return switch (memoryMode) {
-      case ON_HEAP -> new OnHeapColumnVector(capacity, DataTypes.IntegerType);
-      case OFF_HEAP -> new OffHeapColumnVector(capacity, DataTypes.IntegerType);
-    };
   }
 
   /**

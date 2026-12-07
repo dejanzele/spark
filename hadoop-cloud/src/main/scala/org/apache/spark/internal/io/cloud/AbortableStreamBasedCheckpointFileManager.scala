@@ -16,7 +16,6 @@
  */
 package org.apache.spark.internal.io.cloud
 
-import java.nio.file.FileAlreadyExistsException
 import java.util.EnumSet
 
 import scala.util.control.NonFatal
@@ -24,9 +23,9 @@ import scala.util.control.NonFatal
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs._
 
-import org.apache.spark.internal.{Logging, LogKeys, MDC}
-import org.apache.spark.sql.execution.streaming.AbstractFileContextBasedCheckpointFileManager
-import org.apache.spark.sql.execution.streaming.CheckpointFileManager.CancellableFSDataOutputStream
+import org.apache.spark.internal.{Logging, LogKeys}
+import org.apache.spark.sql.execution.streaming.checkpointing.AbstractFileContextBasedCheckpointFileManager
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager.CancellableFSDataOutputStream
 
 class AbortableStreamBasedCheckpointFileManager(path: Path, hadoopConf: Configuration)
   extends AbstractFileContextBasedCheckpointFileManager(path, hadoopConf) with Logging {
@@ -74,6 +73,7 @@ class AbortableStreamBasedCheckpointFileManager(path: Path, hadoopConf: Configur
           case NonFatal(e) =>
             logWarning(log"Error closing ${MDC(LogKeys.PATH, path)} " +
               log"(stream: ${MDC(LogKeys.FS_DATA_OUTPUT_STREAM, fsDataOutputStream)})", e)
+            throw e
       } finally {
         terminated = true
       }

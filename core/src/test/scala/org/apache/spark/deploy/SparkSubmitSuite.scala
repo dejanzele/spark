@@ -25,18 +25,13 @@ import java.nio.file.{Files, Paths}
 import scala.collection.mutable.ArrayBuffer
 import scala.io.{Codec, Source}
 
-import com.google.common.io.ByteStreams
-import org.apache.commons.io.FileUtils
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FileStatus, FSDataInputStream, Path}
-import org.scalatest.BeforeAndAfterEach
 import org.scalatest.matchers.must.Matchers
 import org.scalatest.matchers.should.Matchers._
 
 import org.apache.spark._
 import org.apache.spark.TestUtils
-import org.apache.spark.TestUtils.JavaSourceFromString
-import org.apache.spark.api.r.RUtils
 import org.apache.spark.deploy.SparkSubmit._
 import org.apache.spark.deploy.history.EventLogFileReader
 import org.apache.spark.internal.Logging
@@ -73,7 +68,7 @@ trait TestPrematureExit {
 
     @volatile var exitedCleanly = false
     val original = mainObject.exitFn
-    mainObject.exitFn = (_) => exitedCleanly = true
+    mainObject.exitFn = (_, _) => exitedCleanly = true
     try {
       @volatile var exception: Exception = null
       val thread = new Thread {
@@ -106,13 +101,16 @@ trait TestPrematureExit {
 class SparkSubmitSuite
   extends SparkSubmitTestUtils
   with Matchers
-  with BeforeAndAfterEach
   with ResetSystemProperties
   with TestPrematureExit {
 
   private val emptyIvySettings = File.createTempFile("ivy", ".xml")
-  FileUtils.write(emptyIvySettings, "<ivysettings />", StandardCharsets.UTF_8)
+  Files.writeString(emptyIvySettings.toPath, "<ivysettings />")
 
+  private val testJarPath: String = {
+    val url = TestUtils.createJarWithClasses(Seq("SparkSubmitSuite_Dummy"))
+    new File(url.toURI).getAbsolutePath
+  }
   private val submit = new SparkSubmit()
 
   override def beforeEach(): Unit = {
@@ -136,6 +134,13 @@ class SparkSubmitSuite
   test("handle binary specified but not class") {
     val jar = TestUtils.createJarWithClasses(Seq("SparkSubmitClassA"))
     testPrematureExit(Array(jar.toString()), "No main class")
+  }
+
+  test("SPARK-62387: reject R applications") {
+    Seq("app.R", "app.r", "sparkr-shell", "sparkr-shell-main").foreach { res =>
+      val e = intercept[SparkException](new SparkSubmitArguments(Seq(res)))
+      assert(e.getMessage.contains("SparkR was removed in Apache Spark 5.0.0"), res)
+    }
   }
 
   test("handles arguments with --key=val") {
@@ -464,6 +469,38 @@ class SparkSubmitSuite
     conf.get("spark.kubernetes.driver.container.image") should be ("bar")
   }
 
+  test("handles Spark Connect server in k8s cluster mode") {
+    val connectServerClass = "org.apache.spark.sql.connect.service.SparkConnectServer"
+    val clArgs = Seq(
+      "--deploy-mode", "cluster",
+      "--master", "k8s://host:port",
+      "--class", connectServerClass,
+      "--conf", "spark.kubernetes.namespace=spark",
+      "--conf", "spark.kubernetes.driver.container.image=bar",
+      "spark-internal")
+    val appArgs = new SparkSubmitArguments(clArgs)
+    val (childArgs, _, _, mainClass) = submit.prepareSubmitEnvironment(appArgs)
+
+    val childArgsMap = childArgs.grouped(2).map(a => a(0) -> a(1)).toMap
+    // spark-internal is not a real resource, so no primary resource is passed to the driver.
+    childArgsMap.get("--primary-java-resource") should be (None)
+    childArgsMap.get("--main-class") should be (Some(connectServerClass))
+    mainClass should be (KUBERNETES_CLUSTER_SUBMIT_CLASS)
+
+    // Other cluster managers still reject the Spark Connect server in cluster mode.
+    val standaloneArgs = Seq(
+      "--deploy-mode", "cluster",
+      "--master", "spark://host:port",
+      "--class", connectServerClass,
+      "spark-internal")
+    val e = intercept[SparkException] {
+      submit.prepareSubmitEnvironment(new SparkSubmitArguments(standaloneArgs))
+    }
+    assert(e.getMessage.contains(
+      "Launching Spark Connect server in cluster deploy mode is supported only for " +
+        "YARN and Kubernetes"))
+  }
+
   test("handles external cluster mode") {
     val clArgs = Seq(
       "--deploy-mode", "cluster",
@@ -534,8 +571,7 @@ class SparkSubmitSuite
 
   test("SPARK-47495: Not to add primary resource to jars again" +
     " in k8s client mode & driver runs inside a POD") {
-    val testJar = "src/test/resources/TestUDTF.jar"
-    assume(new File(testJar).exists)
+    val testJar = testJarPath
     val clArgs = Seq(
       "--deploy-mode", "client",
       "--proxy-user", "test.user",
@@ -550,12 +586,11 @@ class SparkSubmitSuite
     val appArgs = new SparkSubmitArguments(clArgs)
     val (_, _, sparkConf, _) = submit.prepareSubmitEnvironment(appArgs)
     sparkConf.get("spark.jars").contains("jarToIgnore") shouldBe false
-    sparkConf.get("spark.jars").contains("TestUDTF") shouldBe true
+    sparkConf.get("spark.jars").contains("testJar") shouldBe true
   }
 
   test("SPARK-33782: handles k8s files download to current directory") {
-    val testJar = "src/test/resources/TestUDTF.jar"
-    assume(new File(testJar).exists)
+    val testJar = testJarPath
     val clArgs = Seq(
       "--deploy-mode", "client",
       "--proxy-user", "test.user",
@@ -580,21 +615,22 @@ class SparkSubmitSuite
     conf.get("spark.kubernetes.namespace") should be ("spark")
     conf.get("spark.kubernetes.driver.container.image") should be ("bar")
 
+    val testJarName = new File(testJar).getName
     Files.exists(Paths.get("test_metrics_config.properties")) should be (true)
     Files.exists(Paths.get("test_metrics_system.properties")) should be (true)
     Files.exists(Paths.get("log4j2.properties")) should be (true)
-    Files.exists(Paths.get("TestUDTF.jar")) should be (true)
+    Files.exists(Paths.get(testJarName)) should be (true)
     Files.delete(Paths.get("test_metrics_config.properties"))
     Files.delete(Paths.get("test_metrics_system.properties"))
     Files.delete(Paths.get("log4j2.properties"))
-    Files.delete(Paths.get("TestUDTF.jar"))
+    Files.delete(Paths.get(testJarName))
   }
 
   test("SPARK-47475: Avoid jars download if scheme matches " +
     "spark.kubernetes.jars.avoidDownloadSchemes " +
     "in k8s client mode & driver runs inside a POD") {
-    val testJar = "src/test/resources/TestUDTF.jar"
-    assume(new File(testJar).exists)
+    val testJar = testJarPath
+    val testJarName = new File(testJar).getName
     val hadoopConf = new Configuration()
     updateConfWithFakeS3Fs(hadoopConf)
     withTempDir { tmpDir =>
@@ -620,17 +656,17 @@ class SparkSubmitSuite
       val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs, Some(hadoopConf))
       conf.get("spark.master") should be("k8s://https://host:port")
       conf.get("spark.jars").contains(remoteJarFile) shouldBe true
-      conf.get("spark.jars").contains("TestUDTF") shouldBe true
+      conf.get("spark.jars").contains(testJarName) shouldBe true
 
       Files.exists(Paths.get("test_metrics_config.properties")) should be(true)
       Files.exists(Paths.get("test_metrics_system.properties")) should be(true)
       Files.exists(Paths.get("log4j2.properties")) should be(true)
-      Files.exists(Paths.get("TestUDTF.jar")) should be(true)
+      Files.exists(Paths.get(testJarName)) should be(true)
       Files.exists(Paths.get(notToDownload.getName)) should be(false)
       Files.delete(Paths.get("test_metrics_config.properties"))
       Files.delete(Paths.get("test_metrics_system.properties"))
       Files.delete(Paths.get("log4j2.properties"))
-      Files.delete(Paths.get("TestUDTF.jar"))
+      Files.delete(Paths.get(testJarName))
     }
   }
 
@@ -849,7 +885,6 @@ class SparkSubmitSuite
       "--name", "testApp",
       "--master", "myclusterManager",
       "--deploy-mode", "client",
-//      "--proxy-user", "test.user",
       "--jars", jarsString,
       "--executor-memory", "5g",
       "--class", JarCreationTest.getClass.getName.stripSuffix("$"),
@@ -915,66 +950,6 @@ class SparkSubmitSuite
         "--conf", s"spark.jars.ivySettings=${emptyIvySettings.getAbsolutePath()}",
         unusedJar.toString,
         "my.great.lib.MyLib", "my.great.dep.MyLib")
-      runSparkSubmit(args)
-    }
-  }
-
-  // TODO(SPARK-9603): Building a package is flaky on Jenkins Maven builds.
-  // See https://gist.github.com/shivaram/3a2fecce60768a603dac for an error log
-  ignore("correctly builds R packages included in a jar with --packages") {
-    assume(RUtils.isRInstalled, "R isn't installed on this machine.")
-    assume(RUtils.isSparkRInstalled, "SparkR is not installed in this build.")
-    val main = MavenCoordinate("my.great.lib", "mylib", "0.1")
-    val sparkHome = sys.props.getOrElse("spark.test.home", fail("spark.test.home is not set!"))
-    val rScriptDir = Seq(
-      sparkHome, "R", "pkg", "tests", "fulltests", "packageInAJarTest.R").mkString(File.separator)
-    assert(new File(rScriptDir).exists)
-    IvyTestUtils.withRepository(main, None, None, withR = true) { repo =>
-      val args = Seq(
-        "--name", "testApp",
-        "--master", "local-cluster[2,1,1024]",
-        "--packages", main.toString,
-        "--repositories", repo,
-        "--conf", s"spark.jars.ivySettings=${emptyIvySettings.getAbsolutePath()}",
-        "--verbose",
-        "--conf", "spark.ui.enabled=false",
-        rScriptDir)
-      runSparkSubmit(args)
-    }
-  }
-
-  test("include an external JAR in SparkR") {
-    assume(RUtils.isRInstalled, "R isn't installed on this machine.")
-    val sparkHome = sys.props.getOrElse("spark.test.home", fail("spark.test.home is not set!"))
-    assume(RUtils.isSparkRInstalled, "SparkR is not installed in this build.")
-    val rScriptDir =
-      Seq(sparkHome, "R", "pkg", "tests", "fulltests", "jarTest.R").mkString(File.separator)
-    assert(new File(rScriptDir).exists)
-
-    // compile a small jar containing a class that will be called from R code.
-    withTempDir { tempDir =>
-      val srcDir = new File(tempDir, "sparkrtest")
-      srcDir.mkdirs()
-      val excSource = new JavaSourceFromString(new File(srcDir, "DummyClass").toURI.getPath,
-        """package sparkrtest;
-        |
-        |public class DummyClass implements java.io.Serializable {
-        |  public static String helloWorld(String arg) { return "Hello " + arg; }
-        |  public static int addStuff(int arg1, int arg2) { return arg1 + arg2; }
-        |}
-      """.
-          stripMargin)
-      val excFile = TestUtils.createCompiledClass("DummyClass", srcDir, excSource, Seq.empty)
-      val jarFile = new File(tempDir, "sparkRTestJar-%s.jar".format(System.currentTimeMillis()))
-      val jarURL = TestUtils.createJar(Seq(excFile), jarFile, directoryPrefix = Some("sparkrtest"))
-
-      val args = Seq(
-        "--name", "testApp",
-        "--master", "local",
-        "--jars", jarURL.toString,
-        "--verbose",
-        "--conf", "spark.ui.enabled=false",
-        rScriptDir)
       runSparkSubmit(args)
     }
   }
@@ -1239,14 +1214,14 @@ class SparkSubmitSuite
 
             val appArgs = new SparkSubmitArguments(args)
             val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs)
-            conf.get("spark.yarn.dist.jars").split(",").toSet should be
-            (Set(jar1.toURI.toString, jar2.toURI.toString))
-            conf.get("spark.yarn.dist.files").split(",").toSet should be
-            (Set(file1.toURI.toString, file2.toURI.toString))
-            conf.get("spark.yarn.dist.pyFiles").split(",").toSet should be
-            (Set(pyFile1.getAbsolutePath, pyFile2.getAbsolutePath))
-            conf.get("spark.yarn.dist.archives").split(",").toSet should be
-            (Set(archive1.toURI.toString, archive2.toURI.toString))
+            conf.get("spark.yarn.dist.jars").split(",").toSet should be(
+              Set(jar1.toURI.toString, jar2.toURI.toString))
+            conf.get("spark.yarn.dist.files").split(",").toSet should be(
+              Set(file1.toURI.toString, file2.toURI.toString))
+            conf.get("spark.yarn.dist.pyFiles").split(",").toSet should be(
+              Set(pyFile1.toURI.toString, pyFile2.toURI.toString))
+            conf.get("spark.yarn.dist.archives").split(",").toSet should be(
+              Set(archive1.toURI.toString, archive2.toURI.toString))
           }
         }
       }
@@ -1343,8 +1318,8 @@ class SparkSubmitSuite
 
     // The path and filename are preserved.
     assert(outputUri.getPath.endsWith(new Path(sourceUri).getName))
-    assert(FileUtils.readFileToString(new File(outputUri.getPath), StandardCharsets.UTF_8) ===
-      FileUtils.readFileToString(new File(sourceUri.getPath), StandardCharsets.UTF_8))
+    assert(Files.readString(new File(outputUri.getPath).toPath) ===
+      Files.readString(new File(sourceUri.getPath).toPath))
   }
 
   private def deleteTempOutputFile(outputPath: String): Unit = {
@@ -1386,7 +1361,7 @@ class SparkSubmitSuite
     val jarFile = File.createTempFile("test", ".jar")
     jarFile.deleteOnExit()
     val content = "hello, world"
-    FileUtils.write(jarFile, content, StandardCharsets.UTF_8)
+    Files.writeString(jarFile.toPath, content)
     val hadoopConf = new Configuration()
     val tmpDir = Files.createTempDirectory("tmp").toFile
     updateConfWithFakeS3Fs(hadoopConf)
@@ -1401,7 +1376,7 @@ class SparkSubmitSuite
     val jarFile = File.createTempFile("test", ".jar")
     jarFile.deleteOnExit()
     val content = "hello, world"
-    FileUtils.write(jarFile, content, StandardCharsets.UTF_8)
+    Files.writeString(jarFile.toPath, content)
     val hadoopConf = new Configuration()
     val tmpDir = Files.createTempDirectory("tmp").toFile
     updateConfWithFakeS3Fs(hadoopConf)
@@ -1620,7 +1595,7 @@ class SparkSubmitSuite
       "",
       null,
       Seq.empty,
-      Seq("org.apache.spark.shuffle.ShuffleManager"),
+      Seq("org.apache.spark.shuffle.BlockingShuffleManager"),
       shuffleManagerBody)
 
     val jarUrl = TestUtils.createJar(
@@ -1643,6 +1618,76 @@ class SparkSubmitSuite
     // check process success exit code
     assertResult(0)(
       runSparkSubmit(argsSuccess, expectFailure = false))
+  }
+
+  test("spark.submit.callSystemExitOnMainExit returns non-zero exit code on unclean main exit") {
+    val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
+    val args = Seq(
+      "--class", MainThrowsUncaughtExceptionSparkApplicationTest.getClass.getName.stripSuffix("$"),
+      "--name", "testApp",
+      "--conf", s"${SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT.key}=true",
+      unusedJar.toString
+    )
+    assertResult(1)(runSparkSubmit(args, expectFailure = true))
+  }
+
+  test("spark.submit.callSystemExitOnMainExit calls system exit on clean main exit") {
+    val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
+    val args = Seq(
+      "--class", NonDaemonThreadSparkApplicationTest.getClass.getName.stripSuffix("$"),
+      "--name", "testApp",
+      "--conf", s"${SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT.key}=true",
+      unusedJar.toString
+    )
+    // With SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT set to false, the non-daemon thread will
+    // prevent the JVM from beginning shutdown and the following call will fail with a
+    // timeout:
+    assertResult(0)(runSparkSubmit(args))
+  }
+
+  test("spark.submit.callSystemExitOnMainExit with main that explicitly calls System.exit") {
+    val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
+    val args = Seq(
+      "--class",
+      MainExplicitlyCallsSystemExit3SparkApplicationTest.getClass.getName.stripSuffix("$"),
+      "--name", "testApp",
+      "--conf", s"${SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT.key}=true",
+      unusedJar.toString
+    )
+    // This main class explicitly exits with System.exit(3), hence this expected exit code:
+    assertResult(3)(runSparkSubmit(args, expectFailure = true))
+  }
+
+  test("SPARK-54774: k8s submit failed should keep same exit code with user code") {
+    val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
+    val fileSystem = Utils.getHadoopFileSystem("/",
+      SparkHadoopUtil.get.newConfiguration(new SparkConf()))
+    withTempDir { testDir =>
+      val testDirPath = new Path(testDir.getAbsolutePath())
+      val args = Seq(
+        "--class", K8sExitCodeTestApplication.getClass.getName.stripSuffix("$"),
+        "--name", "testApp",
+        "--master", "k8s://host:port",
+        "--conf", "spark.ui.enabled=false",
+        "--conf", "spark.master.rest.enabled=false",
+        "--conf", "spark.kubernetes.authenticate.driver.serviceAccountName=default",
+        "--conf", "spark.eventLog.enabled=true",
+        "--conf", "spark.eventLog.rolling.enabled=false",
+        "--conf", "spark.eventLog.testing=true",
+        "--conf", s"spark.eventLog.dir=${testDirPath.toUri.toString}",
+        unusedJar.toString
+      )
+      // The test application throws SparkUserAppException with exit code 42,
+      // so SparkContext.stop(42) should be called in k8s mode
+      runSparkSubmit(args, expectFailure = true)
+      val listStatus = fileSystem.listStatus(testDirPath)
+      val logData = EventLogFileReader.openEventLog(listStatus.last.getPath, fileSystem)
+      Source.fromInputStream(logData)(Codec.UTF8).getLines().filter { line =>
+        line.contains("SparkListenerApplicationEnd")
+      }.foreach { line =>
+        assert(line.contains("\"ExitCode\":42"))
+      }
+    }
   }
 
   private def testRemoteResources(
@@ -1830,6 +1875,87 @@ class SparkSubmitSuite
     }
   }
 
+  test("SPARK-54313: handle multiple --extra-properties-file options") {
+    withPropertyFile("base.properties", Map.empty) { baseFile =>
+      withPropertyFile("extra1.properties", Map.empty) { extra1File =>
+        withPropertyFile("extra2.properties", Map.empty) { extra2File =>
+          val clArgs = Seq(
+            "--class", "org.SomeClass",
+            "--properties-file", baseFile,
+            "--extra-properties-file", extra1File,
+            "--extra-properties-file", extra2File,
+            "--master", "yarn",
+            "thejar.jar")
+
+          val appArgs = new SparkSubmitArguments(clArgs)
+          appArgs.propertiesFile should be (baseFile)
+          appArgs.extraPropertiesFiles should be (Seq(extra1File, extra2File))
+        }
+      }
+    }
+  }
+
+  test("SPARK-54313: extra properties files override base properties") {
+    val baseProps = Map("spark.executor.memory" -> "1g", "spark.driver.memory" -> "512m")
+    val extraProps = Map("spark.executor.memory" -> "2g")
+
+    withPropertyFile("base.properties", baseProps) { baseFile =>
+      withPropertyFile("extra.properties", extraProps) { extraFile =>
+        val clArgs = Seq(
+          "--class", "org.SomeClass",
+          "--properties-file", baseFile,
+          "--extra-properties-file", extraFile,
+          "--master", "local",
+          "thejar.jar")
+
+        val appArgs = new SparkSubmitArguments(clArgs)
+        val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs)
+
+        conf.get("spark.executor.memory") should be ("2g") // Overridden
+        conf.get("spark.driver.memory") should be ("512m") // From base
+      }
+    }
+  }
+
+  test("SPARK-54313: later extra properties files override earlier ones") {
+    val extra1Props = Map("spark.executor.memory" -> "1g")
+    val extra2Props = Map("spark.executor.memory" -> "3g")
+
+    withPropertyFile("extra1.properties", extra1Props) { extra1File =>
+      withPropertyFile("extra2.properties", extra2Props) { extra2File =>
+        val clArgs = Seq(
+          "--class", "org.SomeClass",
+          "--extra-properties-file", extra1File,
+          "--extra-properties-file", extra2File,
+          "--master", "local",
+          "thejar.jar")
+
+        val appArgs = new SparkSubmitArguments(clArgs)
+        val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs)
+
+        conf.get("spark.executor.memory") should be ("3g") // Last wins
+      }
+    }
+  }
+
+  test("SPARK-54313: --conf overrides extra properties files") {
+    val extraProps = Map("spark.executor.memory" -> "2g")
+
+    withPropertyFile("extra.properties", extraProps) { extraFile =>
+      val clArgs = Seq(
+        "--class", "org.SomeClass",
+        "--extra-properties-file", extraFile,
+        "--conf", "spark.executor.memory=4g",
+        "--master", "local",
+        "thejar.jar")
+
+      val appArgs = new SparkSubmitArguments(clArgs)
+      val (_, _, conf, _) = submit.prepareSubmitEnvironment(appArgs)
+
+      conf.get("spark.executor.memory") should be ("4g") // --conf wins
+    }
+  }
+
   test("get a Spark configuration from arguments") {
     val testConf = "spark.test.hello" -> "world"
     val masterConf = "spark.master" -> "yarn"
@@ -1859,6 +1985,48 @@ class SparkSubmitSuite
     assert(classpath.contains("."))
   }
 
+  test("SPARK-52334: Update all files, jars, and pyFiles to" +
+    "reference the working directory after they are downloaded") {
+    withTempDir { dir =>
+      val text1 = File.createTempFile("test1_", ".txt", dir)
+      val zipFile1 = File.createTempFile("test1_", ".zip", dir)
+      TestUtils.createJar(Seq(text1), zipFile1)
+      val testFile = "test_metrics_config.properties"
+      val testPyFile = "test_metrics_system.properties"
+      val testJar = new File(testJarPath).getName
+      val clArgs = Seq(
+        "--deploy-mode", "client",
+        "--proxy-user", "test.user",
+        "--master", "k8s://host:port",
+        "--executor-memory", "5g",
+        "--class", "org.SomeClass",
+        "--driver-memory", "4g",
+        "--conf", "spark.kubernetes.namespace=spark",
+        "--conf", "spark.kubernetes.driver.container.image=bar",
+        "--conf", "spark.kubernetes.submitInDriver=true",
+        "--files", s"src/test/resources/$testFile",
+        "--py-files", s"src/test/resources/$testPyFile",
+        "--jars", testJarPath,
+        "--archives", s"${zipFile1.getAbsolutePath}#test_archives",
+        "/home/thejar.jar",
+        "arg1")
+      val appArgs = new SparkSubmitArguments(clArgs)
+      val _ = submit.prepareSubmitEnvironment(appArgs)
+
+      appArgs.files should be (Utils.resolveURIs(s"$testFile,$testPyFile"))
+      appArgs.pyFiles should be (Utils.resolveURIs(testPyFile))
+      appArgs.jars should be (Utils.resolveURIs(testJar))
+      appArgs.archives should be (Utils.resolveURIs(s"${zipFile1.getAbsolutePath}#test_archives"))
+
+      Files.isDirectory(Paths.get("test_archives")) should be(true)
+      Files.delete(Paths.get(testFile))
+      Files.delete(Paths.get(testPyFile))
+      Files.delete(Paths.get(testJar))
+      Files.delete(Paths.get(s"test_archives/${text1.getName}"))
+      Files.delete(Paths.get("test_archives/META-INF/MANIFEST.MF"))
+    }
+  }
+
   // Requires Python dependencies for Spark Connect. Should be enabled by default.
   ignore("Spark Connect application submission (Python)") {
     val pyFile = File.createTempFile("remote_test", ".py")
@@ -1868,7 +2036,7 @@ class SparkSubmitSuite
         "spark = SparkSession.builder.getOrCreate();" +
         "assert 'connect' in str(type(spark));" +
         "assert spark.range(1).first()[0] == 0"
-    FileUtils.write(pyFile, content, StandardCharsets.UTF_8)
+    Files.writeString(pyFile.toPath, content)
     val args = Seq(
       "--name", "testPyApp",
       "--remote", "local",
@@ -1928,11 +2096,38 @@ object SimpleApplicationTest {
   }
 }
 
+object MainThrowsUncaughtExceptionSparkApplicationTest {
+  def main(args: Array[String]): Unit = {
+    throw new Exception("User exception")
+  }
+}
+
+object NonDaemonThreadSparkApplicationTest {
+  def main(args: Array[String]): Unit = {
+    val nonDaemonThread: Thread = new Thread {
+      override def run(): Unit = {
+        while (true) {
+          Thread.sleep(1000)
+        }
+      }
+    }
+    nonDaemonThread.setDaemon(false)
+    nonDaemonThread.setName("Non-Daemon-Thread")
+    nonDaemonThread.start()
+    // Fall off the end of the main method.
+  }
+}
+
+object MainExplicitlyCallsSystemExit3SparkApplicationTest {
+  def main(args: Array[String]): Unit = {
+    System.exit(3)
+  }
+}
+
 object UserClasspathFirstTest {
   def main(args: Array[String]): Unit = {
     val ccl = Thread.currentThread().getContextClassLoader()
-    val resource = ccl.getResourceAsStream("test.resource")
-    val bytes = ByteStreams.toByteArray(resource)
+    val bytes = ccl.getResourceAsStream("test.resource").readAllBytes()
     val contents = new String(bytes, 0, bytes.length, StandardCharsets.UTF_8)
     if (contents != "USER") {
       throw new SparkException("Should have read user resource, but instead read: " + contents)
@@ -1982,4 +2177,24 @@ class TestSparkApplication extends SparkApplication with Matchers {
     throw new SparkException(args(0))
   }
 
+}
+
+object K8sExitCodeTestApplication {
+  def main(args: Array[String]): Unit = {
+    TestUtils.configTestLog4j2("INFO")
+    // Use local master to ensure SparkContext can be created in test environment
+    // The k8s master is set in SparkSubmit args, which triggers the finally block logic
+    val conf = new SparkConf().setMaster("local[2]")
+    val sc = new SparkContext(conf)
+    try {
+      // Create a simple RDD to ensure SparkContext is active
+      sc.parallelize(1 to 10).count()
+      // Throw SparkUserAppException with a specific exit code
+      // This simulates a user application failure
+      throw new SparkUserAppException(42)
+    } finally {
+      // Note: In k8s mode, SparkSubmit should call sc.stop(42) in the finally block
+      // We don't call stop() here to let SparkSubmit handle it
+    }
+  }
 }

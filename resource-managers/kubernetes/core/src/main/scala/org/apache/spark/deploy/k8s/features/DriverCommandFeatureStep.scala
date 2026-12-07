@@ -16,16 +16,17 @@
  */
 package org.apache.spark.deploy.k8s.features
 
+import scala.annotation.nowarn
 import scala.jdk.CollectionConverters._
 
 import io.fabric8.kubernetes.api.model.ContainerBuilder
 
+import org.apache.spark.SparkException
 import org.apache.spark.deploy.k8s._
 import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
 import org.apache.spark.deploy.k8s.submit._
-import org.apache.spark.internal.{Logging, MDC}
-import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, CONFIG3, CONFIG4, CONFIG5}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.config.{PYSPARK_DRIVER_PYTHON, PYSPARK_PYTHON}
 import org.apache.spark.launcher.SparkLauncher
 
@@ -36,6 +37,7 @@ import org.apache.spark.launcher.SparkLauncher
 private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
   extends KubernetesFeatureConfigStep with Logging {
 
+  @nowarn("cat=deprecation")
   override def configurePod(pod: SparkPod): SparkPod = {
     conf.mainAppResource match {
       case JavaMainAppResource(res) =>
@@ -45,10 +47,11 @@ private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
         configureForPython(pod, res)
 
       case RMainAppResource(res) =>
-        configureForR(pod, res)
+        throw DriverCommandFeatureStep.rApplicationNotSupported(res)
     }
   }
 
+  @nowarn("cat=deprecation")
   override def getAdditionalPodSystemProperties(): Map[String, String] = {
     val appType = conf.mainAppResource match {
       case JavaMainAppResource(_) =>
@@ -57,8 +60,8 @@ private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
       case PythonMainAppResource(_) =>
         APP_RESOURCE_TYPE_PYTHON
 
-      case RMainAppResource(_) =>
-        APP_RESOURCE_TYPE_R
+      case RMainAppResource(res) =>
+        throw DriverCommandFeatureStep.rApplicationNotSupported(res)
     }
 
     Map(APP_RESOURCE_TYPE.key -> appType)
@@ -77,15 +80,6 @@ private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
   private[spark] def environmentVariables: Map[String, String] = sys.env
 
   private def configureForPython(pod: SparkPod, res: String): SparkPod = {
-    if (conf.get(PYSPARK_MAJOR_PYTHON_VERSION).isDefined) {
-      logWarning(
-          log"${MDC(CONFIG, PYSPARK_MAJOR_PYTHON_VERSION.key)} was deprecated in Spark 3.1. " +
-            log"Please set '${MDC(CONFIG2, PYSPARK_PYTHON.key)}' and " +
-            log"'${MDC(CONFIG3, PYSPARK_DRIVER_PYTHON.key)}' " +
-            log"configurations or ${MDC(CONFIG4, ENV_PYSPARK_PYTHON)} and " +
-            log"${MDC(CONFIG5, ENV_PYSPARK_DRIVER_PYTHON)} environment variables instead.")
-    }
-
     val pythonEnvs = {
       KubernetesUtils.buildEnvVars(
         Seq(
@@ -109,11 +103,6 @@ private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
     SparkPod(pod.pod, pythonContainer)
   }
 
-  private def configureForR(pod: SparkPod, res: String): SparkPod = {
-    val rContainer = baseDriverContainer(pod, res).build()
-    SparkPod(pod.pod, rContainer)
-  }
-
   private def baseDriverContainer(pod: SparkPod, resource: String): ContainerBuilder = {
     var proxyUserArgs = Seq[String]()
     if (!conf.proxyUser.isEmpty) {
@@ -127,5 +116,13 @@ private[spark] class DriverCommandFeatureStep(conf: KubernetesDriverConf)
       .addToArgs("--class", conf.mainClass)
       .addToArgs(resource)
       .addToArgs(conf.appArgs: _*)
+  }
+}
+
+private[spark] object DriverCommandFeatureStep {
+
+  def rApplicationNotSupported(res: String): SparkException = {
+    new SparkException("R applications are not supported: SparkR was removed in Apache Spark " +
+      s"5.0.0. Use sparklyr to work with Spark from R. Primary resource: '$res'.")
   }
 }

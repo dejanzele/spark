@@ -17,18 +17,21 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
+import org.apache.spark.sql.catalyst.analysis.UnresolvedOrdinal
 import org.apache.spark.sql.catalyst.expressions.{Expression, IntegerLiteral}
 
 /**
  * Try to extract ordinal from an expression. Return `Some(ordinal)` if the type of the expression
- * is [[IntegerLitera]], `None` otherwise.
+ * is [[IntegerLiteral]], `None` otherwise.
+ *
+ * This logic is only relevant for the legacy ordinal replacement behavior.
  */
 object TryExtractOrdinal {
-  def apply(expression: Expression): Option[Int] = {
+  def apply(expression: Expression): Option[UnresolvedOrdinal] = {
     expression match {
       case IntegerLiteral(literal) =>
-        Some(literal)
-      case other => None
+        Some(UnresolvedOrdinal(literal))
+      case _ => None
     }
   }
 }

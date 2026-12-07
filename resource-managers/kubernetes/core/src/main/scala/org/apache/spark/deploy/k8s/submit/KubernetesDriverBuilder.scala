@@ -16,10 +16,12 @@
  */
 package org.apache.spark.deploy.k8s.submit
 
+import scala.annotation.nowarn
+
 import io.fabric8.kubernetes.client.KubernetesClient
 
 import org.apache.spark.SparkException
-import org.apache.spark.annotation.{DeveloperApi, Since, Unstable}
+import org.apache.spark.annotation.{DeveloperApi, Since, Stable}
 import org.apache.spark.deploy.k8s._
 import org.apache.spark.deploy.k8s.features._
 import org.apache.spark.util.Utils
@@ -30,14 +32,18 @@ import org.apache.spark.util.Utils
  * KubernetesDriverBuilder builds k8s spec for driver, used for K8s operations internally
  * and Spark K8s operator.
  */
-@Unstable
+@Stable
 @DeveloperApi
+@Since("3.0.0")
 class KubernetesDriverBuilder {
 
   @Since("3.0.0")
   def buildFromFeatures(
       conf: KubernetesDriverConf,
       client: KubernetesClient): KubernetesDriverSpec = {
+    // Reject R applications up front: some feature steps upload files, and
+    // DriverCommandFeatureStep can be excluded.
+    rejectRApplication(conf.mainAppResource)
     val initialPod = conf.get(Config.KUBERNETES_DRIVER_PODTEMPLATE_FILE)
       .map { file =>
         KubernetesUtils.loadPodFromTemplate(
@@ -72,10 +78,11 @@ class KubernetesDriverBuilder {
         }
       }
 
-    val features = Seq(
+    val allFeatures = Seq(
       new BasicDriverFeatureStep(conf),
       new DriverKubernetesCredentialsFeatureStep(conf),
       new DriverServiceFeatureStep(conf),
+      new NetworkPolicyFeatureStep(conf),
       new MountSecretsFeatureStep(conf),
       new EnvSecretsFeatureStep(conf),
       new MountVolumesFeatureStep(conf),
@@ -84,6 +91,9 @@ class KubernetesDriverBuilder {
       new KerberosConfDriverFeatureStep(conf),
       new PodTemplateConfigMapStep(conf),
       new LocalDirsFeatureStep(conf)) ++ userFeatures
+
+    val features = allFeatures.filterNot(f =>
+      conf.get(Config.KUBERNETES_DRIVER_POD_EXCLUDED_FEATURE_STEPS).contains(f.getClass.getName))
 
     val spec = KubernetesDriverSpec(
       initialPod,
@@ -104,4 +114,9 @@ class KubernetesDriverBuilder {
     }
   }
 
+  @nowarn("cat=deprecation")
+  private def rejectRApplication(resource: MainAppResource): Unit = resource match {
+    case RMainAppResource(res) => throw DriverCommandFeatureStep.rApplicationNotSupported(res)
+    case _ =>
+  }
 }

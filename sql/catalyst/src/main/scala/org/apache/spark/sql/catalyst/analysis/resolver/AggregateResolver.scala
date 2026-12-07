@@ -17,63 +17,107 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import java.util.LinkedHashMap
+import java.util.HashSet
 
-import scala.jdk.CollectionConverters._
-
-import org.apache.spark.sql.catalyst.analysis.{
-  withPosition,
-  AnalysisErrorAt,
-  NondeterministicExpressionCollection,
-  UnresolvedAttribute
-}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisErrorAt, UnresolvedAttribute, UnresolvedOrdinal}
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
+  AliasHelper,
+  AttributeReference,
   Expression,
-  ExprUtils,
+  ExprId,
   IntegerLiteral,
   Literal,
   NamedExpression
 }
-import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, Project}
-import org.apache.spark.sql.errors.QueryCompilationErrors
-import org.apache.spark.sql.types.IntegerType
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 
 /**
  * Resolves an [[Aggregate]] by resolving its child, aggregate expressions and grouping
  * expressions. Updates the [[NameScopeStack]] with its output and performs validation
  * related to [[Aggregate]] resolution.
  */
-class AggregateResolver(operatorResolver: Resolver, expressionResolver: ExpressionResolver)
-    extends TreeNodeResolver[Aggregate, Aggregate] {
+class AggregateResolver(
+    operatorResolver: Resolver,
+    expressionResolver: ExpressionResolver,
+    groupingAnalyticsResolver: GroupingAnalyticsResolver)
+    extends TreeNodeResolver[Aggregate, LogicalPlan]
+    with AliasHelper
+    with RetainsOriginalJoinOutput {
   private val scopes = operatorResolver.getNameScopes
+  private val queryBlockScopes = operatorResolver.getQueryBlockScopes
+  private val cteRegistry = operatorResolver.getCteRegistry
+  private val operatorResolutionContextStack = operatorResolver.getOperatorResolutionContextStack
+  private val lcaResolver = expressionResolver.getLcaResolver
+  private val ordinalResolver = expressionResolver.getOrdinalResolver
 
   /**
    * Resolve [[Aggregate]] operator.
    *
    * 1. Resolve the child (inline table).
-   * 2. Resolve aggregate expressions using [[ExpressionResolver.resolveAggregateExpressions]].
-   * 3. If there's just one [[UnresolvedAttribute]] with a single-part name "ALL", expand it using
+   * 2. Clear [[NameScope.availableAliases]]. Those are only relevant for the immediate aggregate
+   *    expressions for output prioritization to work correctly in
+   *    [[NameScope.tryResolveMultipartNameByOutput]].
+   * 3. Resolve aggregate expressions using [[ExpressionResolver.resolveAggregateExpressions]] and
+   *    set [[OperatorResolutionContextStack.ordinalReplacementExpressions]] for grouping
+   *    expressions resolution.
+   * 4. If there's just one [[UnresolvedAttribute]] with a single-part name "ALL", expand it using
    *    aggregate expressions which don't contain aggregate functions. There should not exist a
    *    column with that name in the lower operator's output, otherwise it takes precedence.
-   * 4. Resolve grouping expressions using [[ExpressionResolver.resolveGroupingExpressions]]. This
+   * 5. Resolve grouping expressions using [[ExpressionResolver.resolveGroupingExpressions]]. This
    *    includes alias references to aggregate expressions, which is done in
-   *    [[NameScope.resolveMultipartName]].
-   * 5. Substitute ordinals with aggregate expressions in appropriate places.
-   * 6. Substitute non-deterministic expressions with derived attribute references to an
-   *    artificial [[Project]] list.
+   *    [[NameScope.resolveMultipartName]] and replacing [[UnresolvedOrdinals]] with corresponding
+   *    expressions from aggregate list, done in [[OrdinalResolver]].
+   * 6. Transform [[Aggregate]] using [[GroupingAnalyticsResolver]] (see its scala doc for details).
+   * 7. Remove all the unnecessary [[Alias]]es from the grouping (all the aliases) and aggregate
+   *    (keep the outermost one) expressions. This is needed to stay compatible with the
+   *    fixed-point implementation. For example:
    *
-   * At the end of resolution we validate the [[Aggregate]] using the
-   * [[ExprUtils.assertValidAggregation]], update the `scopes` with the output of [[Aggregate]] and
-   * return the result.
+   *    {{{ SELECT timestamp(col1:str) FROM VALUES('a') GROUP BY timestamp(col1:str); }}}
+   *
+   *    Here we end up having inner [[Alias]]es in both the grouping and aggregate expressions
+   *    lists which are uncomparable because they have different expression IDs (thus we have to
+   *    strip them).
+   *
+   * If the resulting [[Aggregate]] contains lateral column aliases, delegate them to
+   * [[LateralColumnAliasResolver.handleLcaInAggregate]]. Otherwise, validate the final
+   * [[Aggregate]] directly. Each path registers the base [[Aggregate]] before the result is exposed
+   * to upper operators.
+   *
+   * Recursive CTE self-references are disallowed in aggregates per the SQL standard, as aggregates
+   * must see a fixed input set before computing aggregated results.
    */
-  def resolve(unresolvedAggregate: Aggregate): Aggregate = {
-    val resolvedAggregate = scopes.withNewScope() {
+  def resolve(unresolvedAggregate: Aggregate): LogicalPlan = {
+    scopes.pushScope()
+
+    val resolvedAggregate = try {
       val resolvedChild = operatorResolver.resolve(unresolvedAggregate.child)
+      val childReferencedAttributes = expressionResolver.getLastReferencedAttributes
+
+      cteRegistry.currentScope.failIfScopeHasSelfReference()
+
+      scopes.current.clearAvailableAliases()
 
       val resolvedAggregateExpressions = expressionResolver.resolveAggregateExpressions(
         unresolvedAggregate.aggregateExpressions,
         unresolvedAggregate
+      )
+
+      val resolvedChildWithMetadataColumns = retainOriginalJoinOutput(
+        plan = resolvedChild,
+        outputExpressions = resolvedAggregateExpressions.expressions,
+        scopes = scopes,
+        childReferencedAttributes = childReferencedAttributes
+      )
+
+      operatorResolutionContextStack.current.ordinalReplacementExpressions = Some(
+        OrdinalReplacementGroupingExpressions(
+          expressions = resolvedAggregateExpressions.expressions.toIndexedSeq,
+          hasStar = resolvedAggregateExpressions.hasStar,
+          expressionIndicesWithAggregateFunctions =
+            resolvedAggregateExpressions.expressionIndicesWithAggregateFunctions
+        )
       )
 
       val resolvedGroupingExpressions =
@@ -83,125 +127,91 @@ class AggregateResolver(operatorResolver: Resolver, expressionResolver: Expressi
             unresolvedAggregate
           )
         } else {
-          val partiallyResolvedGroupingExpressions = expressionResolver.resolveGroupingExpressions(
+          expressionResolver.resolveGroupingExpressions(
             unresolvedAggregate.groupingExpressions,
             unresolvedAggregate
           )
-          withPosition(unresolvedAggregate) {
-            tryReplaceOrdinalsInGroupingExpressions(
-              partiallyResolvedGroupingExpressions,
-              resolvedAggregateExpressions
-            )
-          }
         }
 
       val resolvedAggregate = unresolvedAggregate.copy(
         groupingExpressions = resolvedGroupingExpressions,
         aggregateExpressions = resolvedAggregateExpressions.expressions,
-        child = resolvedChild
+        child = resolvedChildWithMetadataColumns
       )
 
-      tryPullOutNondeterministic(resolvedAggregate)
-    }
+      val resolvedAggregateWithGroupingAnalytics =
+        groupingAnalyticsResolver.resolve(aggregate = resolvedAggregate)
 
-    // TODO: This validation function does a post-traversal. This is discouraged in single-pass
-    //       Analyzer.
-    ExprUtils.assertValidAggregation(resolvedAggregate)
+      val groupingExpressionsWithoutAliases =
+        resolvedAggregateWithGroupingAnalytics.groupingExpressions.map(trimAliases)
 
-    scopes.overwriteOutputAndExtendHiddenOutput(
-      output = resolvedAggregate.aggregateExpressions.map(_.toAttribute)
-    )
+      val aggregateExpressionsWithoutAliases =
+        resolvedAggregateWithGroupingAnalytics.aggregateExpressions.map(trimNonTopLevelAliases)
 
-    resolvedAggregate
-  }
+      val finalAggregate = copyAggregatePreservingOriginAndTags(
+        aggregate = resolvedAggregateWithGroupingAnalytics,
+        groupingExpressions = groupingExpressionsWithoutAliases,
+        aggregateExpressions = aggregateExpressionsWithoutAliases
+      )
 
-  /**
-   * Replaces the ordinals with the actual expressions from the resolved aggregate expression list
-   * or throws if any of aggregate expression are irregular.
-   * There are three cases:
-   *  - If the aggregate expression referenced by the ordinal is a [[Literal]] with the Integer
-   *    data type - preserve the ordinal literal in order to pass logical plan comparison.
-   *  - If [[SQLConf.groupByOrdinal]] flag is set to false, treat the grouping expression as
-   *    a [[Literal]] instead of ordinal.
-   *  - If aggregate expression is an [[Alias]] return [[Alias.child]].
-   *  - Otherwise, replace the ordinal with the aggregate expression.
-   * Remove all the leftover [[Alias]]es at the end of resolution.
-   * For the query:
-   *
-   * {{{ SELECT col1 + 1, col1, col2 FROM VALUES(1, 2) GROUP BY 2, col2, 3; }}}
-   *
-   * It would replace `2` with the `col1` and `3` with `col2` so the final grouping expression list
-   * would be: [col1, col2, col2].
-   *
-   * In case of having an integer [[Literal]] in the aggregate expressions which is referenced by an
-   * ordinal, example and final grouping expression list are the following:
-   *  - Example:
-   *    {{{ SELECT col1 + 1, col1, 10 FROM VALUES(1, 2) GROUP BY 2, col2, 3; }}}
-   *  - Grouping expressions:
-   *    [col1, col2, 3] // we preserve the ordinal instead of replacing it.
-   */
-  private def tryReplaceOrdinalsInGroupingExpressions(
-      groupingExpressions: Seq[Expression],
-      aggregateExpressions: ResolvedAggregateExpressions): Seq[Expression] = {
-    val aggregateExpressionsArray = aggregateExpressions.expressions.toArray
-    val groupByOrdinal = conf.groupByOrdinal
-    groupingExpressions.map { expression =>
-      val maybeGroupByOrdinal = if (groupByOrdinal) {
-        tryReplaceOrdinalInGroupingExpression(
-          expression,
-          aggregateExpressionsArray,
-          aggregateExpressions
+      if (resolvedAggregateExpressions.hasLateralColumnAlias) {
+        val aggregateWithLcaResolutionResult =
+          lcaResolver.handleLcaInAggregate(finalAggregate)
+        AggregateResolutionResult(
+          operator = aggregateWithLcaResolutionResult.resolvedOperator,
+          outputList = aggregateWithLcaResolutionResult.outputList
         )
       } else {
-        expression
+        queryBlockScopes.current.registerBaseAggregate(
+          finalAggregate,
+          scopes.current.getTopAggregateExpressionAliases
+        )
+        AggregationValidator(finalAggregate)
+
+        AggregateResolutionResult(
+          operator = finalAggregate,
+          outputList = finalAggregate.aggregateExpressions
+        )
       }
-      maybeGroupByOrdinal match {
-        case alias: Alias =>
-          alias.child
-        case other => other
-      }
+    } finally {
+      scopes.popScope()
     }
+
+    val currentQueryBlockScope = queryBlockScopes.current
+    val groupingModifier = currentQueryBlockScope.getBaseAggregate match {
+      case Some(aggregate) =>
+        val attributeIds = getGroupingAttributeIds(aggregate)
+        if (operatorResolutionContextStack.current.hasGroupingAnalytics) {
+          GroupingModifier.GroupingAnalytics(attributeIds)
+        } else {
+          GroupingModifier.GroupBy(attributeIds)
+        }
+      case None =>
+        GroupingModifier.NoGrouping
+    }
+
+    scopes.overwriteOutputAndExtendHiddenOutput(
+      output = resolvedAggregate.outputList.map(_.toAttribute),
+      groupingModifier = groupingModifier,
+      stripMetadataFromHiddenOutput = true
+    )
+
+    resolvedAggregate.operator
   }
 
-  private def tryReplaceOrdinalInGroupingExpression(
-      groupingExpression: Expression,
-      aggregateExpressionsArray: Array[NamedExpression],
-      resolvedAggregateExpressions: ResolvedAggregateExpressions): Expression = {
-    TryExtractOrdinal(groupingExpression) match {
-      case Some(ordinal) =>
-        if (ordinal > aggregateExpressionsArray.length) {
-          throw QueryCompilationErrors.groupByPositionRangeError(
-            ordinal,
-            aggregateExpressionsArray.length
-          )
-        }
-
-        if (resolvedAggregateExpressions.hasStar) {
-          throw QueryCompilationErrors.starNotAllowedWhenGroupByOrdinalPositionUsedError()
-        }
-
-        if (resolvedAggregateExpressions.expressionIndexesWithAggregateFunctions
-            .contains(ordinal - 1)) {
-          throw QueryCompilationErrors.groupByPositionRefersToAggregateFunctionError(
-            ordinal,
-            aggregateExpressionsArray(ordinal - 1)
-          )
-        }
-
-        val resolvedOrdinalAggregateExpression =
-          aggregateExpressionsArray(ordinal - 1) match {
-            case alias: Alias =>
-              alias.child
-            case other => other
-          }
-
-        resolvedOrdinalAggregateExpression match {
-          case Literal(_: Int, IntegerType) =>
-            Literal(ordinal)
-          case other => other
-        }
-      case None => groupingExpression
+  /** Copies an [[Aggregate]] while preserving its origin and tree-node tags. */
+  private def copyAggregatePreservingOriginAndTags(
+      aggregate: Aggregate,
+      groupingExpressions: Seq[Expression],
+      aggregateExpressions: Seq[NamedExpression]): Aggregate = {
+    val copiedAggregate = CurrentOrigin.withOrigin(aggregate.origin) {
+      aggregate.copy(
+        groupingExpressions = groupingExpressions,
+        aggregateExpressions = aggregateExpressions
+      )
     }
+    copiedAggregate.copyTagsFrom(aggregate)
+    copiedAggregate
   }
 
   /**
@@ -245,10 +255,13 @@ class AggregateResolver(operatorResolver: Resolver, expressionResolver: Expressi
    *
    * Example 5:
    *
-   * {{{ SELECT col1, 5 FROM VALUES(1) GROUP BY ALL; }}}
-   * this one should be grouped by keyword `ALL`. If there is an aggregate expression which is a
-   * [[Literal]] with the Integer data type - preserve the ordinal literal in order to pass logical
-   * plan comparison. The grouping expressions list will be [col1, 2].
+   * {{{ SELECT col1 AS b, sum(col2) + col1 FROM VALUES (1, 2) GROUP BY ALL; }}}
+   * this one should be grouped by keyword `ALL`. It means that the grouping expressions list is
+   * going to contain all the aggregate expressions that don't have aggregate expressions in their
+   * subtrees. The grouping expressions list will be [col1 AS `col1`].
+   * All the [[Alias]]es should be stripped in order to pass logical plan comparison and to prevent
+   * unintentional exceptions from being thrown by [[AggregationValidator]], so the final grouping
+   * expressions list will be [col1].
    */
   private def tryResolveGroupByAll(
       aggregateExpressions: ResolvedAggregateExpressions,
@@ -261,61 +274,14 @@ class AggregateResolver(operatorResolver: Resolver, expressionResolver: Expressi
       )
     }
 
-    aggregateExpressions.resolvedExpressionsWithoutAggregates.zipWithIndex.map {
-      case (expression, index) =>
-        expression match {
-          case IntegerLiteral(_) =>
-            Literal(index + 1)
-          case _ => expression
-        }
-    }
-  }
-
-  /**
-   * In case there are non-deterministic expressions in either `groupingExpressions` or
-   * `aggregateExpressions` replace them with attributes created out of corresponding
-   * non-deterministic expression. Example:
-   *
-   * {{{ SELECT RAND() GROUP BY 1; }}}
-   *
-   * This query would have the following analyzed plan:
-   *   Aggregate(
-   *     groupingExpressions = [AttributeReference(_nonDeterministic)]
-   *     aggregateExpressions = [Alias(AttributeReference(_nonDeterministic), `rand()`)]
-   *     child = Project(
-   *               projectList = [Alias(Rand(...), `_nondeterministic`)]
-   *               child = OneRowRelation
-   *             )
-   *   )
-   */
-  private def tryPullOutNondeterministic(aggregate: Aggregate): Aggregate = {
-    val nondeterministicToAttributes: LinkedHashMap[Expression, NamedExpression] =
-      NondeterministicExpressionCollection.getNondeterministicToAttributes(
-        aggregate.groupingExpressions
-      )
-
-    if (!nondeterministicToAttributes.isEmpty) {
-      val newChild = Project(
-        scopes.current.output ++ nondeterministicToAttributes.values.asScala.toSeq,
-        aggregate.child
-      )
-      val resolvedAggregateExpressions = aggregate.aggregateExpressions.map { expression =>
-        PullOutNondeterministicExpressionInExpressionTree(expression, nondeterministicToAttributes)
+    val resolvedExpressionsWithStrippedAliases =
+      aggregateExpressions.resolvedExpressionsWithoutAggregates.map {
+        case alias: Alias =>
+          alias.child
+        case other => other
       }
-      val resolvedGroupingExpressions = aggregate.groupingExpressions.map { expression =>
-        PullOutNondeterministicExpressionInExpressionTree(
-          expression,
-          nondeterministicToAttributes
-        )
-      }
-      aggregate.copy(
-        groupingExpressions = resolvedGroupingExpressions,
-        aggregateExpressions = resolvedAggregateExpressions,
-        child = newChild
-      )
-    } else {
-      aggregate
-    }
+
+    resolvedExpressionsWithStrippedAliases
   }
 
   private def canGroupByAll(expressions: Seq[Expression]): Boolean = {
@@ -325,8 +291,83 @@ class AggregateResolver(operatorResolver: Resolver, expressionResolver: Expressi
       case _ => false
     }
     isOrderByAll && scopes.current
-      .resolveMultipartName(Seq("ALL"))
+      .resolveMultipartName(
+        Seq("ALL"),
+        NameResolutionParameters(canReferenceAggregateExpressionAliases = true)
+      )
       .candidates
       .isEmpty
+  }
+
+  /**
+   * Replaces the integer ordinal with the actual expression from the current scope output using
+   * [[OrdinalResolver]].
+   *
+   * We need to check that resolved grouping expressions originate from unresolved grouping
+   * expressions which are both literals, because resolved grouping expressions may contain
+   * integers expanded using "group by alias":
+   *
+   * {{{
+   * -- Resolution of grouping expressions produces literal `10`
+   * SELECT 10 AS a FROM VALUES(1) GROUP BY a;
+   * }}}
+   *
+   * This logic is only relevant for the legacy ordinal replacement behavior.
+   */
+  private def legacyReplaceOrdinalsInGroupingExpressions(
+      unresolvedGroupingExpressions: Seq[Expression],
+      resolvedGroupingExpressions: Seq[Expression]): Seq[Expression] = {
+    if (!conf.groupByOrdinal) {
+      resolvedGroupingExpressions
+    } else {
+      unresolvedGroupingExpressions.zip(resolvedGroupingExpressions).map {
+        case (unresolvedGroupingExpression: Literal, resolvedGroupingExpression: Literal) =>
+          TryExtractOrdinal(resolvedGroupingExpression) match {
+            case Some(ordinal) =>
+              val replacedExpression = ordinalResolver.resolve(ordinal)
+              tryHackIntegerLiteralToStopBeingReplacedAsOrdinal(
+                expression = replacedExpression,
+                ordinal = ordinal
+              )
+            case None =>
+              resolvedGroupingExpression
+          }
+        case (_, resolvedGroupingExpression) =>
+          resolvedGroupingExpression
+      }
+    }
+  }
+
+  /**
+   * If the expanded grouping expression is an integer literal, don't use it but use an integer
+   * literal of the index. The reason is we may repeatedly analyze the plan, and the original
+   * integer literal may cause failures and correctness issues with a later GROUP BY ordinal
+   * resolution. GROUP BY constant is meaningless so whatever value does not matter here. This is
+   * a hack to stay compatible with the fixed-point Analyzer.
+   *
+   * This logic is only relevant for the legacy ordinal replacement behavior.
+   */
+  private def tryHackIntegerLiteralToStopBeingReplacedAsOrdinal(
+      expression: Expression,
+      ordinal: UnresolvedOrdinal): Expression = {
+    expression match {
+      case IntegerLiteral(_) =>
+        Literal(ordinal.ordinal)
+      case _ =>
+        expression
+    }
+  }
+
+  private def getGroupingAttributeIds(aggregate: Aggregate): HashSet[ExprId] = {
+    val groupingAttributeIds = new HashSet[ExprId](aggregate.groupingExpressions.size)
+    aggregate.groupingExpressions.foreach { rootExpression =>
+      rootExpression.foreach {
+        case attribute: AttributeReference =>
+          groupingAttributeIds.add(attribute.exprId)
+        case _ =>
+      }
+    }
+
+    groupingAttributeIds
   }
 }

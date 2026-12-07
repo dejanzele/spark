@@ -14,29 +14,39 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import json
+import os
 import sys
+from typing import Any, Dict
 
+from pyspark.errors import PySparkImportError
 from pyspark.loose_version import LooseVersion
 from pyspark.sql.pandas.utils import require_minimum_pandas_version, require_minimum_pyarrow_version
-from pyspark.errors import PySparkImportError
 
 
-def check_dependencies(mod_name: str) -> None:
-    if mod_name == "__main__" or mod_name == "pyspark.sql.connect.utils":
-        from pyspark.testing.connectutils import should_test_connect, connect_requirement_message
+def check_dependencies() -> None:
+    main_module = sys.modules["__main__"]
+    if (
+        main_module.__spec__ is None
+        and not hasattr(main_module, "__file__")
+        and not hasattr(sys, "ps1")
+    ):
+        # The main module is not initialized at all at this point. We must be running doctests.
+        from pyspark.testing.connectutils import connect_requirement_message, should_test_connect
 
         if not should_test_connect:
             print(
-                f"Skipping {mod_name} doctests: {connect_requirement_message}",
+                f"Skipping doctests: {connect_requirement_message}",
                 file=sys.stderr,
             )
             sys.exit(0)
-    else:
-        require_minimum_pandas_version()
-        require_minimum_pyarrow_version()
-        require_minimum_grpc_version()
-        require_minimum_grpcio_status_version()
-        require_minimum_googleapis_common_protos_version()
+
+    require_minimum_pandas_version()
+    require_minimum_pyarrow_version()
+    require_minimum_grpc_version()
+    require_minimum_grpcio_status_version()
+    require_minimum_googleapis_common_protos_version()
+    require_minimum_zstandard_version()
 
 
 def require_minimum_grpc_version() -> None:
@@ -96,5 +106,34 @@ def require_minimum_googleapis_common_protos_version() -> None:
         ) from error
 
 
+def require_minimum_zstandard_version() -> None:
+    """Raise ImportError if zstandard is not installed"""
+    minimum_zstandard_version = "0.25.0"
+
+    try:
+        import zstandard  # noqa
+    except ImportError as error:
+        raise PySparkImportError(
+            errorClass="PACKAGE_NOT_INSTALLED",
+            messageParameters={
+                "package_name": "zstandard",
+                "minimum_version": str(minimum_zstandard_version),
+            },
+        ) from error
+
+
 def get_python_ver() -> str:
     return "%d.%d" % sys.version_info[:2]
+
+
+def remote_init_conf_from_env() -> Dict[str, Any]:
+    """
+    Return the configurations that spark-submit passes to a Spark Connect Python application.
+
+    PythonRunner splits them into groups of ten, one per ``PYSPARK_REMOTE_INIT_CONF_<i>``
+    environment variable, so merge every group.
+    """
+    conf: Dict[str, Any] = {}
+    for i in range(int(os.environ.get("PYSPARK_REMOTE_INIT_CONF_LEN", "0"))):
+        conf.update(json.loads(os.environ[f"PYSPARK_REMOTE_INIT_CONF_{i}"]))
+    return conf

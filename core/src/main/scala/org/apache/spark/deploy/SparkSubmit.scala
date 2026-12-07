@@ -30,16 +30,14 @@ import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 import scala.util.{Properties, Try}
 
-import org.apache.commons.lang3.StringUtils
 import org.apache.hadoop.conf.{Configuration => HadoopConfiguration}
 import org.apache.hadoop.fs.{FileSystem, Path}
 import org.apache.hadoop.security.UserGroupInformation
 import org.apache.hadoop.yarn.conf.YarnConfiguration
 
 import org.apache.spark._
-import org.apache.spark.api.r.RUtils
 import org.apache.spark.deploy.rest._
-import org.apache.spark.internal.{LogEntry, Logging, LogKeys, MDC}
+import org.apache.spark.internal.{LogEntry, Logging, LogKeys}
 import org.apache.spark.internal.config._
 import org.apache.spark.internal.config.UI._
 import org.apache.spark.launcher.SparkLauncher
@@ -171,7 +169,7 @@ private[spark] class SparkSubmit extends Logging {
         // Here we are checking for client mode because when job is sumbitted in cluster
         // deploy mode with k8s resource manager, the spark submit in the driver container
         // is done in client mode.
-        val isKubernetesClusterModeDriver = args.master.startsWith("k8s") &&
+        val isKubernetesClusterModeDriver = SparkMasterRegex.isK8s(args.master) &&
           "client".equals(args.deployMode) &&
           sparkConf.getBoolean("spark.kubernetes.submitInDriver", false)
         if (isKubernetesClusterModeDriver) {
@@ -258,7 +256,7 @@ private[spark] class SparkSubmit extends Logging {
         v match {
           case "yarn" => YARN
           case m if m.startsWith("spark") => STANDALONE
-          case m if m.startsWith("k8s") => KUBERNETES
+          case m if SparkMasterRegex.isK8s(m) => KUBERNETES
           case m if m.startsWith("local") => LOCAL
           case _ => EXTERNAL
         }
@@ -298,9 +296,6 @@ private[spark] class SparkSubmit extends Logging {
       case (STANDALONE, CLUSTER) if args.isPython =>
         error("Cluster deploy mode is currently not supported for python " +
           "applications on standalone clusters.")
-      case (STANDALONE, CLUSTER) if args.isR =>
-        error("Cluster deploy mode is currently not supported for R " +
-          "applications on standalone clusters.")
       case (LOCAL, CLUSTER) =>
         error("Cluster deploy mode is not compatible with master \"local\"")
       case (_, CLUSTER) if isShell(args.primaryResource) =>
@@ -309,8 +304,18 @@ private[spark] class SparkSubmit extends Logging {
         error("Cluster deploy mode is not applicable to Spark SQL shell.")
       case (_, CLUSTER) if isThriftServer(args.mainClass) =>
         error("Cluster deploy mode is not applicable to Spark Thrift server.")
+      case (YARN, CLUSTER) if isConnectServer(args.mainClass) =>
+        logInfo("SparkConnectServer is starting in cluster deploy mode. " +
+          "Use `yarn application -kill` command or YARN client API to stop the server.")
+      case (KUBERNETES, CLUSTER) if isConnectServer(args.mainClass) =>
+        logInfo("SparkConnectServer is starting in cluster deploy mode. " +
+          "Use `spark-submit --master <k8s-master-url> --kill <namespace>:<driver-pod-name>` " +
+          "or delete the driver pod to stop the server. Consider setting " +
+          "spark.kubernetes.submission.waitAppCompletion=false so that this launcher " +
+          "does not keep running and logging the driver pod status.")
       case (_, CLUSTER) if isConnectServer(args.mainClass) =>
-        error("Cluster deploy mode is not applicable to Spark Connect server.")
+        error("Launching Spark Connect server in cluster deploy mode is supported only for " +
+          "YARN and Kubernetes")
       case _ =>
     }
 
@@ -363,12 +368,6 @@ private[spark] class SparkSubmit extends Logging {
               mergeFileLists(resolvedMavenCoordinates: _*))
           }
         }
-      }
-
-      // install any R packages that may have been passed through --jars or --packages.
-      // Spark Packages may contain R source code inside the jar.
-      if (args.isR && !StringUtils.isBlank(args.jars)) {
-        RPackageUtils.checkAndBuildRPackage(args.jars, printStream, args.verbose)
       }
     }
 
@@ -480,14 +479,16 @@ private[spark] class SparkSubmit extends Logging {
                 log" from ${MDC(LogKeys.SOURCE_PATH, source)}" +
                 log" to ${MDC(LogKeys.DESTINATION_PATH, dest)}")
               Utils.deleteRecursively(dest)
-              if (isArchive) {
+              val resourceUri = if (isArchive) {
                 Utils.unpack(source, dest)
+                localResources
               } else {
                 Files.copy(source.toPath, dest.toPath)
+                dest.toURI
               }
               // Keep the URIs of local files with the given fragments.
               Utils.getUriBuilder(
-                localResources).fragment(resolvedUri.getFragment).build().toString
+                resourceUri).fragment(resolvedUri.getFragment).build().toString
           } ++ avoidDownloads.map(_.toString)).mkString(",")
         }
 
@@ -561,7 +562,7 @@ private[spark] class SparkSubmit extends Logging {
 
     // At this point, we have attempted to download all remote resources.
     // Now we try to resolve the main class if our primary resource is a JAR.
-    if (args.mainClass == null && !args.isPython && !args.isR) {
+    if (args.mainClass == null && !args.isPython) {
       try {
         val uri = new URI(
           Option(localPrimaryResource).getOrElse(args.primaryResource)
@@ -605,62 +606,6 @@ private[spark] class SparkSubmit extends Logging {
 
     if (localPyFiles != null) {
       sparkConf.set(SUBMIT_PYTHON_FILES, localPyFiles.split(",").toImmutableArraySeq)
-    }
-
-    // In YARN mode for an R app, add the SparkR package archive and the R package
-    // archive containing all of the built R libraries to archives so that they can
-    // be distributed with the job
-    if (args.isR && clusterManager == YARN) {
-      val sparkRPackagePath = RUtils.localSparkRPackagePath
-      if (sparkRPackagePath.isEmpty) {
-        error("SPARK_HOME does not exist for R application in YARN mode.")
-      }
-      val sparkRPackageFile = new File(sparkRPackagePath.get, SPARKR_PACKAGE_ARCHIVE)
-      if (!sparkRPackageFile.exists()) {
-        error(s"$SPARKR_PACKAGE_ARCHIVE does not exist for R application in YARN mode.")
-      }
-      val sparkRPackageURI = Utils.resolveURI(sparkRPackageFile.getAbsolutePath).toString
-
-      // Distribute the SparkR package.
-      // Assigns a symbol link name "sparkr" to the shipped package.
-      args.archives = mergeFileLists(args.archives, sparkRPackageURI + "#sparkr")
-
-      // Distribute the R package archive containing all the built R packages.
-      if (!RUtils.rPackages.isEmpty) {
-        val rPackageFile =
-          RPackageUtils.zipRLibraries(new File(RUtils.rPackages.get), R_PACKAGE_ARCHIVE)
-        if (!rPackageFile.exists()) {
-          error("Failed to zip all the built R packages.")
-        }
-
-        val rPackageURI = Utils.resolveURI(rPackageFile.getAbsolutePath).toString
-        // Assigns a symbol link name "rpkg" to the shipped package.
-        args.archives = mergeFileLists(args.archives, rPackageURI + "#rpkg")
-      }
-    }
-
-    // TODO: Support distributing R packages with standalone cluster
-    if (args.isR && clusterManager == STANDALONE && !RUtils.rPackages.isEmpty) {
-      error("Distributing R packages with standalone cluster is not supported.")
-    }
-
-    // If we're running an R app, set the main class to our specific R runner
-    if (args.isR && deployMode == CLIENT) {
-      if (args.primaryResource == SPARKR_SHELL) {
-        args.mainClass = "org.apache.spark.api.r.RBackend"
-      } else {
-        // If an R file is provided, add it to the child arguments and list of files to deploy.
-        // Usage: RRunner <main R file> [app arguments]
-        args.mainClass = "org.apache.spark.deploy.RRunner"
-        args.childArgs = ArrayBuffer(localPrimaryResource) ++ args.childArgs
-        args.files = mergeFileLists(args.files, args.primaryResource)
-      }
-    }
-
-    if (isYarnCluster && args.isR) {
-      // In yarn-cluster mode for an R app, add primary resource to files
-      // that can be distributed with the job
-      args.files = mergeFileLists(args.files, args.primaryResource)
     }
 
     // Special flag to avoid deprecation warnings at the client
@@ -805,8 +750,8 @@ private[spark] class SparkSubmit extends Logging {
     // Add the application jar automatically so the user doesn't have to call sc.addJar
     // For isKubernetesClusterModeDriver, the jar is already added in the previous spark-submit
     // For YARN cluster mode, the jar is already distributed on each node as "app.jar"
-    // For python and R files, the primary resource is already distributed as a regular file
-    if (!isKubernetesClusterModeDriver && !isYarnCluster && !args.isPython && !args.isR) {
+    // For python files, the primary resource is already distributed as a regular file
+    if (!isKubernetesClusterModeDriver && !isYarnCluster && !args.isPython) {
       var jars = sparkConf.get(JARS)
       if (isUserJar(args.primaryResource)) {
         jars = jars ++ Seq(args.primaryResource)
@@ -851,10 +796,6 @@ private[spark] class SparkSubmit extends Logging {
       if (args.isPython) {
         childArgs += "--primary-py-file" += args.primaryResource
         childArgs += "--class" += "org.apache.spark.deploy.PythonRunner"
-      } else if (args.isR) {
-        val mainFile = new Path(args.primaryResource).getName
-        childArgs += "--primary-r-file" += mainFile
-        childArgs += "--class" += "org.apache.spark.deploy.RRunner"
       } else {
         if (args.primaryResource != SparkLauncher.NO_RESOURCE) {
           childArgs += "--jar" += args.primaryResource
@@ -879,11 +820,7 @@ private[spark] class SparkSubmit extends Logging {
         if (args.isPython) {
           childArgs ++= Array("--primary-py-file", args.primaryResource)
           childArgs ++= Array("--main-class", "org.apache.spark.deploy.PythonRunner")
-        } else if (args.isR) {
-          childArgs ++= Array("--primary-r-file", args.primaryResource)
-          childArgs ++= Array("--main-class", "org.apache.spark.deploy.RRunner")
-        }
-        else {
+        } else {
           childArgs ++= Array("--primary-java-resource", args.primaryResource)
           childArgs ++= Array("--main-class", args.mainClass)
         }
@@ -1039,14 +976,14 @@ private[spark] class SparkSubmit extends Logging {
           // TODO(SPARK-42375): Should point out the user-facing page here instead.
           logInfo("You need to specify Spark Connect jars with --jars or --packages.")
         }
-        throw new SparkUserAppException(CLASS_NOT_FOUND_EXIT_STATUS)
+        throw new SparkUserAppException(SparkExitCode.CLASS_NOT_FOUND)
       case e: NoClassDefFoundError =>
         logError(log"Failed to load ${MDC(LogKeys.CLASS_NAME, childMainClass)}", e)
         if (e.getMessage.contains("org/apache/hadoop/hive")) {
           logInfo("Failed to load hive class.")
           logInfo("You need to build Spark with -Phive and -Phive-thriftserver.")
         }
-        throw new SparkUserAppException(CLASS_NOT_FOUND_EXIT_STATUS)
+        throw new SparkUserAppException(SparkExitCode.CLASS_NOT_FOUND)
     }
 
     val app: SparkApplication = if (classOf[SparkApplication].isAssignableFrom(mainClass)) {
@@ -1065,20 +1002,39 @@ private[spark] class SparkSubmit extends Logging {
         e
     }
 
+    var exitCode: Int = 1
+    var cause: Throwable = null
     try {
       app.start(childArgs.toArray, sparkConf)
+      exitCode = 0
     } catch {
       case t: Throwable =>
-        throw findCause(t)
+        cause = findCause(t)
+        cause match {
+          case e: SparkUserAppException =>
+            exitCode = e.exitCode
+          case _ =>
+        }
+        // Store the diagnostics externally if enabled, but still throw to complete the application.
+        if (sparkConf.getBoolean("spark.kubernetes.driver.annotateExitException", false)) {
+          annotateExitException(args, sparkConf, cause)
+        }
+        throw cause
     } finally {
-      if (args.master.startsWith("k8s") && !isShell(args.primaryResource) &&
+      if (SparkMasterRegex.isK8s(args.master) && !isShell(args.primaryResource) &&
           !isSqlShell(args.mainClass) && !isThriftServer(args.mainClass) &&
           !isConnectServer(args.mainClass)) {
         try {
-          SparkContext.getActive.foreach(_.stop())
+          SparkContext.getActive.foreach(_.stop(exitCode))
         } catch {
           case e: Throwable => logError("Failed to close SparkContext", e)
         }
+      }
+      if (sparkConf.get(SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT)) {
+        logInfo(
+          log"Calling System.exit() with exit code ${MDC(LogKeys.EXIT_CODE, exitCode)} " +
+          log"because ${MDC(LogKeys.CONFIG, SUBMIT_CALL_SYSTEM_EXIT_ON_MAIN_EXIT.key)}=true")
+        exitFn(exitCode, Option(cause))
       }
     }
   }
@@ -1086,6 +1042,24 @@ private[spark] class SparkSubmit extends Logging {
   /** Throw a SparkException with the given error message. */
   private def error(msg: String): Unit = throw new SparkException(msg)
 
+  /**
+   * Store the exit exception using the SparkDiagnosticsSetter.
+   */
+  private def annotateExitException(
+      args: SparkSubmitArguments,
+      sparkConf: SparkConf,
+      throwable: Throwable): Unit = {
+    // Swallow exceptions when storing diagnostics, this shouldn't fail the application.
+    try {
+      if (!isShell(args.primaryResource) && !isSqlShell(args.mainClass)
+          && !isThriftServer(args.mainClass) && !isConnectServer(args.mainClass)) {
+        SparkSubmitUtils.getSparkDiagnosticsSetters(args.master)
+          .foreach(_.setDiagnostics(throwable, sparkConf))
+      }
+    } catch {
+      case e: Throwable => logDebug(s"Failed to set diagnostics: $e")
+    }
+  }
 }
 
 
@@ -1119,12 +1093,12 @@ object SparkSubmit extends CommandLineUtils with Logging {
   // Special primary resource names that represent shells rather than application jars.
   private val SPARK_SHELL = "spark-shell"
   private val PYSPARK_SHELL = "pyspark-shell"
-  private val SPARKR_SHELL = "sparkr-shell"
   private val CONNECT_SHELL = "connect-shell"
-  private val SPARKR_PACKAGE_ARCHIVE = "sparkr.zip"
-  private val R_PACKAGE_ARCHIVE = "rpkg.zip"
-
-  private val CLASS_NOT_FOUND_EXIT_STATUS = 101
+  // The primary resource names of the removed SparkR shell, kept only to reject them:
+  // `sparkr-shell` is what the SparkR package sends, and `sparkr-shell-main` is what the
+  // `bin/sparkR` script of Spark 4.x and earlier sends.
+  private val SPARKR_SHELL = "sparkr-shell"
+  private val SPARKR_SHELL_MAIN = "sparkr-shell-main"
 
   // Following constants are visible for testing.
   private[deploy] val YARN_CLUSTER_SUBMIT_CLASS =
@@ -1175,7 +1149,7 @@ object SparkSubmit extends CommandLineUtils with Logging {
           super.doSubmit(args)
         } catch {
           case e: SparkUserAppException =>
-            exitFn(e.exitCode)
+            exitFn(e.exitCode, Option(e.getCause))
         }
       }
 
@@ -1188,14 +1162,14 @@ object SparkSubmit extends CommandLineUtils with Logging {
    * Return whether the given primary resource represents a user jar.
    */
   private[deploy] def isUserJar(res: String): Boolean = {
-    !isShell(res) && !isPython(res) && !isInternal(res) && !isR(res)
+    !isShell(res) && !isPython(res) && !isInternal(res)
   }
 
   /**
    * Return whether the given primary resource represents a shell.
    */
   private[deploy] def isShell(res: String): Boolean = {
-    (res == SPARK_SHELL || res == PYSPARK_SHELL || res == SPARKR_SHELL || res == CONNECT_SHELL)
+    (res == SPARK_SHELL || res == PYSPARK_SHELL || res == CONNECT_SHELL)
   }
 
   /**
@@ -1227,10 +1201,12 @@ object SparkSubmit extends CommandLineUtils with Logging {
   }
 
   /**
-   * Return whether the given primary resource requires running R.
+   * Return whether the given primary resource is an R application. SparkR was removed in
+   * Apache Spark 5.0.0, so SparkSubmitArguments rejects these.
    */
   private[deploy] def isR(res: String): Boolean = {
-    res != null && (res.endsWith(".R") || res.endsWith(".r")) || res == SPARKR_SHELL
+    res != null && (res.endsWith(".R") || res.endsWith(".r")) ||
+      res == SPARKR_SHELL || res == SPARKR_SHELL_MAIN
   }
 
   private[deploy] def isInternal(res: String): Boolean = {
@@ -1264,6 +1240,23 @@ private[spark] object SparkSubmitUtils {
       case _ => throw new SparkException(s"Spark config without '=': $pair")
     }
   }
+
+  private[deploy] def getSparkDiagnosticsSetters(
+      master: String): Option[SparkDiagnosticsSetter] = {
+    val loader = Utils.getContextOrSparkClassLoader
+    val serviceLoaders =
+      ServiceLoader.load(classOf[SparkDiagnosticsSetter], loader)
+        .asScala
+        .filter(_.supports(master))
+
+    serviceLoaders.size match {
+      case x if x > 1 =>
+        throw new SparkException(s"Multiple($x) external SparkDiagnosticsSetter registered.")
+      case 1 =>
+        Some(serviceLoaders.headOption.get)
+      case _ => None
+    }
+  }
 }
 
 /**
@@ -1285,4 +1278,21 @@ private[spark] trait SparkSubmitOperation {
   def printSubmissionStatus(submissionId: String, conf: SparkConf): Unit
 
   def supports(master: String): Boolean
+}
+
+/**
+ * Provides a hook to set the application failure details in some external system.
+ */
+private[spark] trait SparkDiagnosticsSetter {
+
+  /**
+   * Set the failure details.
+   */
+  def setDiagnostics(throwable: Throwable, conf: SparkConf): Unit
+
+  /**
+   * Whether this implementation of the SparkDiagnosticsSetter supports setting the exit
+   * exception for this application.
+   */
+  def supports(clusterManagerUrl: String): Boolean
 }

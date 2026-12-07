@@ -22,6 +22,7 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.file.Files;
 
 import com.google.common.io.Closeables;
 
@@ -49,12 +50,16 @@ public class TestShuffleDataContext {
   }
 
   public void create() throws IOException {
-    String root = System.getProperty("java.io.tmpdir");
+    create(System.getProperty("java.io.tmpdir"));
+  }
+
+  /** Creates the local dirs below {@code root}. */
+  public void create(String root) throws IOException {
     for (int i = 0; i < localDirs.length; i ++) {
       localDirs[i] = JavaUtils.createDirectory(root, "spark").getAbsolutePath();
 
       for (int p = 0; p < subDirsPerLocalDir; p ++) {
-        new File(localDirs[i], String.format("%02x", p)).mkdirs();
+        Files.createDirectories(new File(localDirs[i], String.format("%02x", p)).toPath());
       }
     }
   }

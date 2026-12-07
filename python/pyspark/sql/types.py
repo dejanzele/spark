@@ -15,23 +15,24 @@
 # limitations under the License.
 #
 
-import os
-import sys
-import decimal
-import time
-import math
-import datetime
-import calendar
-import json
-import re
 import base64
-from array import array
+import calendar
 import ctypes
+import datetime
+import decimal
+import json
+import math
+import operator
+import os
+import re
+import sys
+import time
+from array import array
 from collections.abc import Iterable
+from enum import Enum
 from functools import reduce
 from typing import (
-    cast,
-    overload,
+    TYPE_CHECKING,
     Any,
     Callable,
     ClassVar,
@@ -39,34 +40,43 @@ from typing import (
     Iterator,
     List,
     Optional,
-    Union,
+    Set,
     Tuple,
     Type,
     TypeVar,
-    TYPE_CHECKING,
+    Union,
+    cast,
+    overload,
 )
 
-from pyspark.util import is_remote_only, JVM_INT_MAX
-from pyspark.serializers import CloudPickleSerializer
-from pyspark.sql.utils import (
-    get_active_spark_context,
-    escape_meta_characters,
-    StringConcat,
-)
-from pyspark.sql.variant_utils import VariantUtils
 from pyspark.errors import (
+    PySparkAttributeError,
+    PySparkIndexError,
+    PySparkKeyError,
     PySparkNotImplementedError,
+    PySparkRuntimeError,
     PySparkTypeError,
     PySparkValueError,
-    PySparkIndexError,
-    PySparkRuntimeError,
-    PySparkAttributeError,
-    PySparkKeyError,
 )
+from pyspark.serializers import CloudPickleSerializer
+from pyspark.sql.geo_utils import (
+    CartesianSpatialReferenceSystemMapper as _CartesianSRSMapper,
+)
+from pyspark.sql.geo_utils import (
+    GeographicSpatialReferenceSystemMapper as _GeographicSRSMapper,
+)
+from pyspark.sql.utils import (
+    IllegalArgumentException,
+    StringConcat,
+    escape_meta_characters,
+    get_active_spark_context,
+)
+from pyspark.sql.variant_utils import VariantUtils
+from pyspark.util import JVM_INT_MAX, is_remote_only
 
 if TYPE_CHECKING:
     import numpy as np
-    from py4j.java_gateway import GatewayClient, JavaGateway, JavaClass
+    from py4j.java_gateway import GatewayClient, JavaClass, JavaGateway
 
 T = TypeVar("T")
 U = TypeVar("U")
@@ -80,10 +90,15 @@ __all__ = [
     "BinaryType",
     "BooleanType",
     "DateType",
+    "TimeType",
     "TimestampType",
     "TimestampNTZType",
+    "TimestampNTZNanosType",
+    "TimestampLTZNanosType",
     "DecimalType",
     "DoubleType",
+    "Geography",
+    "Geometry",
     "FloatType",
     "ByteType",
     "IntegerType",
@@ -99,6 +114,10 @@ __all__ = [
     "StructType",
     "VariantType",
     "VariantVal",
+    "GeographyType",
+    "GeometryType",
+    "FileType",
+    "FileTypeMode",
 ]
 
 
@@ -215,6 +234,9 @@ class DataType:
                 VarcharType,
                 DayTimeIntervalType,
                 YearMonthIntervalType,
+                TimeType,
+                AnyTimestampNanoType,
+                FileType,
             ),
         ):
             return dataType.simpleString()
@@ -231,9 +253,7 @@ class DataTypeSingleton(type):
 
     def __call__(cls: Type[T]) -> T:
         if cls not in cls._instances:  # type: ignore[attr-defined]
-            cls._instances[cls] = super(  # type: ignore[misc, attr-defined]
-                DataTypeSingleton, cls
-            ).__call__()
+            cls._instances[cls] = super().__call__()  # type: ignore[misc, attr-defined]
         return cls._instances[cls]  # type: ignore[attr-defined]
 
 
@@ -296,11 +316,8 @@ class StringType(AtomicType):
 
         return f"string collate {self.collation}"
 
-    # For backwards compatibility and compatibility with other readers all string types
-    # are serialized in json as regular strings and the collation info is written to
-    # struct field metadata
     def jsonValue(self) -> str:
-        return "string"
+        return self.simpleString()
 
     def __repr__(self) -> str:
         return (
@@ -312,47 +329,84 @@ class StringType(AtomicType):
 
 
 class CharType(AtomicType):
-    """Char data type
+    """Char data type.
+
+    A standalone collated ``CharType`` writes its collation inline in JSON. An older Python
+    reader may accept only the ``char(n)`` prefix and silently drop the collation; a current reader
+    is required to preserve it. Within a ``StructField``, schema JSON stores the collation in field
+    metadata and emits an uncollated ``char(n)`` type so older readers can still read it.
 
     Parameters
     ----------
     length : int
         the length limitation.
+    collation : str, optional
+        name of the collation. Defaults to ``None``, which is distinct from explicitly specifying
+        ``UTF8_BINARY``.
     """
 
-    def __init__(self, length: int):
+    def __init__(self, length: int, collation: Optional[str] = None):
         self.length = length
+        self.collation = collation
 
     def simpleString(self) -> str:
-        return "char(%d)" % (self.length)
+        if self.collation is None:
+            return "char(%d)" % (self.length)
+
+        return "char(%d) collate %s" % (self.length, self.collation)
 
     def jsonValue(self) -> str:
-        return "char(%d)" % (self.length)
+        return self.simpleString()
 
     def __repr__(self) -> str:
-        return "CharType(%d)" % (self.length)
+        if self.collation is None:
+            return "CharType(%d)" % (self.length)
+
+        return "CharType(%d, '%s')" % (self.length, self.collation)
+
+    def isUTF8BinaryCollation(self) -> bool:
+        return self.collation is None or self.collation == "UTF8_BINARY"
 
 
 class VarcharType(AtomicType):
-    """Varchar data type
+    """Varchar data type.
+
+    A standalone collated ``VarcharType`` writes its collation inline in JSON. An older Python
+    reader may accept only the ``varchar(n)`` prefix and silently drop the collation; a current
+    reader is required to preserve it. Within a ``StructField``, schema JSON stores the collation
+    in field metadata and emits an uncollated ``varchar(n)`` type so older readers can still
+    read it.
 
     Parameters
     ----------
     length : int
         the length limitation.
+    collation : str, optional
+        name of the collation. Defaults to ``None``, which is distinct from explicitly specifying
+        ``UTF8_BINARY``.
     """
 
-    def __init__(self, length: int):
+    def __init__(self, length: int, collation: Optional[str] = None):
         self.length = length
+        self.collation = collation
 
     def simpleString(self) -> str:
-        return "varchar(%d)" % (self.length)
+        if self.collation is None:
+            return "varchar(%d)" % (self.length)
+
+        return "varchar(%d) collate %s" % (self.length, self.collation)
 
     def jsonValue(self) -> str:
-        return "varchar(%d)" % (self.length)
+        return self.simpleString()
 
     def __repr__(self) -> str:
-        return "VarcharType(%d)" % (self.length)
+        if self.collation is None:
+            return "VarcharType(%d)" % (self.length)
+
+        return "VarcharType(%d, '%s')" % (self.length, self.collation)
+
+    def isUTF8BinaryCollation(self) -> bool:
+        return self.collation is None or self.collation == "UTF8_BINARY"
 
 
 class BinaryType(AtomicType, metaclass=DataTypeSingleton):
@@ -367,7 +421,11 @@ class BooleanType(AtomicType, metaclass=DataTypeSingleton):
     pass
 
 
-class DateType(AtomicType, metaclass=DataTypeSingleton):
+class DatetimeType(AtomicType):
+    """Super class of all datetime data type."""
+
+
+class DateType(DatetimeType, metaclass=DataTypeSingleton):
     """Date (datetime.date) data type."""
 
     EPOCH_ORDINAL = datetime.datetime(1970, 1, 1).toordinal()
@@ -384,7 +442,53 @@ class DateType(AtomicType, metaclass=DataTypeSingleton):
             return datetime.date.fromordinal(v + self.EPOCH_ORDINAL)
 
 
-class TimestampType(AtomicType, metaclass=DataTypeSingleton):
+class AnyTimeType(DatetimeType):
+    """A TIME type of any valid precision."""
+
+    pass
+
+
+class TimeType(AnyTimeType):
+    """
+    Time (datetime.time) data type.
+
+    .. versionadded:: 4.1.0
+    """
+
+    def __init__(self, precision: int = 6):
+        self.precision = precision
+
+    def needConversion(self) -> bool:
+        return True
+
+    def toInternal(self, t: datetime.time) -> int:
+        if t is not None:
+            return (
+                t.hour * 3_600_000_000_000
+                + t.minute * 60_000_000_000
+                + t.second * 1_000_000_000
+                + t.microsecond * 1_000
+            )
+
+    def fromInternal(self, nano: int) -> datetime.time:
+        if nano is not None:
+            hours, remainder = divmod(nano, 3_600_000_000_000)
+            minutes, remainder = divmod(remainder, 60_000_000_000)
+            seconds, remainder = divmod(remainder, 1_000_000_000)
+            microseconds = remainder // 1_000
+            return datetime.time(hours, minutes, seconds, microseconds)
+
+    def simpleString(self) -> str:
+        return "time(%d)" % (self.precision)
+
+    def jsonValue(self) -> str:
+        return "time(%d)" % (self.precision)
+
+    def __repr__(self) -> str:
+        return "TimeType(%d)" % (self.precision)
+
+
+class TimestampType(DatetimeType, metaclass=DataTypeSingleton):
     """Timestamp (datetime.datetime) data type."""
 
     def needConversion(self) -> bool:
@@ -403,7 +507,7 @@ class TimestampType(AtomicType, metaclass=DataTypeSingleton):
             return datetime.datetime.fromtimestamp(ts // 1000000).replace(microsecond=ts % 1000000)
 
 
-class TimestampNTZType(AtomicType, metaclass=DataTypeSingleton):
+class TimestampNTZType(DatetimeType, metaclass=DataTypeSingleton):
     """Timestamp (datetime.datetime) data type without timezone information."""
 
     def needConversion(self) -> bool:
@@ -424,6 +528,156 @@ class TimestampNTZType(AtomicType, metaclass=DataTypeSingleton):
             return datetime.datetime.fromtimestamp(ts // 1000000, datetime.timezone.utc).replace(
                 microsecond=ts % 1000000, tzinfo=None
             )
+
+
+class AnyTimestampNanoType(DatetimeType):
+    """
+    Super class of the nanosecond-capable timestamp data types
+    :class:`TimestampNTZNanosType` and :class:`TimestampLTZNanosType`.
+
+    .. versionadded:: 4.4.0
+    """
+
+    MIN_PRECISION: int = 7
+    MAX_PRECISION: int = 9
+    DEFAULT_PRECISION: int = 9
+    # Precision of the standard microsecond timestamp types, which the parameterized DDL / JSON
+    # type names also accept (``timestamp_ntz(6)`` / ``timestamp_ltz(6)``).
+    MICROS_PRECISION: int = 6
+
+    # Set by each subclass to the SQL type name used in the DDL / JSON representation, e.g.
+    # "timestamp_ntz". Also used, upper-cased, in the invalid-precision error message.
+    _sqlTypeName: str = ""
+
+    def __init__(self, precision: int = DEFAULT_PRECISION):
+        # Reject non-integer precision (e.g. 7.5 or float("nan")), which would otherwise slip
+        # through the range comparison below. operator.index accepts any integer-like value
+        # (including a NumPy integer) and rejects the rest with a TypeError.
+        try:
+            precision = operator.index(precision)
+        except TypeError:
+            raise PySparkValueError(
+                errorClass="INVALID_TIMESTAMP_PRECISION",
+                messageParameters={
+                    "precision": repr(precision),
+                    "type": self._sqlTypeName.upper(),
+                },
+            )
+        if precision < self.MIN_PRECISION or precision > self.MAX_PRECISION:
+            raise PySparkValueError(
+                errorClass="INVALID_TIMESTAMP_PRECISION",
+                messageParameters={
+                    "precision": str(precision),
+                    "type": self._sqlTypeName.upper(),
+                },
+            )
+        self.precision = precision
+
+    def needConversion(self) -> bool:
+        return True
+
+    def simpleString(self) -> str:
+        return "%s(%d)" % (self._sqlTypeName, self.precision)
+
+    def jsonValue(self) -> str:
+        return "%s(%d)" % (self._sqlTypeName, self.precision)
+
+    def __repr__(self) -> str:
+        return "%s(%d)" % (type(self).__name__, self.precision)
+
+    def typeName(self) -> str:  # type: ignore[override]
+        # Instance-level override of the DataType.typeName classmethod, whose default would derive
+        # "timestampntznanos" from the class name. Return simpleString() so the public type name
+        # carries the precision and matches the JVM (e.g. timestamp_ntz(9)), so callers such as
+        # df.schema["ts"].dataType.typeName() and assertSchemaEqual see a sensible name.
+        return self.simpleString()
+
+
+class TimestampNTZNanosType(AnyTimestampNanoType):
+    """Timestamp (datetime.datetime) data type without timezone information, with
+    nanosecond-capable fractional-second precision (7 to 9 digits).
+
+    Parameters
+    ----------
+    precision : int, optional
+        Number of digits of fractional seconds, one of 7, 8 or 9 (default: 9).
+
+    Notes
+    -----
+    These types are behind the ``spark.sql.timestampNanosTypes.enabled`` preview flag (disabled
+    by default); using them while it is off raises an error.
+
+    ``datetime.datetime`` is microsecond-resolution, so values crossing the Python boundary as
+    ``datetime.datetime`` -- :meth:`DataFrame.collect`, :meth:`DataFrame.toLocalIterator`, and
+    classic (``useArrow=False``) Python UDF arguments -- are truncated to microseconds, as are
+    ``datetime.datetime`` values supplied to :meth:`SparkSession.createDataFrame` from Python
+    lists/rows. Arrow-optimized Python UDFs (``useArrow=True``) instead carry the value on the
+    Arrow path described below. The value stored by Spark keeps full precision; only this Python
+    boundary is microsecond-resolution. A ``map`` with keys of this type that differ only below a
+    microsecond would collapse to one entry, so that conversion raises rather than silently
+    dropping an entry.
+
+    Arrow-based conversion -- :meth:`DataFrame.toPandas` and
+    :meth:`SparkSession.createDataFrame` from a pandas ``DataFrame`` with Arrow enabled
+    (``spark.sql.execution.arrow.pyspark.enabled``), including the Spark Connect data path --
+    carries the value as an Arrow ``timestamp[ns]`` and preserves full nanosecond precision
+    (pandas ``datetime64[ns]``); input with more digits than the declared precision is floored to
+    it. Because that Arrow encoding counts nanoseconds since the epoch in
+    a 64-bit integer, values outside the ``datetime64[ns]`` range (roughly the years 1677 to 2262)
+    cannot be carried on this path. With Arrow disabled, :meth:`DataFrame.toPandas` falls back to
+    :meth:`DataFrame.collect` and, like it, truncates to microseconds.
+
+    .. versionadded:: 4.4.0
+    """
+
+    _sqlTypeName = "timestamp_ntz"
+
+    def toInternal(self, dt: datetime.datetime) -> int:
+        # Mirrors TimestampNTZType.toInternal: the value is on the UTC grid and carries no zone.
+        if dt is not None:
+            seconds = calendar.timegm(dt.timetuple())
+            return int(seconds) * 1000000 + dt.microsecond
+
+    def fromInternal(self, ts: int) -> datetime.datetime:
+        if ts is not None:
+            # using int to avoid precision loss in float
+            return datetime.datetime.fromtimestamp(ts // 1000000, datetime.timezone.utc).replace(
+                microsecond=ts % 1000000, tzinfo=None
+            )
+
+
+class TimestampLTZNanosType(AnyTimestampNanoType):
+    """Timestamp (datetime.datetime) data type with local timezone semantics, with
+    nanosecond-capable fractional-second precision (7 to 9 digits).
+
+    Parameters
+    ----------
+    precision : int, optional
+        Number of digits of fractional seconds, one of 7, 8 or 9 (default: 9).
+
+    Notes
+    -----
+    Carries the same microsecond-only Python boundary as :class:`TimestampNTZNanosType`; see the
+    notes there.
+
+    .. versionadded:: 4.4.0
+    """
+
+    _sqlTypeName = "timestamp_ltz"
+
+    def toInternal(self, dt: datetime.datetime) -> int:
+        # Mirrors TimestampType.toInternal: an aware value is converted through UTC, a naive one
+        # is interpreted in the local time zone.
+        if dt is not None:
+            seconds = (
+                calendar.timegm(dt.utctimetuple()) if dt.tzinfo else time.mktime(dt.timetuple())
+            )
+            return int(seconds) * 1000000 + dt.microsecond
+
+    def fromInternal(self, ts: int) -> datetime.datetime:
+        if ts is not None:
+            # using int to avoid precision loss in float
+            return datetime.datetime.fromtimestamp(ts // 1000000).replace(microsecond=ts % 1000000)
 
 
 class DecimalType(FractionalType):
@@ -471,6 +725,234 @@ class FloatType(FractionalType, metaclass=DataTypeSingleton):
     """Float data type, representing single precision floats."""
 
     pass
+
+
+class SpatialType(AtomicType):
+    """Super class of all spatial data types: GeographyType and GeometryType."""
+
+    # Mixed SRID value and the corresponding CRS for geospatial types (Geometry and Geography).
+    # These values represent a geospatial type that can hold different SRID values per row.
+    MIXED_SRID = -1
+    MIXED_CRS = "SRID:ANY"
+
+
+class GeographyType(SpatialType):
+    """
+    The data type representing GEOGRAPHY values which are spatial objects, as defined in the Open
+    Geospatial Consortium (OGC) Simple Feature Access specification
+    (https://portal.ogc.org/files/?artifact_id=25355), with a geographic coordinate system.
+
+    .. versionadded:: 4.1.0
+    """
+
+    # The default coordinate reference system (CRS) value and the default edge interpolation
+    # algorithm used for geographies, as specified by the Parquet, Delta, and Iceberg
+    # specifications. If CRS or algorithm values are omitted, they should default to these.
+    DEFAULT_CRS = "OGC:CRS84"
+    DEFAULT_ALG = "SPHERICAL"
+    DEFAULT_SRID = 4326
+
+    def __init__(self, srid: int | str):
+        # Special string value "ANY" is used to represent the mixed SRID GEOGRAPHY type.
+        if srid == "ANY":
+            self.srid = GeographyType.MIXED_SRID
+            self._crs = GeographyType.MIXED_CRS
+        # Otherwise, the parameterized GEOGRAPHY type requires a valid integer SRID value.
+        elif not isinstance(srid, int) or (crs := _GeographicSRSMapper.get_string_id(srid)) is None:
+            raise IllegalArgumentException(
+                errorClass="ST_INVALID_SRID_VALUE",
+                messageParameters={
+                    "srid": str(srid),
+                },
+            )
+        else:
+            self.srid = srid
+            self._crs = crs
+        self._alg = GeographyType.DEFAULT_ALG
+
+    @classmethod
+    def _from_crs(cls, crs: str, alg: str) -> "GeographyType":
+        # Algorithm value must be validated, although only SPHERICAL is supported currently.
+        if alg != cls.DEFAULT_ALG:
+            raise IllegalArgumentException(
+                errorClass="ST_INVALID_ALGORITHM_VALUE",
+                messageParameters={
+                    "alg": str(alg),
+                },
+            )
+        # Special CRS value "SRID:ANY" is used to represent the mixed SRID GEOGRAPHY type.
+        # Note: unlike the actual CRS values, the special "SRID:ANY" value is case-insensitive.
+        if crs.lower() == cls.MIXED_CRS.lower():
+            return GeographyType("ANY")
+        # Otherwise, JSON parsing for the GEOGRAPHY type requires a valid CRS value.
+        srid = _GeographicSRSMapper.get_srid(crs)
+        if srid is None:
+            raise IllegalArgumentException(
+                errorClass="ST_INVALID_CRS_VALUE",
+                messageParameters={
+                    "crs": str(crs),
+                },
+            )
+        geography = GeographyType(srid)
+        geography._crs = crs
+        geography._alg = alg
+        return geography
+
+    # Equality of GEOGRAPHY types depends on the SRID and the algorithm only, as on the JVM side:
+    # the type parsed from "EPSG:4326" and the type constructed from SRID 4326 are the same type,
+    # although each keeps the CRS spelling it was created with for its JSON representation.
+
+    def __eq__(self, other: Any) -> bool:
+        return (
+            isinstance(other, self.__class__)
+            and self.srid == other.srid
+            and self._alg == other._alg
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.__class__.__name__, self.srid, self._alg))
+
+    def simpleString(self) -> str:
+        if self.srid == GeographyType.MIXED_SRID:
+            # The mixed SRID type is displayed with a special string value "ANY".
+            return "geography(any)"
+        else:
+            # The fixed SRID type is displayed with the appropriate SRID value.
+            return f"geography({self.srid})"
+
+    def __repr__(self) -> str:
+        if self.srid == GeographyType.MIXED_SRID:
+            # The mixed SRID type is displayed with a special string value "ANY".
+            return "GeographyType(ANY)"
+        else:
+            # The fixed SRID type is displayed with the appropriate SRID value.
+            return f"GeographyType({self.srid})"
+
+    def jsonValue(self) -> Union[str, Dict[str, Any]]:
+        # The JSON representation always uses the CRS and algorithm value.
+        return f"geography({self._crs}, {self._alg})"
+
+    def needConversion(self) -> bool:
+        return True
+
+    def fromInternal(self, obj: Dict) -> Optional["Geography"]:
+        if obj is None or not all(key in obj for key in ["srid", "bytes"]):
+            return None
+        return Geography(obj["bytes"], obj["srid"])
+
+    def toInternal(self, geography: Any) -> Any:
+        if geography is None:
+            return None
+        assert isinstance(geography, Geography)
+        return {"srid": geography.srid, "wkb": geography.wkb}
+
+
+class GeometryType(SpatialType):
+    """
+    The data type representing GEOMETRY values which are spatial objects, as defined in the Open
+    Geospatial Consortium (OGC) Simple Feature Access specification
+    (https://portal.ogc.org/files/?artifact_id=25355), with a Cartesian coordinate system.
+
+    Parameters
+    ----------
+    srid : int or str
+        The Spatial Reference System Identifier (SRID) value for the GEOMETRY.
+
+    .. versionadded:: 4.1.0
+    """
+
+    # The default coordinate reference system (CRS) value used for geometries, as specified by the
+    # Parquet, Delta, and Iceberg specifications. If CRS is omitted, it should default to this.
+    DEFAULT_CRS = "OGC:CRS84"
+    DEFAULT_SRID = 4326
+
+    """ The constructor for the GEOMETRY type can accept either a single valid geometric integer
+    SRID value, or a special string value "ANY" used to represent a mixed SRID GEOMETRY type."""
+
+    def __init__(self, srid: int | str):
+        # Special string value "ANY" is used to represent the mixed SRID GEOMETRY type.
+        if srid == "ANY":
+            self.srid = GeometryType.MIXED_SRID
+            self._crs = GeometryType.MIXED_CRS
+        # Otherwise, the parameterized GEOMETRY type requires a valid integer SRID value.
+        elif not isinstance(srid, int) or (crs := _CartesianSRSMapper.get_string_id(srid)) is None:
+            raise IllegalArgumentException(
+                errorClass="ST_INVALID_SRID_VALUE",
+                messageParameters={
+                    "srid": str(srid),
+                },
+            )
+        # If the SRID is valid, initialize the GEOMETRY type with the corresponding CRS value.
+        else:
+            self.srid = srid
+            self._crs = crs
+
+    """ JSON parsing logic for the GEOMETRY type relies on the CRS value, instead of the SRID.
+    The method can accept either a single valid geometric string CRS value, or a special case
+    insensitive string value "SRID:ANY" used to represent a mixed SRID GEOMETRY type."""
+
+    @classmethod
+    def _from_crs(cls, crs: str) -> "GeometryType":
+        # Special CRS value "SRID:ANY" is used to represent the mixed SRID GEOMETRY type.
+        # Note: unlike the actual CRS values, the special "SRID:ANY" value is case-insensitive.
+        if crs.lower() == cls.MIXED_CRS.lower():
+            return GeometryType("ANY")
+        # Otherwise, JSON parsing for the GEOMETRY type requires a valid CRS value.
+        srid = _CartesianSRSMapper.get_srid(crs)
+        if srid is None:
+            raise IllegalArgumentException(
+                errorClass="ST_INVALID_CRS_VALUE",
+                messageParameters={
+                    "crs": str(crs),
+                },
+            )
+        geometry = GeometryType(srid)
+        geometry._crs = crs
+        return geometry
+
+    # Equality of GEOMETRY types depends on the SRID only, as on the JVM side: the type parsed
+    # from "EPSG:4326" and the type constructed from SRID 4326 are the same type, although each
+    # keeps the CRS spelling it was created with for its JSON representation.
+
+    def __eq__(self, other: Any) -> bool:
+        return isinstance(other, self.__class__) and self.srid == other.srid
+
+    def __hash__(self) -> int:
+        return hash((self.__class__.__name__, self.srid))
+
+    def simpleString(self) -> str:
+        if self.srid == GeometryType.MIXED_SRID:
+            # The mixed SRID type is displayed with a special string value "ANY".
+            return "geometry(any)"
+        else:
+            # The fixed SRID type is displayed with the appropriate SRID value.
+            return f"geometry({self.srid})"
+
+    def __repr__(self) -> str:
+        if self.srid == GeometryType.MIXED_SRID:
+            # The mixed SRID type is displayed with a special string value "ANY".
+            return "GeometryType(ANY)"
+        else:
+            # The fixed SRID type is displayed with the appropriate SRID value.
+            return f"GeometryType({self.srid})"
+
+    def jsonValue(self) -> Union[str, Dict[str, Any]]:
+        # The JSON representation always uses the CRS value.
+        return f"geometry({self._crs})"
+
+    def needConversion(self) -> bool:
+        return True
+
+    def fromInternal(self, obj: Dict) -> Optional["Geometry"]:
+        if obj is None or not all(key in obj for key in ["srid", "bytes"]):
+            return None
+        return Geometry(obj["bytes"], obj["srid"])
+
+    def toInternal(self, geometry: Any) -> Any:
+        if geometry is None:
+            return None
+        assert isinstance(geometry, Geometry)
+        return {"srid": geometry.srid, "wkb": geometry.wkb}
 
 
 class ByteType(IntegralType):
@@ -760,11 +1242,17 @@ class ArrayType(DataType):
         json: Dict[str, Any],
         fieldPath: str = "",
         collationsMap: Optional[Dict[str, str]] = None,
+        charVarcharCollationsMap: Optional[Dict[str, str]] = None,
+        remainingCharVarcharPaths: Optional[Set[str]] = None,
+        inStructField: bool = False,
     ) -> "ArrayType":
         elementType = _parse_datatype_json_value(
             json["elementType"],
-            "element" if fieldPath == "" else fieldPath + ".element",
+            _append_field_to_path(fieldPath, "element"),
             collationsMap,
+            charVarcharCollationsMap,
+            remainingCharVarcharPaths,
+            inStructField,
         )
         return ArrayType(elementType, json["containsNull"])
 
@@ -902,12 +1390,25 @@ class MapType(DataType):
         json: Dict[str, Any],
         fieldPath: str = "",
         collationsMap: Optional[Dict[str, str]] = None,
+        charVarcharCollationsMap: Optional[Dict[str, str]] = None,
+        remainingCharVarcharPaths: Optional[Set[str]] = None,
+        inStructField: bool = False,
     ) -> "MapType":
         keyType = _parse_datatype_json_value(
-            json["keyType"], "key" if fieldPath == "" else fieldPath + ".key", collationsMap
+            json["keyType"],
+            _append_field_to_path(fieldPath, "key"),
+            collationsMap,
+            charVarcharCollationsMap,
+            remainingCharVarcharPaths,
+            inStructField,
         )
         valueType = _parse_datatype_json_value(
-            json["valueType"], "value" if fieldPath == "" else fieldPath + ".value", collationsMap
+            json["valueType"],
+            _append_field_to_path(fieldPath, "value"),
+            collationsMap,
+            charVarcharCollationsMap,
+            remainingCharVarcharPaths,
+            inStructField,
         )
         return MapType(
             keyType,
@@ -1001,72 +1502,164 @@ class StructField(DataType):
         return "StructField('%s', %s, %s)" % (self.name, self.dataType, str(self.nullable))
 
     def jsonValue(self) -> Dict[str, Any]:
-        collationMetadata = self.getCollationMetadata()
-        metadata = (
-            self.metadata
-            if not collationMetadata
-            else {**self.metadata, _COLLATIONS_METADATA_KEY: collationMetadata}
-        )
+        if _CHAR_VARCHAR_COLLATIONS_METADATA_KEY in self.metadata:
+            raise PySparkTypeError(
+                errorClass="INVALID_CHAR_VARCHAR_COLLATION_METADATA.RESERVED_METADATA_KEY",
+                messageParameters={"metadataKey": _CHAR_VARCHAR_COLLATIONS_METADATA_KEY},
+            )
+        string_metadata = self.getCollationMetadata()
+        char_varchar_metadata = self.getCharVarcharCollationMetadata()
+        metadata = dict(self.metadata)
+        if string_metadata:
+            metadata[_COLLATIONS_METADATA_KEY] = string_metadata
+        if char_varchar_metadata:
+            metadata[_CHAR_VARCHAR_COLLATIONS_METADATA_KEY] = char_varchar_metadata
 
         return {
             "name": self.name,
-            "type": self.dataType.jsonValue(),
+            "type": self._dataTypeJsonValue(string_metadata, char_varchar_metadata),
             "nullable": self.nullable,
             "metadata": metadata,
         }
 
+    def _dataTypeJsonValue(
+        self,
+        string_metadata: Dict[str, str],
+        char_varchar_metadata: Dict[str, str],
+    ) -> Union[str, Dict[str, Any]]:
+        # An external file in a field is the plain "file", the form of a schema written without a
+        # mode. Only the field's own type and its array and map types are visited, as in
+        # `removeCollations`, since a nested struct writes its own fields.
+        def hasExternalFile(dt: DataType) -> bool:
+            if isinstance(dt, ArrayType):
+                return hasExternalFile(dt.elementType)
+            elif isinstance(dt, MapType):
+                return hasExternalFile(dt.keyType) or hasExternalFile(dt.valueType)
+            else:
+                return isinstance(dt, FileType) and dt.mode == FileTypeMode.EXTERNAL
+
+        if not string_metadata and not char_varchar_metadata:
+            if not hasExternalFile(self.dataType):
+                return self.dataType.jsonValue()
+
+        def removeCollations(dt: DataType) -> DataType:
+            # Only recurse into map and array types as any child struct type
+            # will have already been processed.
+            if isinstance(dt, ArrayType):
+                return ArrayType(removeCollations(dt.elementType), dt.containsNull)
+            elif isinstance(dt, MapType):
+                return MapType(
+                    removeCollations(dt.keyType),
+                    removeCollations(dt.valueType),
+                    dt.valueContainsNull,
+                )
+            elif isinstance(dt, VarcharType):
+                return VarcharType(dt.length)
+            elif isinstance(dt, CharType):
+                return CharType(dt.length)
+            elif isinstance(dt, StringType):
+                return StringType()
+            else:
+                return dt
+
+        def fileTypeJson(dt: DataType) -> Union[str, Dict[str, Any]]:
+            if isinstance(dt, ArrayType):
+                return {
+                    "type": dt.typeName(),
+                    "elementType": fileTypeJson(dt.elementType),
+                    "containsNull": dt.containsNull,
+                }
+            elif isinstance(dt, MapType):
+                return {
+                    "type": dt.typeName(),
+                    "keyType": fileTypeJson(dt.keyType),
+                    "valueType": fileTypeJson(dt.valueType),
+                    "valueContainsNull": dt.valueContainsNull,
+                }
+            elif isinstance(dt, FileType) and dt.mode == FileTypeMode.EXTERNAL:
+                return "file"
+            else:
+                return dt.jsonValue()
+
+        # As we want to be backwards compatible we should remove all collations information from the
+        # json and only keep that information in the metadata.
+        dataType = (
+            removeCollations(self.dataType)
+            if string_metadata or char_varchar_metadata
+            else self.dataType
+        )
+        if not hasExternalFile(dataType):
+            return dataType.jsonValue()
+        return fileTypeJson(dataType)
+
     @classmethod
     def fromJson(cls, json: Dict[str, Any]) -> "StructField":
         metadata = json.get("metadata")
-        collationsMap = {}
-        if metadata and _COLLATIONS_METADATA_KEY in metadata:
-            collationsMap = metadata[_COLLATIONS_METADATA_KEY]
-            for key, value in collationsMap.items():
-                nameParts = value.split(".")
-                assert len(nameParts) == 2
-                provider, name = nameParts[0], nameParts[1]
-                _assert_valid_collation_provider(provider)
-                collationsMap[key] = name
-
+        collationsMap = _parse_collation_metadata_map(metadata, _COLLATIONS_METADATA_KEY)
+        charVarcharCollationsMap = _parse_collation_metadata_map(
+            metadata, _CHAR_VARCHAR_COLLATIONS_METADATA_KEY
+        )
+        if metadata:
             metadata = {
-                key: value for key, value in metadata.items() if key != _COLLATIONS_METADATA_KEY
+                key: value
+                for key, value in metadata.items()
+                if key not in (_COLLATIONS_METADATA_KEY, _CHAR_VARCHAR_COLLATIONS_METADATA_KEY)
             }
+
+        remaining: Set[str] = set(charVarcharCollationsMap)
+        parsed_type = _parse_datatype_json_value(
+            json["type"],
+            json["name"],
+            collationsMap,
+            charVarcharCollationsMap,
+            remaining,
+            inStructField=True,
+        )
+        if remaining:
+            raise PySparkTypeError(
+                errorClass="INVALID_CHAR_VARCHAR_COLLATION_METADATA.UNRECOGNIZED_PATH",
+                messageParameters={"fieldPath": min(remaining)},
+            )
 
         return StructField(
             json["name"],
-            _parse_datatype_json_value(json["type"], json["name"], collationsMap),
+            parsed_type,
             json.get("nullable", True),
             metadata,
         )
 
     def getCollationsMap(self, metadata: Dict[str, Any]) -> Dict[str, str]:
-        if not metadata or _COLLATIONS_METADATA_KEY not in metadata:
-            return {}
+        """Return STRING-only collations from ``__COLLATIONS`` in field metadata.
 
-        collationMetadata: Dict[str, str] = metadata[_COLLATIONS_METADATA_KEY]
-        collationsMap: Dict[str, str] = {}
+        CHAR/VARCHAR collations are stored separately and are not returned here.
+        Use :meth:`getCharVarcharCollationsMap` for ``__CHAR_VARCHAR_COLLATIONS``.
+        """
+        return _parse_collation_metadata_map(metadata, _COLLATIONS_METADATA_KEY)
 
-        for key, value in collationMetadata.items():
-            nameParts = value.split(".")
-            assert len(nameParts) == 2
-            provider, name = nameParts[0], nameParts[1]
-            _assert_valid_collation_provider(provider)
-            collationsMap[key] = name
-
-        return collationsMap
+    def getCharVarcharCollationsMap(self, metadata: Dict[str, Any]) -> Dict[str, str]:
+        """Return CHAR/VARCHAR collations from ``__CHAR_VARCHAR_COLLATIONS`` metadata."""
+        return _parse_collation_metadata_map(metadata, _CHAR_VARCHAR_COLLATIONS_METADATA_KEY)
 
     def getCollationMetadata(self) -> Dict[str, str]:
+        """Return field paths and collations for plain STRING types."""
+        return self._getCollationMetadata(self._isCollatedPlainString)
+
+    def getCharVarcharCollationMetadata(self) -> Dict[str, str]:
+        """Return field paths and collations for CHAR/VARCHAR types."""
+        return self._getCollationMetadata(self._isCollatedCharVarchar)
+
+    def _getCollationMetadata(self, include: Callable[[DataType], bool]) -> Dict[str, str]:
         def visitRecursively(dt: DataType, fieldPath: str) -> None:
             if isinstance(dt, ArrayType):
-                processDataType(dt.elementType, fieldPath + ".element")
+                processDataType(dt.elementType, _append_field_to_path(fieldPath, "element"))
             elif isinstance(dt, MapType):
-                processDataType(dt.keyType, fieldPath + ".key")
-                processDataType(dt.valueType, fieldPath + ".value")
-            elif isinstance(dt, StringType) and self._isCollatedString(dt):
+                processDataType(dt.keyType, _append_field_to_path(fieldPath, "key"))
+                processDataType(dt.valueType, _append_field_to_path(fieldPath, "value"))
+            elif include(dt):
                 collationMetadata[fieldPath] = self.schemaCollationValue(dt)
 
         def processDataType(dt: DataType, fieldPath: str) -> None:
-            if self._isCollatedString(dt):
+            if include(dt):
                 collationMetadata[fieldPath] = self.schemaCollationValue(dt)
             else:
                 visitRecursively(dt, fieldPath)
@@ -1075,11 +1668,15 @@ class StructField(DataType):
         visitRecursively(self.dataType, self.name)
         return collationMetadata
 
-    def _isCollatedString(self, dt: DataType) -> bool:
+    def _isCollatedCharVarchar(self, dt: DataType) -> bool:
+        return isinstance(dt, (CharType, VarcharType)) and dt.collation is not None
+
+    def _isCollatedPlainString(self, dt: DataType) -> bool:
         return isinstance(dt, StringType) and not dt.isUTF8BinaryCollation()
 
     def schemaCollationValue(self, dt: DataType) -> str:
-        assert isinstance(dt, StringType)
+        assert isinstance(dt, (StringType, CharType, VarcharType))
+        assert dt.collation is not None
         collationName = dt.collation
         provider = StringType.collationProvider(collationName)
         return f"{provider}.{collationName}"
@@ -1181,9 +1778,9 @@ class StructType(DataType):
         else:
             self.fields = fields
             self.names = [f.name for f in fields]
-            assert all(
-                isinstance(f, StructField) for f in fields
-            ), "fields should be a list of StructField"
+            assert all(isinstance(f, StructField) for f in fields), (
+                "fields should be a list of StructField"
+            )
         # Precalculated list of fields that need conversion with fromInternal/toInternal functions
         self._needConversion = [f.needConversion() for f in self]
         self._needSerializeAnyField = any(self._needConversion)
@@ -1195,12 +1792,10 @@ class StructType(DataType):
         data_type: Union[str, DataType],
         nullable: bool = True,
         metadata: Optional[Dict[str, Any]] = None,
-    ) -> "StructType":
-        ...
+    ) -> "StructType": ...
 
     @overload
-    def add(self, field: StructField) -> "StructType":
-        ...
+    def add(self, field: StructField) -> "StructType": ...
 
     def add(
         self,
@@ -1301,8 +1896,12 @@ class StructType(DataType):
             return StructType(self.fields[key])
         else:
             raise PySparkTypeError(
-                errorClass="NOT_INT_OR_SLICE_OR_STR",
-                messageParameters={"arg_name": "key", "arg_type": type(key).__name__},
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "expected_type": "int, slice or str",
+                    "arg_name": "key",
+                    "arg_type": type(key).__name__,
+                },
             )
 
     def simpleString(self) -> str:
@@ -1589,6 +2188,86 @@ class VariantType(AtomicType):
         return {"value": variant.value, "metadata": variant.metadata}
 
 
+class FileTypeMode(Enum):
+    """
+    The mode of a :class:`FileType`.
+
+    ``EXTERNAL`` files are simple references whose lifecycle is independent of the table.
+    ``UNKNOWN`` is used while the mode is not yet determined, such as for the result of a cast or
+    of a function.
+
+    .. versionadded:: 4.4.0
+    """
+
+    EXTERNAL = "external"
+    UNKNOWN = "unknown"
+
+
+class FileType(DataType):
+    """
+    File data type, representing a reference to a file, with metadata describing the file.
+
+    In SQL the type is named ``FILE``. A table column must be declared as ``FILE EXTERNAL``,
+    while the signature of a function declares a plain ``FILE``. The mode is part of the type
+    identity: ``FileType()`` and ``FileType.external()`` are different types.
+
+    The JSON form carries the mode, as ``"file external"`` or ``"file unknown"``, except that an
+    external file directly in a struct field, or in an array or map of one, is the plain
+    ``"file"``. A plain ``"file"`` is read as external in a struct field and as unknown elsewhere.
+
+    .. versionadded:: 4.4.0
+
+    Parameters
+    ----------
+    mode : :class:`FileTypeMode`, optional
+        The mode of the file. Defaults to ``FileTypeMode.UNKNOWN``.
+
+    Notes
+    -----
+    FILE is behind the ``spark.sql.fileType.enabled`` preview flag (disabled by default); while it
+    is off, DDL, casts and tables holding FILE raise an error. FILE values are not supported in
+    PySpark yet: they cannot be created, collected or converted to Arrow.
+
+    Examples
+    --------
+    >>> from pyspark.sql.types import FileType
+    >>> FileType.external().simpleString()
+    'file external'
+    >>> FileType().json()
+    '"file unknown"'
+    """
+
+    def __init__(self, mode: FileTypeMode = FileTypeMode.UNKNOWN):
+        if not isinstance(mode, FileTypeMode):
+            raise PySparkTypeError(
+                errorClass="NOT_EXPECTED_TYPE",
+                messageParameters={
+                    "arg_name": "mode",
+                    "expected_type": "FileTypeMode",
+                    "arg_type": type(mode).__name__,
+                },
+            )
+        self.mode = mode
+
+    @classmethod
+    def external(cls) -> "FileType":
+        """Returns an external :class:`FileType`."""
+        return cls(FileTypeMode.EXTERNAL)
+
+    def simpleString(self) -> str:
+        if self.mode == FileTypeMode.EXTERNAL:
+            return "file external"
+        return "file"
+
+    def jsonValue(self) -> str:
+        return "file %s" % self.mode.value
+
+    def __repr__(self) -> str:
+        if self.mode == FileTypeMode.EXTERNAL:
+            return "FileType(FileTypeMode.EXTERNAL)"
+        return "FileType()"
+
+
 class UserDefinedType(DataType):
     """User-defined type (UDT).
 
@@ -1700,14 +2379,18 @@ class UserDefinedType(DataType):
         pyClass = pyUDT[split + 1 :]
         m = __import__(pyModule, globals(), locals(), [pyClass])
         if not hasattr(m, pyClass):
-            s = base64.b64decode(json["serializedClass"].encode("utf-8"))
-            UDT = CloudPickleSerializer().loads(s)
+            raise PySparkValueError(
+                errorClass="UNSUPPORTED_OPERATION",
+                messageParameters={"operation": "unpickling user defined types"},
+            )
         else:
             UDT = getattr(m, pyClass)
+            if not (isinstance(UDT, type) and issubclass(UDT, UserDefinedType)):
+                raise PySparkTypeError(
+                    errorClass="FIELD_TYPE_MISMATCH",
+                    messageParameters={"obj": str(UDT), "data_type": "UserDefinedType"},
+                )
         return UDT()
-
-    def __eq__(self, other: Any) -> bool:
-        return type(self) == type(other)
 
 
 class VariantVal:
@@ -1776,11 +2459,153 @@ class VariantVal:
     @classmethod
     def parseJson(cls, json_str: str) -> "VariantVal":
         """
-        Convert the VariantVal to a nested Python object of Python data types.
-        :return: Python representation of the Variant nested structure
+        Parse a JSON string and construct a VariantVal.
+
+        Returns
+        -------
+        VariantVal
+            A VariantVal representing the parsed Variant value.
         """
-        (value, metadata) = VariantUtils.parse_json(json_str)
+        value, metadata = VariantUtils.parse_json(json_str)
         return VariantVal(value, metadata)
+
+
+class Geography:
+    """
+    A class to represent a Geography value in Python.
+
+    .. versionadded:: 4.1.0
+
+    Parameters
+    ----------
+    wkb : bytes
+        The bytes representing the WKB of Geography.
+
+    srid : integer
+        The integer value representing SRID of Geography.
+
+    Methods
+    -------
+    getBytes()
+        Returns the WKB of Geography.
+
+    getSrid()
+        Returns the SRID of Geography.
+
+    Examples
+    --------
+    >>> g = Geography.fromWKB(bytes.fromhex('010100000000000000000031400000000000001c40'), 4326)
+    >>> g.getBytes().hex()
+    '010100000000000000000031400000000000001c40'
+    >>> g.getSrid()
+    4326
+    """
+
+    def __init__(self, wkb: bytes, srid: int):
+        self.wkb = wkb
+        self.srid = srid
+
+    def __str__(self) -> str:
+        return "Geography(%r, %d)" % (self.wkb, self.srid)
+
+    def __repr__(self) -> str:
+        return "Geography(%r, %d)" % (self.wkb, self.srid)
+
+    def getSrid(self) -> int:
+        """
+        Returns the SRID of Geography.
+        """
+        return self.srid
+
+    def getBytes(self) -> bytes:
+        """
+        Returns the WKB of Geography.
+        """
+        return self.wkb
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, Geography):
+            # Don't attempt to compare against unrelated types.
+            return NotImplemented
+
+        return self.wkb == other.wkb and self.srid == other.srid
+
+    @classmethod
+    def fromWKB(cls, wkb: bytes, srid: int) -> "Geography":
+        """
+        Construct Python Geography object from WKB.
+        :return: Python representation of the Geography type value.
+        """
+        return Geography(wkb, srid)
+
+
+class Geometry:
+    """
+    A class to represent a Geometry value in Python.
+
+    .. versionadded:: 4.1.0
+
+    Parameters
+    ----------
+    wkb : bytes
+        The bytes representing the WKB of Geometry.
+
+    srid : integer
+        The integer value representing SRID of Geometry.
+
+    Methods
+    -------
+    getBytes()
+        Returns the WKB of Geometry.
+
+    getSrid()
+        Returns the SRID of Geometry.
+
+    Examples
+    --------
+    >>> g = Geometry.fromWKB(bytes.fromhex('010100000000000000000031400000000000001c40'), 0)
+    >>> g.getBytes().hex()
+    '010100000000000000000031400000000000001c40'
+    >>> g.getSrid()
+    0
+    """
+
+    def __init__(self, wkb: bytes, srid: int):
+        self.wkb = wkb
+        self.srid = srid
+
+    def __str__(self) -> str:
+        return "Geometry(%r, %d)" % (self.wkb, self.srid)
+
+    def __repr__(self) -> str:
+        return "Geometry(%r, %d)" % (self.wkb, self.srid)
+
+    def getSrid(self) -> int:
+        """
+        Returns the SRID of Geometry.
+        """
+        return self.srid
+
+    def getBytes(self) -> bytes:
+        """
+        Returns the WKB of Geometry.
+        """
+        return self.wkb
+
+    def __eq__(self, other: Any) -> bool:
+        if not isinstance(other, Geometry):
+            # Don't attempt to compare against unrelated types.
+            return NotImplemented
+
+        return self.wkb == other.wkb and self.srid == other.srid
+
+    @classmethod
+    def fromWKB(cls, wkb: bytes, srid: int) -> "Geometry":
+        """
+        Construct Python Geometry object from WKB.
+        :return: Python representation of the Geometry type value.
+        """
+        return Geometry(wkb, srid)
 
 
 _atomic_types: List[Type[DataType]] = [
@@ -1836,18 +2661,33 @@ _all_mappable_types: Dict[str, Type[DataType]] = {
     "date": DateType,
     "timestamp": TimestampType,
     "timestamp_ntz": TimestampNTZType,
+    # Bare "timestamp_ltz" (no precision) is the LTZ spelling of the default TimestampType, matching
+    # the JVM parser (DataTypeAstBuilder: TIMESTAMP_LTZ with no precision -> TimestampType).
+    "timestamp_ltz": TimestampType,
     "void": NullType,
     "variant": VariantType,
     "interval": CalendarIntervalType,
 }
 
-_LENGTH_CHAR = re.compile(r"char\(\s*(\d+)\s*\)")
-_LENGTH_VARCHAR = re.compile(r"varchar\(\s*(\d+)\s*\)")
+_LENGTH_CHAR = re.compile(r"char\(\s*(\d+)\s*\)(?:\s+collate\s+(\w+))?")
+_LENGTH_VARCHAR = re.compile(r"varchar\(\s*(\d+)\s*\)(?:\s+collate\s+(\w+))?")
+_STRING_WITH_COLLATION = re.compile(r"string\s+collate\s+(\w+)")
 _FIXED_DECIMAL = re.compile(r"decimal\(\s*(\d+)\s*,\s*(-?\d+)\s*\)")
 _INTERVAL_DAYTIME = re.compile(r"interval (day|hour|minute|second)( to (day|hour|minute|second))?")
 _INTERVAL_YEARMONTH = re.compile(r"interval (year|month)( to (year|month))?")
+_TIME = re.compile(r"time\(\s*(\d+)\s*\)")
+_TIMESTAMP_NTZ_PRECISION = re.compile(r"timestamp_ntz\(\s*(\d+)\s*\)")
+_TIMESTAMP_LTZ_PRECISION = re.compile(r"timestamp_ltz\(\s*(\d+)\s*\)")
+_FILE = re.compile(r"file(?:\s+(external|unknown))?")
+_GEOMETRY = re.compile(r"^geometry$")
+_GEOMETRY_CRS = re.compile(r"geometry\(\s*([\w]+:-?[\w]+)\s*\)")
+_GEOGRAPHY = re.compile(r"^geography$")
+_GEOGRAPHY_CRS = re.compile(r"geography\(\s*([\w]+:-?[\w]+)\s*\)")
+_GEOGRAPHY_CRS_ALG = re.compile(r"geography\(\s*([\w]+:-?[\w]+)\s*,\s*(\w+)\s*\)")
+_GEOGRAPHY_ALG = re.compile(r"geography\(\s*(\w+)\s*\)")
 
 _COLLATIONS_METADATA_KEY = "__COLLATIONS"
+_CHAR_VARCHAR_COLLATIONS_METADATA_KEY = "__CHAR_VARCHAR_COLLATIONS"
 
 
 def _drop_metadata(d: Union[DataType, StructField]) -> Union[DataType, StructField]:
@@ -1972,59 +2812,147 @@ def _parse_datatype_json_string(json_string: str) -> DataType:
     return _parse_datatype_json_value(json.loads(json_string))
 
 
-def _parse_datatype_json_value(
+def _parse_parameterized_timestamp_type(precision: int, ntz: bool) -> DataType:
+    """Maps a parameterized ``timestamp_ntz(p)`` / ``timestamp_ltz(p)`` type name to a type.
+
+    Mirrors ``DataType.parseDataType`` in ``sql/api``: precision 6 denotes the standard
+    microsecond type, 7 to 9 the nanosecond-capable types, and any other precision is rejected
+    with ``INVALID_TIMESTAMP_PRECISION`` (raised by the nanosecond type's constructor).
+    """
+    if precision == AnyTimestampNanoType.MICROS_PRECISION:
+        return TimestampNTZType() if ntz else TimestampType()
+    return TimestampNTZNanosType(precision) if ntz else TimestampLTZNanosType(precision)
+
+
+def _append_field_to_path(base_path: str, field_name: str) -> str:
+    return field_name if not base_path else f"{base_path}.{field_name}"
+
+
+def _parse_datatype_json_value(  # type: ignore[return]
     json_value: Union[dict, str],
     fieldPath: str = "",
     collationsMap: Optional[Dict[str, str]] = None,
+    charVarcharCollationsMap: Optional[Dict[str, str]] = None,
+    remainingCharVarcharPaths: Optional[Set[str]] = None,
+    inStructField: bool = False,
 ) -> DataType:
+    in_string = collationsMap is not None and fieldPath in collationsMap
+    in_char_varchar = charVarcharCollationsMap is not None and fieldPath in charVarcharCollationsMap
+    if in_string and in_char_varchar:
+        raise PySparkTypeError(
+            errorClass="INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+            messageParameters={"jsonType": str(json_value)},
+        )
+    json_type = json_value["type"] if isinstance(json_value, dict) else json_value
+    if in_string:
+        assert collationsMap is not None
+        _assert_valid_type_for_collation(fieldPath, json_type, collationsMap)
+    if in_char_varchar:
+        assert charVarcharCollationsMap is not None
+        _assert_valid_type_for_char_varchar_collation(
+            fieldPath, json_type, charVarcharCollationsMap
+        )
+
     if not isinstance(json_value, dict):
         if json_value in _all_mappable_types.keys():
-            if collationsMap is not None and fieldPath in collationsMap:
-                _assert_valid_type_for_collation(fieldPath, json_value, collationsMap)
+            if in_string:
+                assert collationsMap is not None
                 collation_name = collationsMap[fieldPath]
                 return StringType(collation_name)
             return _all_mappable_types[json_value]()
-        elif _FIXED_DECIMAL.match(json_value):
-            m = _FIXED_DECIMAL.match(json_value)
-            return DecimalType(int(m.group(1)), int(m.group(2)))  # type: ignore[union-attr]
-        elif _INTERVAL_DAYTIME.match(json_value):
-            m = _INTERVAL_DAYTIME.match(json_value)
+        elif m := _FIXED_DECIMAL.match(json_value):
+            return DecimalType(int(m.group(1)), int(m.group(2)))
+        elif m := _TIME.match(json_value):
+            return TimeType(int(m.group(1)))
+        elif m := _TIMESTAMP_NTZ_PRECISION.fullmatch(json_value):
+            return _parse_parameterized_timestamp_type(int(m.group(1)), ntz=True)
+        elif m := _TIMESTAMP_LTZ_PRECISION.fullmatch(json_value):
+            return _parse_parameterized_timestamp_type(int(m.group(1)), ntz=False)
+        elif m := _FILE.fullmatch(json_value):
+            # A plain "file" has no mode, as in a schema written without one: in a struct field
+            # it is an external file, elsewhere an unknown one.
+            if m.group(1) == "external" or (m.group(1) is None and inStructField):
+                return FileType.external()
+            return FileType()
+        elif m := _INTERVAL_DAYTIME.match(json_value):
             inverted_fields = DayTimeIntervalType._inverted_fields
-            first_field = inverted_fields.get(m.group(1))  # type: ignore[union-attr]
-            second_field = inverted_fields.get(m.group(3))  # type: ignore[union-attr]
+            first_field = inverted_fields.get(m.group(1))
+            second_field = inverted_fields.get(m.group(3))
             if first_field is not None and second_field is None:
                 return DayTimeIntervalType(first_field)
             return DayTimeIntervalType(first_field, second_field)
-        elif _INTERVAL_YEARMONTH.match(json_value):
-            m = _INTERVAL_YEARMONTH.match(json_value)
+        elif m := _INTERVAL_YEARMONTH.match(json_value):
             inverted_fields = YearMonthIntervalType._inverted_fields
-            first_field = inverted_fields.get(m.group(1))  # type: ignore[union-attr]
-            second_field = inverted_fields.get(m.group(3))  # type: ignore[union-attr]
+            first_field = inverted_fields.get(m.group(1))
+            second_field = inverted_fields.get(m.group(3))
             if first_field is not None and second_field is None:
                 return YearMonthIntervalType(first_field)
             return YearMonthIntervalType(first_field, second_field)
-        elif _LENGTH_CHAR.match(json_value):
-            m = _LENGTH_CHAR.match(json_value)
-            return CharType(int(m.group(1)))  # type: ignore[union-attr]
-        elif _LENGTH_VARCHAR.match(json_value):
-            m = _LENGTH_VARCHAR.match(json_value)
-            return VarcharType(int(m.group(1)))  # type: ignore[union-attr]
+        elif m := _STRING_WITH_COLLATION.match(json_value):
+            return StringType(m.group(1))
+        elif m := _LENGTH_CHAR.fullmatch(json_value):
+            collation = m.group(2)
+            if in_char_varchar:
+                assert charVarcharCollationsMap is not None
+                collation = charVarcharCollationsMap[fieldPath]
+                if remainingCharVarcharPaths is not None:
+                    remainingCharVarcharPaths.discard(fieldPath)
+            return CharType(int(m.group(1)), collation)
+        elif m := _LENGTH_VARCHAR.fullmatch(json_value):
+            collation = m.group(2)
+            if in_char_varchar:
+                assert charVarcharCollationsMap is not None
+                collation = charVarcharCollationsMap[fieldPath]
+                if remainingCharVarcharPaths is not None:
+                    remainingCharVarcharPaths.discard(fieldPath)
+            return VarcharType(int(m.group(1)), collation)
+        elif _GEOMETRY.match(json_value):
+            return GeometryType._from_crs(GeometryType.DEFAULT_CRS)
+        elif _GEOMETRY_CRS.match(json_value):
+            crs = _GEOMETRY_CRS.match(json_value)
+            if crs is not None:
+                return GeometryType._from_crs(crs.group(1))
+        elif _GEOGRAPHY.match(json_value):
+            return GeographyType._from_crs(GeographyType.DEFAULT_CRS, GeographyType.DEFAULT_ALG)
+        elif _GEOGRAPHY_CRS.match(json_value):
+            crs = _GEOGRAPHY_CRS.match(json_value)
+            if crs is not None:
+                return GeographyType._from_crs(crs.group(1), GeographyType.DEFAULT_ALG)
+        elif _GEOGRAPHY_CRS_ALG.match(json_value):
+            crs_alg = _GEOGRAPHY_CRS_ALG.match(json_value)
+            if crs_alg is not None:
+                return GeographyType._from_crs(crs_alg.group(1), crs_alg.group(2))
+        elif _GEOGRAPHY_ALG.match(json_value):
+            alg = _GEOGRAPHY_ALG.match(json_value)
+            if alg is not None:
+                return GeographyType._from_crs(GeographyType.DEFAULT_CRS, alg.group(1))
         else:
             raise PySparkValueError(
                 errorClass="CANNOT_PARSE_DATATYPE",
-                messageParameters={"error": str(json_value)},
+                messageParameters={"msg": str(json_value)},
             )
     else:
         tpe = json_value["type"]
         if tpe in _all_complex_types:
-            if collationsMap is not None and fieldPath in collationsMap:
-                _assert_valid_type_for_collation(fieldPath, tpe, collationsMap)
-
             complex_type = _all_complex_types[tpe]
             if complex_type is ArrayType:
-                return ArrayType.fromJson(json_value, fieldPath, collationsMap)
+                return ArrayType.fromJson(
+                    json_value,
+                    fieldPath,
+                    collationsMap,
+                    charVarcharCollationsMap,
+                    remainingCharVarcharPaths,
+                    inStructField,
+                )
             elif complex_type is MapType:
-                return MapType.fromJson(json_value, fieldPath, collationsMap)
+                return MapType.fromJson(
+                    json_value,
+                    fieldPath,
+                    collationsMap,
+                    charVarcharCollationsMap,
+                    remainingCharVarcharPaths,
+                    inStructField,
+                )
             return StructType.fromJson(json_value)
         elif tpe == "udt":
             return UserDefinedType.fromJson(json_value)
@@ -2035,10 +2963,62 @@ def _parse_datatype_json_value(
             )
 
 
+def _parse_collation_metadata_map(metadata: Optional[Dict[str, Any]], key: str) -> Dict[str, str]:
+    if not metadata or key not in metadata:
+        return {}
+
+    raw = metadata[key]
+    if key == _CHAR_VARCHAR_COLLATIONS_METADATA_KEY:
+        if not isinstance(raw, dict):
+            raise _invalid_char_varchar_collation_metadata(raw)
+        parsed: Dict[str, str] = {}
+        for path, value in raw.items():
+            name_parts = value.split(".") if isinstance(value, str) else None
+            if name_parts is None or len(name_parts) != 2:
+                raise _invalid_char_varchar_collation_metadata(value)
+            provider, name = name_parts
+            if not provider or not name:
+                raise _invalid_char_varchar_collation_metadata(value)
+            _assert_valid_collation_provider(provider)
+            parsed[path] = name
+        return parsed
+
+    parsed = {}
+    for path, value in raw.items():
+        nameParts = value.split(".")
+        assert len(nameParts) == 2
+        provider, name = nameParts[0], nameParts[1]
+        _assert_valid_collation_provider(provider)
+        parsed[path] = name
+    return parsed
+
+
+def _invalid_char_varchar_collation_metadata(invalid: Any) -> PySparkTypeError:
+    return PySparkTypeError(
+        errorClass="INVALID_CHAR_VARCHAR_COLLATION_METADATA.INVALID_VALUE",
+        messageParameters={"value": json.dumps(invalid, separators=(",", ":"))},
+    )
+
+
 def _assert_valid_type_for_collation(
     fieldPath: str, fieldType: Any, collationMap: Dict[str, str]
 ) -> None:
     if fieldPath in collationMap and fieldType != "string":
+        raise PySparkTypeError(
+            errorClass="INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
+            messageParameters={"jsonType": fieldType},
+        )
+
+
+def _assert_valid_type_for_char_varchar_collation(
+    fieldPath: str, fieldType: Any, collationMap: Dict[str, str]
+) -> None:
+    char_match = _LENGTH_CHAR.fullmatch(fieldType) if isinstance(fieldType, str) else None
+    varchar_match = _LENGTH_VARCHAR.fullmatch(fieldType) if isinstance(fieldType, str) else None
+    is_uncollated_char_varchar = (char_match is not None and char_match.group(2) is None) or (
+        varchar_match is not None and varchar_match.group(2) is None
+    )
+    if fieldPath in collationMap and not is_uncollated_char_varchar:
         raise PySparkTypeError(
             errorClass="INVALID_JSON_DATA_TYPE_FOR_COLLATIONS",
             messageParameters={"jsonType": fieldType},
@@ -2059,6 +3039,8 @@ def _assert_valid_collation_provider(provider: str) -> None:
 # Mapping Python types to Spark SQL DataType
 _type_mappings = {
     type(None): NullType,
+    Geometry: GeometryType,
+    Geography: GeographyType,
     bool: BooleanType,
     int: LongType,
     float: DoubleType,
@@ -2067,7 +3049,7 @@ _type_mappings = {
     decimal.Decimal: DecimalType,
     datetime.date: DateType,
     datetime.datetime: TimestampType,  # can be TimestampNTZType
-    datetime.time: TimestampType,  # can be TimestampNTZType
+    datetime.time: TimeType,
     datetime.timedelta: DayTimeIntervalType,
     bytes: BinaryType,
 }
@@ -2130,14 +3112,14 @@ _array_type_mappings: Dict[str, Type[DataType]] = {
 }
 
 # compute array typecode mappings for signed integer types
-for _typecode in _array_signed_int_typecode_ctype_mappings.keys():
+for _typecode in _array_signed_int_typecode_ctype_mappings:
     size = ctypes.sizeof(_array_signed_int_typecode_ctype_mappings[_typecode]) * 8
     dt = _int_size_to_type(size)
     if dt is not None:
         _array_type_mappings[_typecode] = dt
 
 # compute array typecode mappings for unsigned integer types
-for _typecode in _array_unsigned_int_typecode_ctype_mappings.keys():
+for _typecode in _array_unsigned_int_typecode_ctype_mappings:
     # JVM does not have unsigned types, so use signed types that is at least 1
     # bit larger to store
     size = ctypes.sizeof(_array_unsigned_int_typecode_ctype_mappings[_typecode]) * 8 + 1
@@ -2190,6 +3172,12 @@ def _infer_type(
         return obj.__UDT__
 
     dataType = _type_mappings.get(type(obj))
+    if dataType is GeographyType:
+        assert isinstance(obj, Geography)
+        return GeographyType(obj.getSrid())
+    if dataType is GeometryType:
+        assert isinstance(obj, Geometry)
+        return GeometryType(obj.getSrid())
     if dataType is DecimalType:
         # the precision and scale of `obj` may be different from row to row.
         return DecimalType(38, 18)
@@ -2307,6 +3295,8 @@ def _infer_type(
                 errorClass="UNSUPPORTED_DATA_TYPE",
                 messageParameters={"data_type": f"array({obj.typecode})"},
             )
+    elif isinstance(obj, VariantVal):
+        return VariantType()
     else:
         try:
             return _infer_schema(
@@ -2402,28 +3392,72 @@ def _has_type(dt: DataType, dts: Union[type, Tuple[type, ...]]) -> bool:
         return _has_type(dt.elementType, dts)
     elif isinstance(dt, MapType):
         return _has_type(dt.keyType, dts) or _has_type(dt.valueType, dts)
+    elif isinstance(dt, UserDefinedType):
+        return _has_type(dt.sqlType(), dts)
     else:
         return False
 
 
-@overload
-def _merge_type(a: StructType, b: StructType, name: Optional[str] = None) -> StructType:
-    ...
+def _check_no_char_varchar(dt: DataType, feature: str) -> None:
+    """Reject CHAR/VARCHAR at Python/Arrow host boundaries.
+
+    CHAR/VARCHAR are SQL types. Host APIs must declare STRING instead.
+    Nested struct/array/map and UDT storage types are included.
+    """
+    if _has_type(dt, (CharType, VarcharType)):
+        raise PySparkNotImplementedError(
+            errorClass="CHAR_VARCHAR_NOT_SUPPORTED_IN_PYTHON",
+            messageParameters={"feature": feature, "data_type": dt.simpleString()},
+        )
+
+
+def _first_timestamp_nanos_map_key_type(dt: DataType) -> Optional["DataType"]:
+    """Return the key type of the first map (depth-first) whose key carries a nanosecond timestamp
+    type, or ``None`` if ``dt`` contains no such map.
+
+    Such keys cannot be represented on the Python conversion path: a ``datetime.datetime`` key is
+    microsecond-resolution, so two nanosecond keys can collapse to one map entry (SPARK-57462).
+    Callers reject this schema shape up front rather than let an entry be silently dropped. Unlike
+    a scalar / array / struct-field nanosecond value, which converts fine (truncated to micros),
+    only the map-key position is unsafe, so this is narrower than ``_has_type``. The returned key
+    type is reported in the error message, mirroring the JVM ``EvaluatePython.toJava`` twin, which
+    reports ``mt.keyType.sql``.
+    """
+    if isinstance(dt, MapType):
+        if _has_type(dt.keyType, AnyTimestampNanoType):
+            return dt.keyType
+        # The check above already proves the whole key subtree carries no nanosecond type (so a map
+        # nested inside the key can't have a nanosecond key either); only the value type may still
+        # contain such a map.
+        return _first_timestamp_nanos_map_key_type(dt.valueType)
+    elif isinstance(dt, ArrayType):
+        return _first_timestamp_nanos_map_key_type(dt.elementType)
+    elif isinstance(dt, StructType):
+        for field in dt.fields:
+            found = _first_timestamp_nanos_map_key_type(field.dataType)
+            if found is not None:
+                return found
+        return None
+    elif isinstance(dt, UserDefinedType):
+        return _first_timestamp_nanos_map_key_type(dt.sqlType())
+    else:
+        return None
 
 
 @overload
-def _merge_type(a: ArrayType, b: ArrayType, name: Optional[str] = None) -> ArrayType:
-    ...
+def _merge_type(a: StructType, b: StructType, name: Optional[str] = None) -> StructType: ...
 
 
 @overload
-def _merge_type(a: MapType, b: MapType, name: Optional[str] = None) -> MapType:
-    ...
+def _merge_type(a: ArrayType, b: ArrayType, name: Optional[str] = None) -> ArrayType: ...
 
 
 @overload
-def _merge_type(a: DataType, b: DataType, name: Optional[str] = None) -> DataType:
-    ...
+def _merge_type(a: MapType, b: MapType, name: Optional[str] = None) -> MapType: ...
+
+
+@overload
+def _merge_type(a: DataType, b: DataType, name: Optional[str] = None) -> DataType: ...
 
 
 def _merge_type(
@@ -2455,6 +3489,10 @@ def _merge_type(
         return a
     elif isinstance(a, TimestampNTZType) and isinstance(b, TimestampType):
         return b
+    elif isinstance(a, GeometryType) and isinstance(b, GeometryType) and a.srid != b.srid:
+        return GeometryType("ANY")
+    elif isinstance(a, GeographyType) and isinstance(b, GeographyType) and a.srid != b.srid:
+        return GeographyType("ANY")
     elif isinstance(a, AtomicType) and isinstance(b, StringType):
         return b
     elif isinstance(a, StringType) and isinstance(b, AtomicType):
@@ -2508,6 +3546,9 @@ def _need_converter(dataType: DataType) -> bool:
         return _need_converter(dataType.keyType) or _need_converter(dataType.valueType)
     elif isinstance(dataType, NullType):
         return True
+    elif isinstance(dataType, StringType):
+        # Coercion to StringType is allowed, e.g. dict -> str
+        return True
     else:
         return False
 
@@ -2519,15 +3560,32 @@ def _create_converter(dataType: DataType) -> Callable:
 
     if isinstance(dataType, ArrayType):
         conv = _create_converter(dataType.elementType)
-        return lambda row: [conv(v) for v in row]
+        return lambda row: [conv(v) for v in row] if row is not None else None
 
     elif isinstance(dataType, MapType):
         kconv = _create_converter(dataType.keyType)
         vconv = _create_converter(dataType.valueType)
-        return lambda row: dict((kconv(k), vconv(v)) for k, v in row.items())
+        return lambda row: (
+            dict((kconv(k), vconv(v)) for k, v in row.items()) if row is not None else None
+        )
 
     elif isinstance(dataType, NullType):
         return lambda x: None
+
+    elif isinstance(dataType, StringType):
+
+        def convert_string(value: Any) -> Any:
+            if value is None:
+                return None
+            else:
+                if isinstance(value, bool):
+                    # To match the Classic behavior
+                    return str(value).lower()
+                else:
+                    # Coercion to StringType is allowed, e.g. dict -> str
+                    return str(value)
+
+        return convert_string
 
     elif not isinstance(dataType, StructType):
         return lambda x: x
@@ -2579,12 +3637,17 @@ _acceptable_types = {
     VarcharType: (str,),
     BinaryType: (bytearray, bytes),
     DateType: (datetime.date, datetime.datetime),
+    TimeType: (datetime.time,),
     TimestampType: (datetime.datetime,),
     TimestampNTZType: (datetime.datetime,),
+    TimestampNTZNanosType: (datetime.datetime,),
+    TimestampLTZNanosType: (datetime.datetime,),
     DayTimeIntervalType: (datetime.timedelta,),
     ArrayType: (list, tuple, array),
     MapType: (dict,),
     StructType: (tuple, list, dict),
+    GeometryType: (Geometry,),
+    GeographyType: (Geography,),
     VariantType: (
         bool,
         int,
@@ -2683,7 +3746,9 @@ def _make_type_verifier(
             return "field %s in %s" % (n, name)
 
     def verify_nullability(obj: Any) -> bool:
-        if obj is None:
+        if obj is None or (isinstance(obj, decimal.Decimal) and obj.is_nan()):
+            # Spark's DecimalType doesn't support NaN,
+            # casting DoubleType NaN to DecimalType will return Null.
             if nullable:
                 return True
             else:
@@ -2934,6 +3999,24 @@ def _make_type_verifier(
 
         verify_value = verify_variant
 
+    elif isinstance(dataType, GeometryType):
+
+        def verify_geometry(obj: Any) -> None:
+            assert_acceptable_types(obj)
+            verify_acceptable_types(obj)
+            assert isinstance(obj, Geometry)
+
+        verify_value = verify_geometry
+
+    elif isinstance(dataType, GeographyType):
+
+        def verify_geography(obj: Any) -> None:
+            assert_acceptable_types(obj)
+            verify_acceptable_types(obj)
+            assert isinstance(obj, Geography)
+
+        verify_value = verify_geography
+
     else:
 
         def verify_default(obj: Any) -> None:
@@ -2963,7 +4046,6 @@ def _create_row(
 
 
 class Row(tuple):
-
     """
     A row in :class:`DataFrame`.
     The fields in it can be accessed:
@@ -3020,12 +4102,10 @@ class Row(tuple):
     """
 
     @overload
-    def __new__(cls, *args: str) -> "Row":
-        ...
+    def __new__(cls, *args: str) -> "Row": ...
 
     @overload
-    def __new__(cls, **kwargs: Any) -> "Row":
-        ...
+    def __new__(cls, **kwargs: Any) -> "Row": ...
 
     def __new__(cls, *args: Optional[str], **kwargs: Optional[Any]) -> "Row":
         if args and kwargs:
@@ -3099,7 +4179,7 @@ class Row(tuple):
         if hasattr(self, "__fields__"):
             return item in self.__fields__
         else:
-            return super(Row, self).__contains__(item)
+            return super().__contains__(item)
 
     # let object acts like class
     def __call__(self, *args: Any) -> "Row":
@@ -3117,12 +4197,12 @@ class Row(tuple):
 
     def __getitem__(self, item: Any) -> Any:
         if isinstance(item, (int, slice)):
-            return super(Row, self).__getitem__(item)
+            return super().__getitem__(item)
         try:
             # it will be slow when it has many fields,
             # but this will not be used in normal cases
             idx = self.__fields__.index(item)
-            return super(Row, self).__getitem__(idx)
+            return super().__getitem__(idx)
         except IndexError:
             raise PySparkKeyError(errorClass="KEY_NOT_EXISTS", messageParameters={"key": str(item)})
         except ValueError:
@@ -3183,6 +4263,17 @@ class DateConverter:
 
         Date = JavaClass("java.sql.Date", gateway_client)
         return Date.valueOf(obj.strftime("%Y-%m-%d"))
+
+
+class TimeConverter:
+    def can_convert(self, obj: Any) -> bool:
+        return isinstance(obj, datetime.time)
+
+    def convert(self, obj: datetime.time, gateway_client: "GatewayClient") -> "JavaGateway":
+        from py4j.java_gateway import JavaClass
+
+        LocalTime = JavaClass("java.time.LocalTime", gateway_client)
+        return LocalTime.of(obj.hour, obj.minute, obj.second, obj.microsecond * 1000)
 
 
 class DatetimeConverter:
@@ -3313,6 +4404,7 @@ if not is_remote_only():
     register_input_converter(DatetimeNTZConverter())
     register_input_converter(DatetimeConverter())
     register_input_converter(DateConverter())
+    register_input_converter(TimeConverter())
     register_input_converter(DayTimeIntervalTypeConverter())
     register_input_converter(NumpyScalarConverter())
     # NumPy array satisfies py4j.java_collections.ListConverter,
@@ -3322,11 +4414,12 @@ if not is_remote_only():
 
 def _test() -> None:
     import doctest
+
     from pyspark.sql import SparkSession
 
     globs = globals()
     globs["spark"] = SparkSession.builder.getOrCreate()
-    (failure_count, test_count) = doctest.testmod(
+    failure_count, test_count = doctest.testmod(
         globs=globs, optionflags=doctest.ELLIPSIS | doctest.NORMALIZE_WHITESPACE
     )
     if failure_count:

@@ -23,14 +23,16 @@ import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow, TableIden
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.codegen.{CodegenContext, ExprCode}
 import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
-import org.apache.spark.sql.catalyst.plans.logical.{LeafNode, LogicalPlan, UnaryNode}
+import org.apache.spark.sql.catalyst.plans.logical.{DeduplicateKeySpec, LeafNode, LogicalPlan, SupportsSubquery, UnaryNode}
+import org.apache.spark.sql.catalyst.trees.CurrentOrigin
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.TableWritePrivilege
 import org.apache.spark.sql.errors.{QueryCompilationErrors, QueryExecutionErrors}
-import org.apache.spark.sql.types.{DataType, Metadata, StructType}
+import org.apache.spark.sql.types.{DataType, FileType, Metadata, StructType}
 import org.apache.spark.sql.util.{CaseInsensitiveStringMap, SchemaUtils}
+import org.apache.spark.unsafe.types.CalendarInterval
 import org.apache.spark.util.ArrayImplicits._
 
 /**
@@ -58,18 +60,31 @@ trait UnresolvedUnaryNode extends UnaryNode with UnresolvedNode
 /**
  * A logical plan placeholder that holds the identifier clause string expression. It will be
  * replaced by the actual logical plan with the evaluated identifier string.
+ *
+ * Extends `NamedRelation` so it can occupy a `NamedRelation`-typed slot (e.g.
+ * `OverwriteByExpression.table`) directly at parse time, instead of wrapping the whole command.
+ *
+ * Depending on the command shape, the parser uses this node either as the plan root or within the
+ * command's identifier slot. For INSERT, the slot is a child of `UnresolvedInsert` until the
+ * identifier expression has been evaluated.
  */
 case class PlanWithUnresolvedIdentifier(
     identifierExpr: Expression,
     children: Seq[LogicalPlan],
     planBuilder: (Seq[String], Seq[LogicalPlan]) => LogicalPlan)
-  extends UnresolvedNode {
+  extends UnresolvedNode with NamedRelation {
 
   def this(identifierExpr: Expression, planBuilder: Seq[String] => LogicalPlan) = {
     this(identifierExpr, Nil, (ident, _) => planBuilder(ident))
   }
 
-  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_IDENTIFIER)
+  final override val nodePatterns: Seq[TreePattern] = Seq(PLAN_WITH_UNRESOLVED_IDENTIFIER)
+
+  // Placeholder name used by error paths that render `NamedRelation.name` for an unresolved
+  // table reference -- e.g. `SparkStrategies.extractTableNameForError` and the `r: NamedRelation`
+  // fallback in `QueryCompilationErrors`. Renders as the SQL text of the identifier expression
+  // (e.g. `IDENTIFIER(:p)` or `concat('a', 'b')`) so error messages remain informative.
+  override def name: String = identifierExpr.sql
 
   override protected def withNewChildrenInternal(
       newChildren: IndexedSeq[LogicalPlan]): LogicalPlan =
@@ -107,6 +122,29 @@ case class ExpressionWithUnresolvedIdentifier(
 }
 
 /**
+ * Holds the raw table identifier and lookup context for an unresolved INSERT target.
+ *
+ * This is deliberately not a [[NamedRelation]]: while it is a child of
+ * [[org.apache.spark.sql.catalyst.plans.logical.UnresolvedInsert]], it must not be interpreted as
+ * a readable relation or substituted with a same-named CTE. It is converted to an
+ * [[UnresolvedRelation]] when the enclosing INSERT is lowered to `InsertIntoStatement`.
+ */
+case class UnresolvedInsertTarget(
+    multipartIdentifier: Seq[String],
+    options: CaseInsensitiveStringMap,
+    writePrivileges: Set[TableWritePrivilege]) extends UnresolvedLeafNode {
+
+  /** Converts this target to an [[UnresolvedRelation]] that keeps its origin and tags. */
+  def toUnresolvedRelation: UnresolvedRelation = {
+    val relation = CurrentOrigin.withOrigin(origin) {
+      UnresolvedRelation(multipartIdentifier, options).requireWritePrivileges(writePrivileges)
+    }
+    relation.copyTagsFrom(this)
+    relation
+  }
+}
+
+/**
  * Holds the name of a relation that has yet to be looked up in a catalog.
  *
  * @param multipartIdentifier table name, the location of files or Kafka topic name, etc.
@@ -124,10 +162,12 @@ case class UnresolvedRelation(
 
   override def name: String = tableName
 
-  def requireWritePrivileges(privileges: Seq[TableWritePrivilege]): UnresolvedRelation = {
+  def requireWritePrivileges(privileges: Set[TableWritePrivilege]): UnresolvedRelation = {
     if (privileges.nonEmpty) {
       val newOptions = new java.util.HashMap[String, String]
-      newOptions.putAll(options)
+      // CaseInsensitiveStringMap's Map view exposes lowercase keys. Copy the original map to
+      // preserve user-provided key casing when adding the internal marker.
+      newOptions.putAll(options.asCaseSensitiveMap())
       newOptions.put(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES, privileges.mkString(","))
       copy(options = new CaseInsensitiveStringMap(newOptions))
     } else {
@@ -138,7 +178,8 @@ case class UnresolvedRelation(
   def clearWritePrivileges: UnresolvedRelation = {
     if (options.containsKey(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)) {
       val newOptions = new java.util.HashMap[String, String]
-      newOptions.putAll(options)
+      // Preserve user-provided key casing while removing the internal marker as well.
+      newOptions.putAll(options.asCaseSensitiveMap())
       newOptions.remove(UnresolvedRelation.REQUIRED_WRITE_PRIVILEGES)
       copy(options = new CaseInsensitiveStringMap(newOptions))
     } else {
@@ -167,7 +208,10 @@ object UnresolvedRelation {
 
 /**
  * An inline table that has not been resolved yet. Once resolved, it is turned by the analyzer into
- * a [[org.apache.spark.sql.catalyst.plans.logical.LocalRelation]].
+ * a [[org.apache.spark.sql.catalyst.plans.logical.LocalRelation]], or into an
+ * [[org.apache.spark.sql.catalyst.plans.logical.Expand]] over a
+ * [[org.apache.spark.sql.catalyst.plans.logical.OneRowRelation]] if some of its expressions are
+ * evaluated when the query runs.
  *
  * @param names list of column names
  * @param rows expressions for the data
@@ -176,6 +220,8 @@ case class UnresolvedInlineTable(
     names: Seq[String],
     rows: Seq[Seq[Expression]])
   extends UnresolvedLeafNode {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(INLINE_TABLE_EVAL)
 
   lazy val expressionsResolved: Boolean = rows.forall(_.forall(_.resolved))
 }
@@ -362,15 +408,21 @@ case class UnresolvedGenerator(name: FunctionIdentifier, children: Seq[Expressio
  * Represents an unresolved function that is being invoked. The analyzer will resolve the function
  * arguments first, then look up the function by name and arguments, and return an expression that
  * can be evaluated to get the result of this function invocation.
+ *
+ * `boundOwner`, when set, is the SQL PATH candidate that direct-star preprocessing selected as this
+ * call's owner (a relative persistent-catalog candidate stays relative until later resolution
+ * qualifies it); later resolution binds to exactly it instead of re-walking the SQL PATH
+ * (see [[FunctionResolution.selectRoutedSqlJsonDirectStarOwner]]).
  */
 case class UnresolvedFunction(
     nameParts: Seq[String],
     arguments: Seq[Expression],
     isDistinct: Boolean,
     filter: Option[Expression] = None,
-    ignoreNulls: Boolean = false,
+    ignoreNulls: Option[Boolean] = None,
     orderingWithinGroup: Seq[SortOrder] = Seq.empty,
-    isInternal: Boolean = false)
+    isInternal: Boolean = false,
+    boundOwner: Option[Seq[String]] = None)
   extends Expression with Unevaluable {
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 
@@ -426,6 +478,26 @@ object UnresolvedFunction {
 }
 
 /**
+ * Encapsulates the arguments needed for [[Star.expandStar]].
+ *
+ * @param childOperatorOutput The output attributes of the child operator
+ * @param childOperatorMetadataOutput The metadata output attributes of the child operator
+ * @param resolve A function to resolve the given name parts to an attribute
+ * @param suggestedAttributes A list of attributes that are suggested for expansion
+ * @param resolver The resolver used to match the name parts
+ * @param cleanupNestedAliasesDuringStructExpansion Whether to cleanup nested aliases during
+ *                                                  struct expansion
+ */
+case class ExpandStarParameters(
+    childOperatorOutput: Seq[Attribute],
+    childOperatorMetadataOutput: Seq[Attribute],
+    resolve: (Seq[String], Resolver) => Option[NamedExpression],
+    suggestedAttributes: Seq[Attribute],
+    resolver: Resolver,
+    cleanupNestedAliasesDuringStructExpansion: Boolean = false
+)
+
+/**
  * Represents all of the input attributes to a given relational operator, for example in
  * "SELECT * FROM ...". A [[Star]] gets automatically expanded during analysis.
  */
@@ -440,7 +512,34 @@ trait Star extends NamedExpression {
   override def newInstance(): NamedExpression = throw new UnresolvedException("newInstance")
   override lazy val resolved = false
 
-  def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression]
+  /**
+   *
+   * Expand the * as either:
+   *  1. all the columns in the output of the input logical plan
+   *  2. struct expansion - returning the fields of the target struct as top-level columns
+   *     e.g. SELECT x.* => fields of struct x
+   *
+   * It uses output and metadata output attributes of the child
+   * for the expansion, and it supports both recursive and non-recursive data types.
+   *
+   * @param parameters The arguments needed for star expansion
+   */
+  def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression]
+
+  /**
+   * Entry point for fixed point analyzer.
+   */
+  final def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = {
+    expandStar(
+      ExpandStarParameters(
+        childOperatorOutput = input.output,
+        childOperatorMetadataOutput = input.metadataOutput,
+        resolve = input.resolve,
+        suggestedAttributes = input.inputSet.toSeq,
+        resolver = resolver
+      )
+    )
+  }
 }
 
 /**
@@ -488,58 +587,36 @@ trait UnresolvedStarBase extends Star with Unevaluable {
     nameParts.corresponds(qualifierList)(resolver)
   }
 
-  def isQualifiedByTable(input: LogicalPlan, resolver: Resolver): Boolean = {
-    target.exists(nameParts => input.output.exists(matchedQualifier(_, nameParts, resolver)))
+  def isQualifiedByTable(childOperatorOutput: Seq[Attribute], resolver: Resolver): Boolean = {
+    target.exists(nameParts => childOperatorOutput.exists(matchedQualifier(_, nameParts, resolver)))
   }
 
-  override def expand(
-      input: LogicalPlan,
-      resolver: Resolver): Seq[NamedExpression] = {
-    expandStar(input.output, input.metadataOutput, input.resolve, input.inputSet.toSeq, resolver)
-  }
-
-  /**
-   * Method used to expand a star. It uses output and metadata output attributes of the child
-   * for the expansion and it supports both recursive and non-recursive data types.
-   *
-   * @param childOperatorOutput The output attributes of the child operator
-   * @param childOperatorMetadataOutput The metadata output attributes of the child operator
-   * @param resolve A function to resolve the given name parts to an attribute
-   * @param suggestedAttributes A list of attributes that are suggested for expansion
-   * @param resolver The resolver used to match the name parts
-   */
-  def expandStar(
-      childOperatorOutput: Seq[Attribute],
-      childOperatorMetadataOutput: Seq[Attribute],
-      resolve: (Seq[String], Resolver) => Option[NamedExpression],
-      suggestedAttributes: Seq[Attribute],
-      resolver: Resolver,
-      cleanupNestedAliasesDuringStructExpansion: Boolean = false
-  ): Seq[NamedExpression] = {
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = {
     // If there is no table specified, use all non-hidden input attributes.
-    if (target.isEmpty) return childOperatorOutput
+    if (target.isEmpty) return parameters.childOperatorOutput
 
     // If there is a table specified, use hidden input attributes as well
-    val hiddenOutput = childOperatorMetadataOutput.filter(_.qualifiedAccessOnly)
+    val hiddenOutput = parameters.childOperatorMetadataOutput
+      .filter(_.qualifiedAccessOnly)
       // Remove the qualified-access-only restriction immediately. The expanded attributes will be
       // put in a logical plan node and becomes normal attributes. They can still keep the special
       // attribute metadata to indicate that they are from metadata columns, but they should not
       // keep any restrictions that may break column resolution for normal attributes.
       // See SPARK-42084 for more details.
       .map(_.markAsAllowAnyAccess())
-    val expandedAttributes = (hiddenOutput ++ childOperatorOutput).filter(
-      matchedQualifier(_, target.get, resolver))
+    val expandedAttributes = (hiddenOutput ++ parameters.childOperatorOutput)
+      .filter(matchedQualifier(_, target.get, parameters.resolver))
 
     if (expandedAttributes.nonEmpty) return expandedAttributes
 
     // Try to resolve it as a struct expansion. If there is a conflict and both are possible,
     // (i.e. [name].* is both a table and a struct), the struct path can always be qualified.
-    val attribute = resolve(target.get, resolver)
+    val attribute = parameters.resolve(target.get, parameters.resolver)
     if (attribute.isDefined) {
       // If cleanupNestedAliasesDuringStructExpansion is true, we remove nested aliases during
       // struct expansion. This is something which is done in the CleanupAliases rule but for the
       // single-pass analyzer it has to be done here to avoid additional tree traversals.
-      val normalizedAttribute = if (cleanupNestedAliasesDuringStructExpansion) {
+      val normalizedAttribute = if (parameters.cleanupNestedAliasesDuringStructExpansion) {
         attribute.get match {
           case a: Alias => a.child
           case other => other
@@ -559,7 +636,7 @@ trait UnresolvedStarBase extends Star with Unevaluable {
           throw QueryCompilationErrors.starExpandDataTypeNotSupportedError(target.get)
       }
     } else {
-      val from = suggestedAttributes.map(_.name).map(toSQLId).mkString(", ")
+      val from = parameters.suggestedAttributes.map(_.name).map(toSQLId).mkString(", ")
       val targetString = target.get.mkString(".")
       throw QueryCompilationErrors.cannotResolveStarExpandGivenInputColumnsError(
         targetString, from)
@@ -583,37 +660,81 @@ trait UnresolvedStarBase extends Star with Unevaluable {
  *                     expressions removed by EXCEPT. If present, the length of this list must
  *                     be the same as the length of the EXCEPT list. This supports replacing
  *                     expressions instead of excluding them from the original SELECT list.
+ *                     With replacements, each EXCEPT name must resolve to a top-level column.
+ *
+ * @param appendMissingReplacements if true, an EXCEPT name that matches no expanded column is not
+ *                                  an error: its replacement is appended after the expanded
+ *                                  columns instead. Requires `replacements`.
  */
 case class UnresolvedStarExceptOrReplace(
     target: Option[Seq[String]],
     excepts: Seq[Seq[String]],
-    replacements: Option[Seq[NamedExpression]])
+    replacements: Option[Seq[NamedExpression]],
+    appendMissingReplacements: Boolean = false)
   extends LeafExpression with UnresolvedStarBase {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_STAR_EXCEPT_OR_REPLACE)
 
   /**
    * We expand the * EXCEPT by the following three steps:
-   * 1. use the original .expand() to get top-level column list or struct expansion
+   * 1. use the original .expandStar() to get top-level column list or struct expansion
    * 2. resolve excepts (with respect to the Seq[NamedExpression] returned from (1))
    * 3. filter the expanded columns with the resolved except list. recursively apply filtering in
    *    case of nested columns in the except list (in order to rewrite structs)
    */
-  override def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = {
-    // Use the UnresolvedStarBase expand method to get a seq of NamedExpressions corresponding to
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = {
+    // Use the expandStar method to get a seq of NamedExpressions corresponding to
     // the star expansion. This will yield a list of top-level columns from the logical plan's
     // output, or in the case of struct expansion (e.g. target=`x` for SELECT x.*) it will give
-    // a seq of Alias wrapping the struct field extraction.
-    val expandedCols = super.expand(input, resolver)
+    // a seq of NamedExpressions corresponding to struct fields.
+    val expandedCols = super.expandStar(parameters)
+    val expandedAttributes = AttributeSeq(expandedCols.map(_.toAttribute))
+
+    // A name with a replacement that matches two copies of one column is ambiguous, as it is for
+    // two different columns with the name. `column` is the column that it resolves to, if any.
+    def failIfNameMatchesCopies(exceptParts: Seq[String], column: Option[Attribute]): Unit = {
+      val copies = columnCopies(exceptParts, column, expandedAttributes.attrs, parameters.resolver)
+      if (copies.size > 1) {
+        throw QueryCompilationErrors.ambiguousReferenceError(
+          UnresolvedAttribute(exceptParts).name, copies)
+      }
+    }
+
+    // With appendMissingReplacements, only the excepts that match a column replace it. The
+    // replacements of the other excepts are appended after the expanded columns.
+    val (presentExcepts, presentReplacements, appendedReplacements) =
+      if (appendMissingReplacements) {
+        val replacementList = replacements match {
+          case Some(list) if list.size == excepts.size => list
+          case _ => throw SparkException.internalError(
+            "Appending missing replacements requires one replacement per except")
+        }
+        val (present, missing) = excepts.zip(replacementList).partition { case (exceptParts, _) =>
+          val column = expandedAttributes.resolve(exceptParts, parameters.resolver)
+          // A name that matches only tagged copies of a column resolves to none of them.
+          if (column.isEmpty) failIfNameMatchesCopies(exceptParts, None)
+          column.isDefined
+        }
+        (present.map(_._1), Some(present.map(_._2)), missing.map(_._2))
+      } else {
+        (excepts, replacements, Nil)
+      }
 
     // resolve except list with respect to the expandedCols
-    val resolvedExcepts = excepts.map { exceptParts =>
-      AttributeSeq(expandedCols.map(_.toAttribute)).resolve(exceptParts, resolver).getOrElse {
-        val orderedCandidates = StringUtils.orderSuggestedIdentifiersBySimilarity(
-          UnresolvedAttribute(exceptParts).name, expandedCols.map(a => a.qualifier :+ a.name))
-        // if target is defined and expandedCols does not include any Attributes, it must be struct
-        // expansion; give message suggesting to use unqualified names of nested fields.
-        throw QueryCompilationErrors
-          .unresolvedColumnError(UnresolvedAttribute(exceptParts).name, orderedCandidates)
-      }
+    val resolvedExcepts = presentExcepts.map { exceptParts =>
+      expandedAttributes
+        .resolve(exceptParts, parameters.resolver)
+        .getOrElse {
+          val orderedCandidates = StringUtils.orderSuggestedIdentifiersBySimilarity(
+            UnresolvedAttribute(exceptParts).name,
+            expandedCols.map(a => a.qualifier :+ a.name)
+          )
+          // if target is defined and expandedCols does not include any Attributes,
+          // it must be struct expansion;
+          // give message suggesting to use unqualified names of nested fields.
+          throw QueryCompilationErrors
+            .unresolvedColumnError(UnresolvedAttribute(exceptParts).name, orderedCandidates)
+        }
     }
 
     // Convert each resolved except into a pair of (col: Attribute, nestedColumn) representing the
@@ -621,6 +742,13 @@ case class UnresolvedStarExceptOrReplace(
     @scala.annotation.tailrec
     def getRootColumn(expr: Expression, nestedColumn: Seq[String] = Nil)
       : (NamedExpression, Seq[String]) = expr match {
+      // A field of a FILE is read through a GetStructField, but a FILE is not a struct whose
+      // fields can be removed.
+      case GetStructField(fileExpr, _, _) if fileExpr.dataType.isInstanceOf[FileType] =>
+        throw new AnalysisException(
+          errorClass = "EXCEPT_NESTED_COLUMN_INVALID_TYPE",
+          messageParameters = Map(
+            "columnName" -> fileExpr.sql, "dataType" -> fileExpr.dataType.toString))
       case GetStructField(fieldExpr, _, Some(fieldName)) =>
         getRootColumn(fieldExpr, fieldName +: nestedColumn)
       case e: NamedExpression => e -> nestedColumn
@@ -637,6 +765,36 @@ case class UnresolvedStarExceptOrReplace(
     val exceptPairs = resolvedExcepts.map {
       case Alias(exceptExpr, name) => getRootColumn(exceptExpr)
       case except: NamedExpression => except -> Seq.empty
+    }
+
+    // group the except pairs by the column they refer to. NOTE: no groupMap until scala 2.13
+    def groupByColumn(excepts: Seq[(NamedExpression, Seq[String])])
+      : AttributeMap[Seq[Seq[String]]] =
+      AttributeMap(excepts.groupBy(_._1.toAttribute).transform((_, v) => v.map(_._2)))
+
+    def overlappingExceptsError(): AnalysisException = new AnalysisException(
+      errorClass = "EXCEPT_OVERLAPPING_COLUMNS",
+      messageParameters = Map("columns" -> presentExcepts.map(_.mkString(".")).mkString(", ")))
+
+    // Each replacement takes the place of the top-level column that its except names.
+    val replacementsByColumn: AttributeMap[NamedExpression] = presentReplacements match {
+      case Some(replacementList) =>
+        assert(exceptPairs.size == replacementList.size,
+          "The number of replacements must be the same as the number of excepts")
+        // Overlapping excepts fail as they do without replacements, before the checks below.
+        if (groupByColumn(exceptPairs).values.exists { nestedExcepts =>
+            nestedExcepts.size > 1 && nestedExcepts.exists(_.isEmpty) }) {
+          throw overlappingExceptsError()
+        }
+        if (exceptPairs.exists { case (_, nestedColumn) => nestedColumn.nonEmpty }) {
+          throw SparkException.internalError(
+            "An EXCEPT name with a replacement must resolve to a top-level column")
+        }
+        presentExcepts.zip(exceptPairs).foreach { case (exceptParts, (column, _)) =>
+          failIfNameMatchesCopies(exceptParts, Some(column.toAttribute))
+        }
+        AttributeMap(exceptPairs.map(_._1.toAttribute).zip(replacementList))
+      case None => AttributeMap.empty
     }
 
     // Filter columns which correspond to ones listed in the except list and return a new list of
@@ -664,17 +822,7 @@ case class UnresolvedStarExceptOrReplace(
     //            remaining case.
     def filterColumns(columns: Seq[NamedExpression], excepts: Seq[(NamedExpression, Seq[String])])
       : Seq[NamedExpression] = {
-      // group the except pairs by the column they refer to. NOTE: no groupMap until scala 2.13
-      val groupedExcepts: AttributeMap[Seq[Seq[String]]] =
-        AttributeMap(excepts.groupBy(_._1.toAttribute).transform((_, v) => v.map(_._2)))
-      // If the 'replacements' list is populated to indicate we should replace excepted columns
-      // with new expressions, we must have the same number of replacements as excepts. Keep an
-      // index to track the current replacement.
-      replacements.foreach { r =>
-        assert(excepts.size == r.size,
-          "The number of replacements must be the same as the number of excepts")
-      }
-      var replacementIndex = 0
+      val groupedExcepts = groupByColumn(excepts)
       // map input columns while searching for the except entry corresponding to the current column
       columns.map(col => col -> groupedExcepts.get(col.toAttribute)).collect {
         // pass through columns that don't match anything in groupedExcepts
@@ -693,27 +841,44 @@ case class UnresolvedStarExceptOrReplace(
           val newExcepts = nestedExcepts.map { nestedExcept =>
             // INVARIANT: we cannot have duplicate column names in nested columns, thus, this `head`
             // will find the one and only column corresponding to the correct extractedField.
-            extractedFields.collectFirst { case col if resolver(col.name, nestedExcept.head) =>
-              col.toAttribute -> nestedExcept.tail
-            }.get
+          extractedFields.collectFirst {
+                case col if parameters.resolver(col.name, nestedExcept.head) =>
+                  col.toAttribute -> nestedExcept.tail
+              }.get
           }
           Alias(CreateStruct(
             filterColumns(extractedFields.toImmutableArraySeq, newExcepts)), col.name)()
         // if there are multiple nestedExcepts but one is empty we must have overlapping except
         // columns. throw an error.
         case (_, Some(nestedExcepts)) if nestedExcepts.size > 1 =>
-          throw new AnalysisException(
-            errorClass = "EXCEPT_OVERLAPPING_COLUMNS",
-            messageParameters = Map(
-              "columns" -> this.excepts.map(_.mkString(".")).mkString(", ")))
+          throw overlappingExceptsError()
         // found a match and the 'replacements' list is populated - replace the column
-        case (_, Some(_)) if replacements.nonEmpty =>
-          replacementIndex += 1
-          replacements.get(replacementIndex - 1)
+        case (col, Some(_)) if presentReplacements.isDefined =>
+          replacementsByColumn.getOrElse(col.toAttribute, throw SparkException.internalError(
+            s"Missing the replacement for the excepted column ${col.name}"))
       }
     }
 
-    filterColumns(expandedCols, exceptPairs)
+    filterColumns(expandedCols, exceptPairs) ++ appendedReplacements
+  }
+
+  /**
+   * Returns the columns in `columns` that `exceptParts` names, counting each copy of a column.
+   * Name resolution finds one `column` for all the copies, and none when the name matches only
+   * tagged copies. A copy is either the same attribute, as in `SELECT x, x`, or a column that the
+   * name matches and that has the `__is_duplicate` tag, which name resolution skips when the name
+   * matches other columns. [[DeduplicateUnionChildOutput]] tags the second copy of a column that
+   * a UNION branch outputs twice, after giving it a new ExprId.
+   */
+  private def columnCopies(
+      exceptParts: Seq[String],
+      column: Option[Attribute],
+      columns: Seq[Attribute],
+      resolver: Resolver): Seq[Attribute] = {
+    columns.filter { c =>
+      column.exists(c.semanticEquals) || (c.metadata.contains("__is_duplicate") &&
+        AttributeSeq(Seq(c)).resolve(exceptParts, resolver).isDefined)
+    }
   }
 }
 
@@ -733,6 +898,8 @@ case class UnresolvedStarWithColumns(
      explicitMetadata: Option[Seq[Metadata]] = None)
   extends UnresolvedStarBase {
 
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_STAR_WITH_COLUMNS)
+
   override def target: Option[Seq[String]] = None
   override def children: Seq[Expression] = exprs
 
@@ -740,7 +907,7 @@ case class UnresolvedStarWithColumns(
       newChildren: IndexedSeq[Expression]): UnresolvedStarWithColumns =
     copy(exprs = newChildren)
 
-  override def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = {
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = {
     assert(colNames.size == exprs.size,
       s"The size of column names: ${colNames.size} isn't equal to " +
         s"the size of expressions: ${exprs.size}")
@@ -750,9 +917,9 @@ case class UnresolvedStarWithColumns(
           s"the size of metadata elements: ${m.size}")
     }
 
-    SchemaUtils.checkColumnNameDuplication(colNames, resolver)
+    SchemaUtils.checkColumnNameDuplication(colNames, parameters.resolver)
 
-    val expandedCols = super.expand(input, resolver)
+    val expandedCols = super.expandStar(parameters)
 
     val columnSeq = explicitMetadata match {
       case Some(ms) => colNames.zip(exprs).zip(ms.map(Some(_)))
@@ -761,7 +928,7 @@ case class UnresolvedStarWithColumns(
 
     val replacedAndExistingColumns = expandedCols.map { field =>
       columnSeq.find { case ((colName, _), _) =>
-        resolver(field.name, colName)
+        parameters.resolver(field.name, colName)
       } match {
         case Some(((colName, expr), m)) => Alias(expr, colName)(explicitMetadata = m)
         case _ => field
@@ -769,7 +936,7 @@ case class UnresolvedStarWithColumns(
     }
 
     val newColumns = columnSeq.filter { case ((colName, _), _) =>
-      !expandedCols.exists(f => resolver(f.name, colName))
+      !expandedCols.exists(f => parameters.resolver(f.name, colName))
     }.map {
       case ((colName, expr), m) => Alias(expr, colName)(explicitMetadata = m)
     }
@@ -794,19 +961,21 @@ case class UnresolvedStarWithColumnsRenames(
     newNames: Seq[String])
   extends LeafExpression with UnresolvedStarBase {
 
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_STAR_WITH_COLUMNS_RENAMES)
+
   override def target: Option[Seq[String]] = None
 
-  override def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = {
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = {
     assert(existingNames.size == newNames.size,
       s"The size of existing column names: ${existingNames.size} isn't equal to " +
         s"the size of new column names: ${newNames.size}")
 
-    val expandedCols = super.expand(input, resolver)
+    val expandedCols = super.expandStar(parameters)
 
     existingNames.zip(newNames).foldLeft(expandedCols) {
       case (attrs, (existingName, newName)) =>
         attrs.map(attr =>
-          if (resolver(attr.name, existingName)) {
+          if (parameters.resolver(attr.name, existingName)) {
             Alias(attr, newName)()
           } else {
             attr
@@ -830,7 +999,10 @@ case class UnresolvedStarWithColumnsRenames(
  *              is a list of identifiers that is the path of the expansion.
  */
 case class UnresolvedStar(target: Option[Seq[String]])
-  extends LeafExpression with UnresolvedStarBase
+  extends LeafExpression with UnresolvedStarBase {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_STAR)
+}
 
 /**
  * Represents all of the input attributes to a given relational operator, for example in
@@ -841,14 +1013,18 @@ case class UnresolvedStar(target: Option[Seq[String]])
  */
 case class UnresolvedRegex(regexPattern: String, table: Option[String], caseSensitive: Boolean)
   extends LeafExpression with Star with Unevaluable {
-  override def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_REGEX)
+
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = {
     val pattern = if (caseSensitive) regexPattern else s"(?i)$regexPattern"
     table match {
       // If there is no table specified, use all input attributes that match expr
-      case None => input.output.filter(_.name.matches(pattern))
+      case None => parameters.childOperatorOutput.filter(_.name.matches(pattern))
       // If there is a table, pick out attributes that are part of this table that match expr
-      case Some(t) => input.output.filter(a => a.qualifier.nonEmpty &&
-        resolver(a.qualifier.last, t)).filter(_.name.matches(pattern))
+      case Some(t) =>
+        parameters.childOperatorOutput.filter(a => a.qualifier.nonEmpty &&
+          parameters.resolver(a.qualifier.last, t)).filter(_.name.matches(pattern))
     }
   }
 
@@ -900,8 +1076,9 @@ case class MultiAlias(child: Expression, names: Seq[String])
  */
 case class ResolvedStar(expressions: Seq[NamedExpression])
   extends LeafExpression with Star with Unevaluable {
+  final override val nodePatterns: Seq[TreePattern] = Seq(RESOLVED_STAR)
   override def newInstance(): NamedExpression = throw new UnresolvedException("newInstance")
-  override def expand(input: LogicalPlan, resolver: Resolver): Seq[NamedExpression] = expressions
+  override def expandStar(parameters: ExpandStarParameters): Seq[NamedExpression] = expressions
   override def toString: String = expressions.mkString("ResolvedStar(", ", ", ")")
 }
 
@@ -1081,9 +1258,14 @@ case class UnresolvedOrdinal(ordinal: Int)
  * @param ordinal ordinal starts from 1, instead of 0
  */
 case class UnresolvedPipeAggregateOrdinal(ordinal: Int)
-  extends LeafExpression with Unevaluable with NonSQLExpression {
-  override def dataType: DataType = throw new UnresolvedException("dataType")
+  extends LeafExpression with NamedExpression with Unevaluable with NonSQLExpression {
+  override def toAttribute: Attribute = throw new UnresolvedException("toAttribute")
+  override def qualifier: Seq[String] = throw new UnresolvedException("qualifier")
+  override def exprId: ExprId = throw new UnresolvedException("exprId")
   override def nullable: Boolean = throw new UnresolvedException("nullable")
+  override def dataType: DataType = throw new UnresolvedException("dataType")
+  override def name: String = throw new UnresolvedException("name")
+  override def newInstance(): NamedExpression = throw new UnresolvedException("newInstance")
   override lazy val resolved = false
 }
 
@@ -1098,6 +1280,49 @@ case class UnresolvedHaving(
   override protected def withNewChildInternal(newChild: LogicalPlan): UnresolvedHaving =
     copy(child = newChild)
   final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_HAVING)
+}
+
+/**
+ * Represents an unresolved QUALIFY clause. It is resolved by the analyzer into a Filter
+ * placed after window functions have been materialized.
+ */
+case class UnresolvedQualify(condition: Expression, child: LogicalPlan) extends UnaryNode {
+  override lazy val resolved: Boolean = false
+  override def output: Seq[Attribute] = child.output
+  override protected def withNewChildInternal(newChild: LogicalPlan): UnresolvedQualify =
+    copy(child = newChild)
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_QUALIFY)
+}
+
+/**
+ * An unresolved logical plan for `dropDuplicates` / `dropDuplicatesWithinWatermark`. It holds the
+ * user-requested deduplication columns (by name, or "all columns") and is resolved by the
+ * `ResolveDeduplicate` analyzer rule into a [[Deduplicate]] / [[DeduplicateWithinWatermark]].
+ *
+ * Resolving the keys in the analyzer (rather than eagerly in the DataFrame API or the Spark Connect
+ * planner) lets both engines share one resolution with a stable key order. A stable order matters
+ * for streaming deduplication, whose state store binds keys by position: a different key order
+ * across restarts would break state-store key-schema compatibility. See SPARK-57489.
+ *
+ * @param keySpec which columns form the deduplication key (an explicit set, or all columns).
+ * @param withinWatermark when true, resolves to `DeduplicateWithinWatermark`.
+ * @param viaSparkClassic whether the deduplication was requested via Spark Classic
+ *   (`Dataset.dropDuplicates*`, true) or Spark Connect (`transformDeduplicate`, false). This only
+ *   matters on the legacy-fallback path, consulted ONLY when the deterministic key order is
+ *   disabled (an existing query restored from a checkpoint that predates this change): Spark
+ *   Classic reproduces its legacy resolution (`toSet`-based dedup, `Set` order) while Spark
+ *   Connect reproduces its own (no dedup, input order). Ignored on the deterministic path.
+ */
+case class UnresolvedDeduplicate(
+    keySpec: DeduplicateKeySpec,
+    withinWatermark: Boolean,
+    viaSparkClassic: Boolean,
+    child: LogicalPlan) extends UnaryNode {
+  override lazy val resolved: Boolean = false
+  override def output: Seq[Attribute] = child.output
+  override protected def withNewChildInternal(newChild: LogicalPlan): UnresolvedDeduplicate =
+    copy(child = newChild)
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_DEDUPLICATE)
 }
 
 /**
@@ -1179,4 +1404,32 @@ trait UnresolvedPlanId extends LeafExpression with Unevaluable {
 
   // Subclasses can override this function to provide more TreePatterns.
   def nodePatternsInternal(): Seq[TreePattern] = Seq()
+}
+
+/**
+ * Logical plan representing execute immediate query.
+ *
+ * @param sqlStmtStr the query expression (first child)
+ * @param args parameters from USING clause (subsequent children)
+ * @param targetVariables variables to store the result of the query
+ */
+case class UnresolvedExecuteImmediate(
+    sqlStmtStr: Expression,
+    args: Seq[Expression],
+    targetVariables: Seq[Expression])
+  extends UnresolvedLeafNode with SupportsSubquery {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(EXECUTE_IMMEDIATE)
+}
+
+case class UnresolvedEventTimeWatermark(
+    eventTimeColExpr: NamedExpression,
+    delay: CalendarInterval,
+    child: LogicalPlan)
+  extends UnresolvedUnaryNode {
+
+  final override val nodePatterns: Seq[TreePattern] = Seq(UNRESOLVED_EVENT_TIME_WATERMARK)
+
+  override protected def withNewChildInternal(
+      newChild: LogicalPlan): UnresolvedEventTimeWatermark = copy(child = newChild)
 }

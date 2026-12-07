@@ -24,10 +24,11 @@ import scala.util.Random
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs._
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.quietly
-import org.apache.spark.sql.execution.streaming.CheckpointFileManager.CancellableFSDataOutputStream
+import org.apache.spark.sql.execution.streaming.checkpointing.{CheckpointFileManager, FileContextBasedCheckpointFileManager, FileSystemBasedCheckpointFileManager, HDFSMetadataLog}
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager.CancellableFSDataOutputStream
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
@@ -39,14 +40,14 @@ abstract class CheckpointFileManagerTests extends SparkFunSuite {
 
   protected def createManager(path: Path): CheckpointFileManager
 
-  private implicit class RichCancellableStream(stream: CancellableFSDataOutputStream) {
+  protected implicit class RichCancellableStream(stream: CancellableFSDataOutputStream) {
     def writeContent(i: Int): CancellableFSDataOutputStream = {
       stream.writeInt(i)
       stream
     }
   }
 
-  private implicit class RichFSDataInputStream(stream: FSDataInputStream) {
+  protected implicit class RichFSDataInputStream(stream: FSDataInputStream) {
     def readContent(): Int = {
       val res = stream.readInt()
       stream.close()
@@ -111,6 +112,7 @@ abstract class CheckpointFileManagerTests extends SparkFunSuite {
         fm.open(path)
       }
       fm.delete(path) // should not throw exception
+      fm.close()
     }
   }
 }
@@ -142,6 +144,82 @@ class CheckpointFileManagerSuite extends SharedSparkSession {
         assert(metadataLog2.get(0) === Some("batch0"))
         assert(metadataLog2.getLatest() === Some(0 -> "batch0"))
         assert(metadataLog2.get(None, Some(0)) === Array(0 -> "batch0"))
+      }
+    }
+  }
+
+  test("SPARK-52824: CheckpointFileManager.create() does not throw InvocationTargetException") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+        classOf[ConstructorFailureTestManager].getName) {
+      val ex = intercept[SparkException] {
+        CheckpointFileManager.create(new Path("/"), spark.sessionState.newHadoopConf())
+      }
+      checkError(
+        ex,
+        condition = "CANNOT_LOAD_CHECKPOINT_FILE_MANAGER.ERROR_LOADING_CLASS",
+        parameters = Map(
+          "path" -> "/",
+          "className" -> classOf[ConstructorFailureTestManager].getName,
+          "msg" -> "java.lang.IllegalStateException: error")
+      )
+    }
+  }
+
+  test("SPARK-52824: CheckpointFileManager.create() throws uncategorized error") {
+    val hadoopConf = spark.sessionState.newHadoopConf()
+    // Set invalid fs.defaultFS to trigger uncategorized error from URI.create
+    hadoopConf.set("fs.defaultFS", "|invalid/")
+    val ex = intercept[SparkException] {
+      CheckpointFileManager.create(new Path("/"), hadoopConf)
+    }
+    checkError(
+      ex,
+      condition = "CANNOT_LOAD_CHECKPOINT_FILE_MANAGER.UNCATEGORIZED",
+      parameters = Map("path" -> "/")
+    )
+  }
+
+  test("SPARK-52824: CheckpointFileManager.create() throws error when class cannot be found") {
+    withSQLConf(
+      SQLConf.STREAMING_CHECKPOINT_FILE_MANAGER_CLASS.parent.key ->
+        "notarealclass") {
+      val ex = intercept[SparkException] {
+        CheckpointFileManager.create(new Path("/"), spark.sessionState.newHadoopConf())
+      }
+      checkError(
+        ex,
+        condition = "CANNOT_LOAD_CHECKPOINT_FILE_MANAGER.ERROR_LOADING_CLASS",
+        parameters = Map(
+          "path" -> "/",
+          "className" -> "notarealclass",
+          "msg" -> "java.lang.ClassNotFoundException: notarealclass")
+      )
+    }
+  }
+
+  test("SPARK-60533: renamed file check detects a rename that did not produce the file") {
+    import LostRenameFileSystem.scheme
+    val hadoopConf = new Configuration()
+    hadoopConf.set(s"fs.$scheme.impl", classOf[LostRenameFileSystem].getName)
+    hadoopConf.set(s"fs.$scheme.impl.disable.cache", "true")
+    withTempDir { temp =>
+      val dir = new Path(s"$scheme://${temp.toURI.getPath}")
+      val fm = new FileSystemBasedCheckpointFileManager(dir, hadoopConf)
+      val file = new Path(dir, "1.delta")
+      def write(): Unit = {
+        val out = fm.createAtomic(file, overwriteIfPossible = true)
+        out.write(1)
+        out.close()
+      }
+
+      // By default, the write succeeds silently and no file is created.
+      write()
+      assert(!fm.exists(file))
+
+      withSQLConf(SQLConf.CHECKPOINT_RENAMEDFILE_CHECK_ENABLED.key -> "true") {
+        val e = intercept[IllegalStateException](write())
+        assert(e.getMessage.contains(s"But $file does not exist"))
       }
     }
   }
@@ -222,6 +300,11 @@ object CreateAtomicTestManager {
   @volatile var cancelCalledInCreateAtomic = false
 }
 
+/** A fake implementation to test constructor failure */
+class ConstructorFailureTestManager(path: Path, hadoopConf: Configuration)
+  extends FileSystemBasedCheckpointFileManager(path, hadoopConf) {
+  throw new IllegalStateException("error")
+}
 
 /**
  * CheckpointFileManagerSuiteFileSystem to test fallback of the CheckpointFileManager
@@ -237,4 +320,15 @@ private class CheckpointFileManagerSuiteFileSystem extends RawLocalFileSystem {
 
 private object CheckpointFileManagerSuiteFileSystem {
   val scheme = s"CheckpointFileManagerSuiteFileSystem${math.abs(Random.nextInt())}"
+}
+
+/** A local file system whose rename reports success without moving the file. */
+private class LostRenameFileSystem extends RawLocalFileSystem {
+  override def getUri: URI = URI.create(s"${LostRenameFileSystem.scheme}:///")
+
+  override def rename(src: Path, dst: Path): Boolean = true
+}
+
+private object LostRenameFileSystem {
+  val scheme = s"LostRenameFileSystem${math.abs(Random.nextInt())}"
 }

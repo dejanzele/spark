@@ -19,21 +19,28 @@ package org.apache.spark.sql.execution.datasources.v2.jdbc
 import scala.util.control.NonFatal
 
 import org.apache.spark.internal.Logging
+import org.apache.spark.internal.LogKeys.{JOIN_CONDITION, JOIN_TYPE, SCHEMA}
 import org.apache.spark.sql.SparkSession
-import org.apache.spark.sql.connector.expressions.{FieldReference, SortOrder}
+import org.apache.spark.sql.catalyst.expressions.V2ExpressionUtils
+import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.connector.expressions.{Expression, FieldReference, GeneralScalarExpression, SortOrder}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.expressions.filter.Predicate
-import org.apache.spark.sql.connector.read.{ScanBuilder, SupportsPushDownAggregates, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters}
+import org.apache.spark.sql.connector.join.JoinType
+import org.apache.spark.sql.connector.read.{SampleMethod, ScanBuilder, SupportsPushDownAggregates, SupportsPushDownJoin, SupportsPushDownLimit, SupportsPushDownOffset, SupportsPushDownRequiredColumns, SupportsPushDownTableSample, SupportsPushDownTopN, SupportsPushDownV2Filters}
 import org.apache.spark.sql.execution.datasources.PartitioningUtils
-import org.apache.spark.sql.execution.datasources.jdbc.{JDBCOptions, JDBCRDD, JDBCRelation}
+import org.apache.spark.sql.execution.datasources.jdbc.{JDBCDatabaseMetadata, JDBCOptions, JDBCPartition, JDBCRDD, JDBCRelation, JdbcUtils}
 import org.apache.spark.sql.execution.datasources.v2.TableSampleInfo
-import org.apache.spark.sql.jdbc.JdbcDialects
+import org.apache.spark.sql.execution.metric.SQLMetric
+import org.apache.spark.sql.jdbc.{JdbcDialects, JdbcSQLQueryBuilder, JoinPushdownAliasGenerator}
 import org.apache.spark.sql.types.StructType
 
 case class JDBCScanBuilder(
     session: SparkSession,
     schema: StructType,
-    jdbcOptions: JDBCOptions)
+    var jdbcOptions: JDBCOptions,
+    additionalMetrics: Map[String, SQLMetric] = Map(),
+    databaseMetadata: Option[JDBCDatabaseMetadata] = None)
   extends ScanBuilder
     with SupportsPushDownV2Filters
     with SupportsPushDownRequiredColumns
@@ -42,6 +49,7 @@ case class JDBCScanBuilder(
     with SupportsPushDownOffset
     with SupportsPushDownTableSample
     with SupportsPushDownTopN
+    with SupportsPushDownJoin
     with Logging {
 
   private val dialect = JdbcDialects.get(jdbcOptions.url)
@@ -52,7 +60,7 @@ case class JDBCScanBuilder(
 
   private var finalSchema = schema
 
-  private var tableSample: Option[TableSampleInfo] = None
+  private var tableSampleClause: Option[String] = None
 
   private var pushedLimit = 0
 
@@ -60,11 +68,32 @@ case class JDBCScanBuilder(
 
   private var sortOrders: Array[String] = Array.empty[String]
 
+  private def containsUnsupportedCharPad(expr: Expression): Boolean = {
+    if (dialect.isSupportedFunction(CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING)) {
+      false
+    } else {
+      def walk(e: Expression): Boolean = e match {
+        case g: GeneralScalarExpression
+            if g.name() == CharVarcharUtils.V2_CHAR_READ_SIDE_PADDING => true
+        case _ => Option(e.children()).exists(_.exists(walk))
+      }
+      walk(expr)
+    }
+  }
+
+  // Compiles under the legacy cast conf value the scan's tasks use.
+  // TODO: the hour, minute or second of a TIMESTAMP is zone-dependent too, but is still pushed.
+  private def compile(expr: Expression): Option[String] =
+    JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+      JdbcUtils.withTimestampPushdown(jdbcOptions)(dialect.compileExpression(expr))
+    }
+
   override def pushPredicates(predicates: Array[Predicate]): Array[Predicate] = {
     if (jdbcOptions.pushDownPredicate) {
-      val (pushed, unSupported) = predicates.partition(dialect.compileExpression(_).isDefined)
+      val (unsupportedCharPad, rest) = predicates.partition(containsUnsupportedCharPad)
+      val (pushed, unSupported) = rest.partition(compile(_).isDefined)
       this.pushedPredicate = pushed
-      unSupported
+      unSupported ++ unsupportedCharPad
     } else {
       predicates
     }
@@ -75,6 +104,8 @@ case class JDBCScanBuilder(
   private var pushedAggregateList: Array[String] = Array()
 
   private var pushedGroupBys: Option[Array[String]] = None
+
+  private var pushedAggregation: Option[Aggregation] = None
 
   override def supportCompletePushDown(aggregation: Aggregation): Boolean = {
     lazy val fieldNames = aggregation.groupByExpressions()(0) match {
@@ -88,11 +119,15 @@ case class JDBCScanBuilder(
 
   override def pushAggregation(aggregation: Aggregation): Boolean = {
     if (!jdbcOptions.pushDownAggregate) return false
+    if (aggregation.aggregateExpressions.exists(containsUnsupportedCharPad) ||
+        aggregation.groupByExpressions.exists(containsUnsupportedCharPad)) {
+      return false
+    }
 
-    val compiledAggs = aggregation.aggregateExpressions.flatMap(dialect.compileExpression)
+    val compiledAggs = aggregation.aggregateExpressions.flatMap(compile)
     if (compiledAggs.length != aggregation.aggregateExpressions.length) return false
 
-    val compiledGroupBys = aggregation.groupByExpressions.flatMap(dialect.compileExpression)
+    val compiledGroupBys = aggregation.groupByExpressions.flatMap(compile)
     if (compiledGroupBys.length != aggregation.groupByExpressions.length) return false
 
     // The column names here are already quoted and can be used to build sql string directly.
@@ -113,6 +148,7 @@ case class JDBCScanBuilder(
       finalSchema = JDBCRDD.getQueryOutputSchema(aggQuery, jdbcOptions, dialect)
       pushedAggregateList = selectList
       pushedGroupBys = Some(compiledGroupBys)
+      pushedAggregation = Some(aggregation)
       true
     } catch {
       case NonFatal(e) =>
@@ -121,14 +157,175 @@ case class JDBCScanBuilder(
     }
   }
 
+  // TODO: currently we check that all the options are same (besides dbtable and query options).
+  // That is too strict, so in the future we should relax this check by asserting only specific
+  // options are some (e.g. host, port, username, password, database...).
+  // Also, we need to check if join is done on 2 tables from 2 different databases within same
+  // host. These shouldn't be allowed.
+  override def isOtherSideCompatibleForJoin(other: SupportsPushDownJoin): Boolean = {
+    if (!jdbcOptions.pushDownJoin ||
+        !dialect.supportsJoin ||
+        !other.isInstanceOf[JDBCScanBuilder]) {
+      return false
+    }
+
+    val filteredJDBCOptions = jdbcOptions.parameters -
+      JDBCOptions.JDBC_TABLE_NAME -
+      JDBCOptions.JDBC_QUERY_STRING
+
+    val otherSideFilteredJDBCOptions = other.asInstanceOf[JDBCScanBuilder].jdbcOptions.parameters -
+      JDBCOptions.JDBC_TABLE_NAME -
+      JDBCOptions.JDBC_QUERY_STRING
+
+    filteredJDBCOptions == otherSideFilteredJDBCOptions
+  }
+
+  /**
+   * Helper method to calculate StructType based on the SupportsPushDownJoin.ColumnWithAlias and
+   * the given schema.
+   *
+   * If ColumnWithAlias object has defined alias, new field with new name being equal to alias
+   * should be returned. Otherwise, original field is returned.
+   */
+  private def calculateJoinOutputSchema(
+      columnsWithAliases: Array[SupportsPushDownJoin.ColumnWithAlias],
+      schema: StructType): StructType = {
+    var newSchema = StructType(Seq())
+    columnsWithAliases.foreach { columnWithAlias =>
+      val colName = columnWithAlias.colName()
+      val alias = columnWithAlias.alias()
+      val field = schema(colName)
+
+      if (alias == null) {
+        newSchema = newSchema.add(field)
+      } else {
+        newSchema = newSchema.add(alias, field.dataType, field.nullable, field.metadata)
+      }
+    }
+
+    newSchema
+  }
+
+  override def pushDownJoin(
+      other: SupportsPushDownJoin,
+      joinType: JoinType,
+      leftSideRequiredColumnsWithAliases: Array[SupportsPushDownJoin.ColumnWithAlias],
+      rightSideRequiredColumnsWithAliases: Array[SupportsPushDownJoin.ColumnWithAlias],
+      condition: Predicate ): Boolean = {
+    if (!jdbcOptions.pushDownJoin || !dialect.supportsJoin) {
+      return false
+    }
+
+    // Join pushdown uses the query option, which cannot be combined with partitionColumn.
+    if (jdbcOptions.partitionColumn.isDefined) {
+      logDebug("Skipping JDBC join pushdown because partitionColumn is defined.")
+      return false
+    }
+
+    val joinTypeStringOption = joinType match {
+      case JoinType.INNER_JOIN => Some("INNER JOIN")
+      case JoinType.LEFT_OUTER_JOIN => Some("LEFT JOIN")
+      case JoinType.RIGHT_OUTER_JOIN => Some("RIGHT JOIN")
+      case _ => None
+    }
+    if (!joinTypeStringOption.isDefined) {
+      logError(log"Failed to push down join to JDBC due to unsupported join type " +
+        log"${MDC(JOIN_TYPE, joinType)}")
+      return false
+    }
+
+    if (containsUnsupportedCharPad(condition)) {
+      return false
+    }
+
+    val compiledCondition = compile(condition)
+    if (!compiledCondition.isDefined) {
+      logError(log"Failed to push down join to JDBC due to unsupported join condition " +
+        log"${MDC(JOIN_CONDITION, condition)}")
+      return false
+    }
+
+    val otherJdbcScanBuilder = other.asInstanceOf[JDBCScanBuilder]
+
+    // requiredSchema will become the finalSchema of this JDBCScanBuilder
+    var requiredSchema = StructType(Seq())
+    requiredSchema = calculateJoinOutputSchema(leftSideRequiredColumnsWithAliases, finalSchema)
+    requiredSchema = requiredSchema.merge(
+      calculateJoinOutputSchema(
+        rightSideRequiredColumnsWithAliases,
+        otherJdbcScanBuilder.finalSchema
+      )
+    )
+
+    val joinOutputColumns = requiredSchema.fields.map(f => dialect.quoteIdentifier(f.name))
+    val conditionString = compiledCondition.get
+
+    // Get left side and right side of join sql query builders and recursively build them when
+    // crafting join sql query.
+    val leftSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(jdbcOptions)(
+      getJoinPushdownJdbcSQLBuilder(leftSideRequiredColumnsWithAliases))
+    val otherSideJdbcSQLBuilder = JdbcUtils.withTimestampPushdown(otherJdbcScanBuilder.jdbcOptions)(
+      otherJdbcScanBuilder.getJoinPushdownJdbcSQLBuilder(rightSideRequiredColumnsWithAliases))
+
+    val joinQuery = dialect
+      .getJdbcSQLQueryBuilder(jdbcOptions)
+      .withJoin(
+        leftSideJdbcSQLBuilder,
+        otherSideJdbcSQLBuilder,
+        JoinPushdownAliasGenerator.getSubqueryQualifier,
+        JoinPushdownAliasGenerator.getSubqueryQualifier,
+        joinOutputColumns,
+        joinTypeStringOption.get,
+        conditionString
+      )
+      .build()
+
+    val newJdbcOptionsMap = jdbcOptions.parameters.originalMap +
+      (JDBCOptions.JDBC_QUERY_STRING -> joinQuery) - JDBCOptions.JDBC_TABLE_NAME
+
+    jdbcOptions = new JDBCOptions(newJdbcOptionsMap)
+    finalSchema = requiredSchema
+    logInfo(log"Updated JDBC schema due to join pushdown. " +
+      log"New schema: ${MDC(SCHEMA, finalSchema.toDDL)}")
+
+    // We need to reset the pushedPredicate because it has already been consumed in previously
+    // crafted SQL query.
+    pushedPredicate = Array.empty[Predicate]
+    // Table sample is pushed down already as well, so we need to reset it to None to not push it
+    // down again when join pushdown is triggered again on this JDBCScanBuilder.
+    tableSampleClause = None
+
+    true
+  }
+
+  def getJoinPushdownJdbcSQLBuilder(
+      columnsWithAliases: Array[SupportsPushDownJoin.ColumnWithAlias]): JdbcSQLQueryBuilder = {
+    val quotedColumns = columnsWithAliases.map(col => dialect.quoteIdentifier(col.colName()))
+    val quotedAliases = columnsWithAliases
+      .map(col => Option(col.alias()).map(dialect.quoteIdentifier))
+
+    val builder = JdbcUtils.withLegacyIntegralCastPushdown(jdbcOptions.legacyIntegralCastPushdown) {
+      dialect
+        .getJdbcSQLQueryBuilder(jdbcOptions)
+        .withPredicates(pushedPredicate, JDBCPartition(whereClause = null, idx = 1))
+        .withAliasedColumns(quotedColumns, quotedAliases)
+    }
+
+    tableSampleClause.foreach(builder.withTableSampleClause)
+    builder
+  }
+
   override def pushTableSample(
       lowerBound: Double,
       upperBound: Double,
       withReplacement: Boolean,
-      seed: Long): Boolean = {
-    if (jdbcOptions.pushDownTableSample && dialect.supportsTableSample) {
-      this.tableSample = Some(TableSampleInfo(lowerBound, upperBound, withReplacement, seed))
-      return true
+      seed: Long,
+      sampleMethod: SampleMethod): Boolean = {
+    if (jdbcOptions.pushDownTableSample) {
+      val sample = TableSampleInfo(
+        lowerBound, upperBound, withReplacement, seed, V2ExpressionUtils.toCatalyst(sampleMethod))
+      this.tableSampleClause = dialect.compileTableSample(sample)
+      return this.tableSampleClause.isDefined
     }
     false
   }
@@ -156,7 +353,9 @@ case class JDBCScanBuilder(
 
   override def pushTopN(orders: Array[SortOrder], limit: Int): Boolean = {
     if (jdbcOptions.pushDownLimit) {
-      val compiledOrders = orders.flatMap(dialect.compileExpression(_))
+      if (orders.exists(containsUnsupportedCharPad)) return false
+      if (!dialect.supportsTopN(orders, pushedAggregation)) return false
+      val compiledOrders = orders.flatMap(compile)
       if (orders.length != compiledOrders.length) return false
       pushedLimit = limit
       sortOrders = compiledOrders
@@ -191,7 +390,9 @@ case class JDBCScanBuilder(
     // "DEPT","NAME",MAX("SALARY"),MIN("BONUS"), instead of getting column names from
     // prunedSchema and quote them (will become "MAX(SALARY)", "MIN(BONUS)" and can't
     // be used in sql string.
-    JDBCScan(JDBCRelation(schema, parts, jdbcOptions)(session), finalSchema, pushedPredicate,
-      pushedAggregateList, pushedGroupBys, tableSample, pushedLimit, sortOrders, pushedOffset)
+    JDBCScan(JDBCRelation(schema, parts, jdbcOptions, additionalMetrics)(session, databaseMetadata),
+      finalSchema, pushedPredicate, pushedAggregateList, pushedGroupBys,
+      tableSampleClause, pushedLimit, sortOrders, pushedOffset)
   }
+
 }

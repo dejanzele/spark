@@ -24,7 +24,7 @@ import java.util.{Date, Locale}
 
 import scala.reflect.ClassTag
 
-import org.apache.hadoop.conf.{Configurable, Configuration}
+import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.hdfs.BlockMissingException
 import org.apache.hadoop.io.compress.CompressionCodecFactory
 import org.apache.hadoop.mapred._
@@ -39,7 +39,7 @@ import org.apache.spark.annotation.DeveloperApi
 import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.deploy.SparkHadoopUtil
 import org.apache.spark.errors.SparkCoreErrors
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config._
 import org.apache.spark.rdd.HadoopRDD.HadoopMapPartitionsWithSplitRDD
@@ -112,9 +112,13 @@ class HadoopRDD[K, V](
     ignoreMissingFiles: Boolean)
   extends RDD[(K, V)](sc, Nil) with Logging {
 
-  if (initLocalJobConfFuncOpt.isDefined) {
-    sparkContext.clean(initLocalJobConfFuncOpt.get)
-  }
+  // `clean` may return a new closure instead of cleaning it in place, so keep the returned
+  // one. A constructor parameter becomes a field only when it is read outside the constructor.
+  // `initLocalJobConfFuncOpt` is read only here, so the compiler does not generate a field for
+  // it and the uncleaned closure is not serialized with the RDD. Any read outside the
+  // constructor would re-add the field.
+  private val cleanedInitLocalJobConfFuncOpt: Option[JobConf => Unit] =
+    initLocalJobConfFuncOpt.map(sparkContext.clean(_))
 
   def this(
       sc: SparkContext,
@@ -146,8 +150,7 @@ class HadoopRDD[K, V](
       minPartitions: Int) = {
     this(
       sc,
-      sc.broadcast(new SerializableConfiguration(conf))
-        .asInstanceOf[Broadcast[SerializableConfiguration]],
+      SerializableConfiguration.broadcast(sc, conf),
       initLocalJobConfFuncOpt = None,
       inputFormatClass,
       keyClass,
@@ -181,7 +184,7 @@ class HadoopRDD[K, V](
         logDebug("Cloning Hadoop Configuration")
         val newJobConf = new JobConf(conf)
         if (!conf.isInstanceOf[JobConf]) {
-          initLocalJobConfFuncOpt.foreach(f => f(newJobConf))
+          cleanedInitLocalJobConfFuncOpt.foreach(f => f(newJobConf))
         }
         newJobConf
       }
@@ -206,7 +209,7 @@ class HadoopRDD[K, V](
               HadoopRDD.CONFIGURATION_INSTANTIATION_LOCK.synchronized {
                 logDebug("Creating new JobConf and caching it for later re-use")
                 val newJobConf = new JobConf(conf)
-                initLocalJobConfFuncOpt.foreach(f => f(newJobConf))
+                cleanedInitLocalJobConfFuncOpt.foreach(f => f(newJobConf))
                 HadoopRDD.putCachedMetadata(jobConfCacheKey, newJobConf)
                 newJobConf
               }
@@ -215,14 +218,13 @@ class HadoopRDD[K, V](
     }
   }
 
-  protected def getInputFormat(conf: JobConf): InputFormat[K, V] = {
-    val newInputFormat = ReflectionUtils.newInstance(inputFormatClass.asInstanceOf[Class[_]], conf)
+  protected def getInputFormat(conf: JobConf): InputFormat[K, V] = try {
+    ReflectionUtils.newInstance(inputFormatClass.asInstanceOf[Class[_]], conf)
       .asInstanceOf[InputFormat[K, V]]
-    newInputFormat match {
-      case c: Configurable => c.setConf(conf)
-      case _ =>
-    }
-    newInputFormat
+  } catch {
+    case r: RuntimeException
+      if r.getCause != null && r.getCause.isInstanceOf[InstantiationException] =>
+      throw new RuntimeException(s"Failed to instantiate ${inputFormatClass.getName}", r.getCause)
   }
 
   override def getPartitions: Array[Partition] = {

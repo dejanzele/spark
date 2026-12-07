@@ -16,8 +16,10 @@
  */
 package org.apache.spark.sql.connect.planner
 
+import java.io.SequenceInputStream
 import java.util.UUID
 import java.util.concurrent.Semaphore
+import java.util.concurrent.atomic.AtomicInteger
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
@@ -30,7 +32,6 @@ import org.apache.arrow.memory.RootAllocator
 import org.apache.arrow.vector.{BigIntVector, Float8Vector}
 import org.apache.arrow.vector.ipc.ArrowStreamReader
 import org.mockito.Mockito.when
-import org.scalatest.Tag
 import org.scalatest.concurrent.Eventually
 import org.scalatest.time.SpanSugar.convertIntToGrainOfTime
 import org.scalatestplus.mockito.MockitoSugar
@@ -42,6 +43,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.scheduler.{SparkListener, SparkListenerEvent}
 import org.apache.spark.sql.catalyst.expressions.{GenericInternalRow, UnsafeProjection}
 import org.apache.spark.sql.connect.SparkConnectTestUtils
+import org.apache.spark.sql.connect.client.SparkConnectClient
 import org.apache.spark.sql.connect.common.DataTypeProtoConverter
 import org.apache.spark.sql.connect.config.Connect
 import org.apache.spark.sql.connect.dsl.MockRemoteSession
@@ -65,8 +67,26 @@ class SparkConnectServiceSuite
     with Logging
     with SparkConnectPlanTest {
 
+  override def beforeEach(): Unit = {
+    super.beforeEach()
+    SparkConnectService.sessionManager.invalidateAllSessions()
+    SparkConnectService.sessionManager.initializeBaseSession(() => spark.newSession())
+  }
+
   private def sparkSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
   private def DEFAULT_UUID = UUID.fromString("89ea6117-1f45-4c03-ae27-f47c6aded093")
+
+  test("Spark version advertises server-side Maven resolution") {
+    val request = proto.AnalyzePlanRequest
+      .newBuilder()
+      .setSparkVersion(proto.AnalyzePlanRequest.SparkVersion.newBuilder())
+      .build()
+    val response = new SparkConnectAnalyzeHandler(null).process(request, sparkSessionHolder)
+
+    assert(
+      response.getSparkVersion.getCapabilitiesList.asScala
+        .contains(SparkConnectClient.SERVER_SIDE_MAVEN_ARTIFACTS_CAPABILITY))
+  }
 
   test("Test schema in analyze response") {
     withTable("test") {
@@ -193,10 +213,11 @@ class SparkConnectServiceSuite
           }
 
           override def onCompleted(): Unit = {
+            verifyEvents.onCompleted(Some(100))
             done = true
           }
         })
-      verifyEvents.onCompleted(Some(100))
+      verifyEvents.assertClosed()
       // The current implementation is expected to be blocking. This is here to make sure it is.
       assert(done)
 
@@ -294,10 +315,11 @@ class SparkConnectServiceSuite
           }
 
           override def onCompleted(): Unit = {
+            verifyEvents.onCompleted(Some(6))
             done = true
           }
         })
-      verifyEvents.onCompleted(Some(6))
+      verifyEvents.assertClosed()
       // The current implementation is expected to be blocking. This is here to make sure it is.
       assert(done)
 
@@ -373,6 +395,153 @@ class SparkConnectServiceSuite
         assert(batch.getData.size() <= batchSize * 0.7)
       }
     }
+  }
+
+  Seq((Some(1024), None), (None, Some(1024))).foreach {
+    // Two cases are tested here:
+    // (a) client preferred chunk size is set: the server should respect it
+    // (b) client preferred chunk size is not set: the server should use its own max chunk size
+    case (preferredChunkSizeOption, maxChunkSizeOption) =>
+      test(
+        s"Arrow batch chunking with preferredMaxChunkSize=$preferredChunkSizeOption, " +
+          s"maxChunkSize=$maxChunkSizeOption") {
+        withEvents { verifyEvents =>
+          val maxChunkSizeConfigValue = maxChunkSizeOption match {
+            case Some(maxChunkSize) => maxChunkSize.toString
+            case None => Connect.CONNECT_SESSION_RESULT_CHUNKING_MAX_CHUNK_SIZE.defaultValueString
+          }
+          withSparkConf(
+            Connect.CONNECT_SESSION_RESULT_CHUNKING_MAX_CHUNK_SIZE.key ->
+              maxChunkSizeConfigValue) {
+            val instance = new SparkConnectService(false)
+            val connect = new MockRemoteSession()
+            val context = proto.UserContext
+              .newBuilder()
+              .setUserId("c1")
+              .build()
+            val plan = proto.Plan
+              .newBuilder()
+              .setRoot(
+                connect.sql("select id, CAST(id + 0.5 AS DOUBLE) from range(0, 2000, 1, 4)"))
+              .build()
+            val request = proto.ExecutePlanRequest
+              .newBuilder()
+              .setPlan(plan)
+              .addRequestOptions(
+                proto.ExecutePlanRequest.RequestOption
+                  .newBuilder()
+                  .setResultChunkingOptions({
+                    val builder = proto.ResultChunkingOptions
+                      .newBuilder()
+                      .setAllowArrowBatchChunking(true)
+                    preferredChunkSizeOption.foreach { size =>
+                      builder.setPreferredArrowChunkSize(size.toLong)
+                    }
+                    builder.build()
+                  })
+                  .build())
+              .setUserContext(context)
+              .setSessionId(UUID.randomUUID.toString())
+              .build()
+
+            // Execute plan.
+            var done = false
+            val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+            instance.executePlan(
+              request,
+              new StreamObserver[proto.ExecutePlanResponse] {
+                override def onNext(v: proto.ExecutePlanResponse): Unit = {
+                  responses += v
+                  verifyEvents.onNext(v)
+                }
+
+                override def onError(throwable: Throwable): Unit = {
+                  verifyEvents.onError(throwable)
+                  throw throwable
+                }
+
+                override def onCompleted(): Unit = {
+                  done = true
+                }
+              })
+            verifyEvents.onCompleted(Some(2000))
+            // The current implementation is expected to be blocking. This is here to make sure it
+            // is.
+            assert(done)
+
+            // ArrowBatch chunks of 4 partitions + Metrics + optional progress messages
+            val filteredResponses = responses.filter(!_.hasExecutionProgress)
+
+            // Make sure the first response is schema only
+            val head = filteredResponses.head
+            assert(head.hasSchema && !head.hasArrowBatch && !head.hasMetrics)
+
+            // Make sure the last response is metrics only
+            val last = filteredResponses.last
+            assert(last.hasMetrics && !last.hasSchema && !last.hasArrowBatch)
+
+            val allocator = new RootAllocator()
+
+            // Check the 'data' batches
+            val arrowResponseQueue = mutable.Queue(filteredResponses.tail.dropRight(1).toSeq: _*)
+
+            def dequeueNextBatch(): List[proto.ExecutePlanResponse] = {
+              if (arrowResponseQueue.isEmpty) return Nil
+              val n = arrowResponseQueue.front.getArrowBatch.getNumChunksInBatch.toInt
+              List.fill(n)(arrowResponseQueue.dequeue())
+            }
+
+            var batchCount = 0
+            var expectedId = 0L
+            var previousEId = 0.0d
+            while (arrowResponseQueue.nonEmpty) {
+              val batch = dequeueNextBatch()
+              // In this example, the max chunk size is set to a small value, so each Arrow batch
+              // should be split into multiple chunks.
+              assert(batch.size > 5)
+              batchCount += 1
+
+              val rowCount = batch.head.getArrowBatch.getRowCount
+              val rowStartOffset = batch.head.getArrowBatch.getStartOffset
+              batch.zipWithIndex.foreach { case (chunk, chunkIndex) =>
+                assert(chunk.getArrowBatch.getChunkIndex == chunkIndex)
+                assert(chunk.getArrowBatch.getNumChunksInBatch == batch.size)
+                assert(chunk.getArrowBatch.getRowCount == rowCount)
+                assert(chunk.getArrowBatch.getStartOffset == rowStartOffset)
+                assert(chunk.getArrowBatch.getData != null)
+                assert(!chunk.getArrowBatch.getData.isEmpty)
+                assert(
+                  chunk.getArrowBatch.getData.size() <= preferredChunkSizeOption.getOrElse(
+                    maxChunkSizeOption.get))
+              }
+
+              // Reassemble the chunks into a single Arrow batch and validate its content.
+              val input = new SequenceInputStream(
+                batch.iterator.map(_.getArrowBatch.getData.newInput()).asJavaEnumeration)
+              val reader = new ArrowStreamReader(input, allocator)
+              while (reader.loadNextBatch()) {
+                val root = reader.getVectorSchemaRoot
+                val idVector = root.getVector(0).asInstanceOf[BigIntVector]
+                val eidVector = root.getVector(1).asInstanceOf[Float8Vector]
+                val numRows = root.getRowCount
+                var i = 0
+                while (i < numRows) {
+                  assert(idVector.get(i) == expectedId)
+                  expectedId += 1
+                  val eid = eidVector.get(i)
+                  assert(eid > previousEId)
+                  previousEId = eid
+                  i += 1
+                }
+              }
+              reader.close()
+            }
+            // There are 4 batches (partitions) in total.
+            assert(batchCount == 4)
+            allocator.close()
+          }
+        }
+      }
   }
 
   gridTest("SPARK-43923: commands send events")(
@@ -530,10 +699,11 @@ class SparkConnectServiceSuite
           }
 
           override def onCompleted(): Unit = {
+            verifyEvents.onCompleted(producedNumRows)
             done = true
           }
         })
-      verifyEvents.onCompleted(producedNumRows)
+      verifyEvents.assertClosed()
       // The current implementation is expected to be blocking.
       // This is here to make sure it is.
       assert(done)
@@ -621,7 +791,7 @@ class SparkConnectServiceSuite
           }
         })
       thread.join()
-      verifyEvents.onCompleted()
+      verifyEvents.assertClosed()
     }
   }
 
@@ -684,7 +854,79 @@ class SparkConnectServiceSuite
           }
         })
       assert(failures.isEmpty, s"this should have no failures but got $failures")
-      verifyEvents.onCompleted()
+      verifyEvents.assertClosed()
+    }
+  }
+
+  test("SPARK-51818: AnalyzePlanRequest does not execute the command") {
+    withTable("test") {
+      spark.sql("""
+                  | CREATE TABLE test (col1 INT, col2 STRING)
+                  |""".stripMargin)
+      val sqlString = "DROP TABLE test"
+      val plan = proto.Plan
+        .newBuilder()
+        .setRoot(
+          proto.Relation
+            .newBuilder()
+            .setCommon(proto.RelationCommon.newBuilder().setPlanId(1))
+            .setSql(proto.SQL.newBuilder().setQuery(sqlString).build())
+            .build())
+        .build()
+
+      val handler = new SparkConnectAnalyzeHandler(null)
+
+      val request = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setExplain(
+          proto.AnalyzePlanRequest.Explain
+            .newBuilder()
+            .setPlan(plan)
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+            .build())
+        .build()
+
+      handler.process(request, sparkSessionHolder)
+
+      // assert that table was not dropped
+      val tableExists = spark.catalog.tableExists("test")
+      assert(tableExists, "Table test should still exist after analyze request of DROP TABLE")
+    }
+  }
+
+  test("SPARK-59689: AnalyzePlanRequest does not execute an EXECUTE IMMEDIATE command payload") {
+    withTable("ei_analyze") {
+      spark.sql("CREATE TABLE ei_analyze (col1 INT, col2 STRING)")
+      // The command payload is deferred to the execution level, so analyzing the EXECUTE IMMEDIATE
+      // via the Connect analyze path (CommandExecutionMode.SKIP) must not run the DROP.
+      val sqlString = "EXECUTE IMMEDIATE 'DROP TABLE ei_analyze'"
+      val plan = proto.Plan
+        .newBuilder()
+        .setRoot(
+          proto.Relation
+            .newBuilder()
+            .setCommon(proto.RelationCommon.newBuilder().setPlanId(1))
+            .setSql(proto.SQL.newBuilder().setQuery(sqlString).build())
+            .build())
+        .build()
+
+      val handler = new SparkConnectAnalyzeHandler(null)
+
+      val request = proto.AnalyzePlanRequest
+        .newBuilder()
+        .setExplain(
+          proto.AnalyzePlanRequest.Explain
+            .newBuilder()
+            .setPlan(plan)
+            .setExplainMode(proto.AnalyzePlanRequest.Explain.ExplainMode.EXPLAIN_MODE_EXTENDED)
+            .build())
+        .build()
+
+      handler.process(request, sparkSessionHolder)
+
+      assert(
+        spark.catalog.tableExists("ei_analyze"),
+        "EXECUTE IMMEDIATE command payload must not run during a Connect analyze request")
     }
   }
 
@@ -814,6 +1056,171 @@ class SparkConnectServiceSuite
     }
   }
 
+  test("SPARK-55887: Use executeCollect for limit to avoid full scan") {
+    // Create a range with 100 partitions
+    val numPartitions = 100
+    val plan = proto.Plan
+      .newBuilder()
+      .setRoot(
+        proto.Relation
+          .newBuilder()
+          .setRange(
+            proto.Range
+              .newBuilder()
+              .setStart(0L)
+              .setEnd(10000L)
+              .setStep(1L)
+              .setNumPartitions(numPartitions)))
+      .build()
+
+    // Apply limit(1) - this corresponds to head(1)
+    val limitRelation = proto.Relation
+      .newBuilder()
+      .setLimit(
+        proto.Limit
+          .newBuilder()
+          .setInput(plan.getRoot)
+          .setLimit(1))
+      .build()
+    val limitPlan = proto.Plan.newBuilder().setRoot(limitRelation).build()
+
+    val sessionId = UUID.randomUUID.toString
+    val context = proto.UserContext.newBuilder().setUserId("c1").build()
+    val request = proto.ExecutePlanRequest
+      .newBuilder()
+      .setPlan(limitPlan)
+      .setUserContext(context)
+      .setSessionId(sessionId)
+      .build()
+
+    // Capture job execution metrics
+    val numTasks = new AtomicInteger(0)
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit = {
+        numTasks.incrementAndGet()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+
+    try {
+      val instance = new SparkConnectService(false)
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      @volatile var done = false
+      instance.executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = { done = true }
+        })
+
+      // Wait for completion
+      Eventually.eventually(timeout(10.seconds)) {
+        assert(done)
+      }
+
+      // Verify result
+      assert(responses.exists(_.hasArrowBatch))
+
+      // Wait for listener bus to process all events
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+
+      // Verify optimization:
+      // If executeCollect/executeTake is used, it should only scan the first partition (1 task).
+      // If execute() is used, it might scan all partitions (100 tasks) for LocalLimit
+      // or trigger Shuffle.
+      // We expect significantly fewer tasks than numPartitions.
+      assert(
+        numTasks.get() < numPartitions,
+        s"Expected fewer tasks than partitions ($numPartitions), but got ${numTasks.get()}")
+      assert(numTasks.get() >= 1)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
+  test("SPARK-55887: Use executeCollect for tail to avoid full scan") {
+    // Create a range with 100 partitions
+    val numPartitions = 100
+    val plan = proto.Plan
+      .newBuilder()
+      .setRoot(
+        proto.Relation
+          .newBuilder()
+          .setRange(
+            proto.Range
+              .newBuilder()
+              .setStart(0L)
+              .setEnd(10000L)
+              .setStep(1L)
+              .setNumPartitions(numPartitions)))
+      .build()
+
+    // Apply tail(1)
+    val tailRelation = proto.Relation
+      .newBuilder()
+      .setTail(
+        proto.Tail
+          .newBuilder()
+          .setInput(plan.getRoot)
+          .setLimit(1))
+      .build()
+    val tailPlan = proto.Plan.newBuilder().setRoot(tailRelation).build()
+
+    val sessionId = UUID.randomUUID.toString
+    val context = proto.UserContext.newBuilder().setUserId("c1").build()
+    val request = proto.ExecutePlanRequest
+      .newBuilder()
+      .setPlan(tailPlan)
+      .setUserContext(context)
+      .setSessionId(sessionId)
+      .build()
+
+    // Capture job execution metrics
+    val numTasks = new AtomicInteger(0)
+    val listener = new SparkListener {
+      override def onTaskEnd(taskEnd: org.apache.spark.scheduler.SparkListenerTaskEnd): Unit = {
+        numTasks.incrementAndGet()
+      }
+    }
+    spark.sparkContext.addSparkListener(listener)
+
+    try {
+      val instance = new SparkConnectService(false)
+      val responses = mutable.Buffer.empty[proto.ExecutePlanResponse]
+      @volatile var done = false
+      instance.executePlan(
+        request,
+        new StreamObserver[proto.ExecutePlanResponse] {
+          override def onNext(v: proto.ExecutePlanResponse): Unit = responses += v
+          override def onError(t: Throwable): Unit = throw t
+          override def onCompleted(): Unit = { done = true }
+        })
+
+      // Wait for completion
+      Eventually.eventually(timeout(10.seconds)) {
+        assert(done)
+      }
+
+      // Verify result
+      assert(responses.exists(_.hasArrowBatch))
+
+      // Wait for listener bus to process all events
+      spark.sparkContext.listenerBus.waitUntilEmpty()
+
+      // Verify optimization:
+      // If executeCollect/executeTail is used, it should only scan the last partition (1 task).
+      // If execute() is used, it might scan all partitions (100 tasks) or trigger Shuffle.
+      // We expect significantly fewer tasks than numPartitions.
+      assert(
+        numTasks.get() < numPartitions,
+        s"Expected fewer tasks than partitions ($numPartitions), but got ${numTasks.get()}")
+      assert(numTasks.get() >= 1)
+    } finally {
+      spark.sparkContext.removeSparkListener(listener)
+    }
+  }
+
   protected def withCommandTest(sessionId: String)(f: VerifyEvents => Unit): Unit = {
     withView("testview") {
       withTable("testcat.testtable") {
@@ -861,13 +1268,6 @@ class SparkConnectServiceSuite
     }
   }
 
-  protected def gridTest[A](testNamePrefix: String, testTags: Tag*)(params: Seq[A])(
-      testFun: A => Unit): Unit = {
-    for (param <- params) {
-      test(testNamePrefix + s" ($param)", testTags: _*)(testFun(param))
-    }
-  }
-
   class VerifyEvents(val sparkContext: SparkContext) {
     val listener: MockSparkListener = new MockSparkListener()
     val listenerBus = sparkContext.listenerBus
@@ -883,19 +1283,22 @@ class SparkConnectServiceSuite
       }
     }
     def onNext(v: proto.ExecutePlanResponse): Unit = {
-      if (v.hasSchema) {
-        assert(executeHolder.eventsManager.status == ExecuteStatus.Analyzed)
-      }
       if (v.hasMetrics) {
         assert(executeHolder.eventsManager.status == ExecuteStatus.Finished)
       }
     }
     def onError(throwable: Throwable): Unit = {
       assert(executeHolder.eventsManager.hasCanceled.isEmpty)
-      assert(executeHolder.eventsManager.hasError.isDefined)
+      Eventually.eventually(EVENT_WAIT_TIMEOUT) {
+        assert(
+          executeHolder.eventsManager.hasError.isDefined,
+          s"Error has not been recorded in events manager within $EVENT_WAIT_TIMEOUT")
+      }
     }
     def onCompleted(producedRowCount: Option[Long] = None): Unit = {
       assert(executeHolder.eventsManager.getProducedRowCount == producedRowCount)
+    }
+    def assertClosed(): Unit = {
       // The eventsManager is closed asynchronously
       Eventually.eventually(EVENT_WAIT_TIMEOUT) {
         assert(

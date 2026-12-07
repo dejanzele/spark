@@ -19,25 +19,28 @@ package org.apache.spark.sql.connect.planner
 
 import scala.jdk.CollectionConverters._
 
-import com.google.protobuf.ByteString
+import com.google.protobuf.{Any, ByteString, StringValue}
 
-import org.apache.spark.SparkFunSuite
+import org.apache.spark.{SparkException, SparkFunSuite}
 import org.apache.spark.connect.proto
 import org.apache.spark.connect.proto.Expression.{Alias, ExpressionString, UnresolvedStar}
 import org.apache.spark.sql.{AnalysisException, Row}
 import org.apache.spark.sql.catalyst.InternalRow
-import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
+import org.apache.spark.sql.catalyst.analysis.{NamedStreamingRelation, NameStreamingSources, RelationTimeTravel, UnresolvedAlias, UnresolvedFunction, UnresolvedRelation}
 import org.apache.spark.sql.catalyst.expressions.{AttributeReference, UnsafeProjection}
 import org.apache.spark.sql.catalyst.plans.logical
-import org.apache.spark.sql.catalyst.plans.logical.LogicalPlan
+import org.apache.spark.sql.catalyst.plans.logical.{Aggregate, LogicalPlan}
+import org.apache.spark.sql.catalyst.streaming.{Unassigned, UserProvided}
+import org.apache.spark.sql.catalyst.trees.{CurrentOrigin, TreePattern}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.classic.Dataset
 import org.apache.spark.sql.connect.SparkConnectTestUtils
 import org.apache.spark.sql.connect.common.InvalidPlanInput
 import org.apache.spark.sql.connect.common.LiteralValueProtoConverter.toLiteralProto
 import org.apache.spark.sql.execution.arrow.ArrowConverters
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
-import org.apache.spark.sql.types.{IntegerType, StringType, StructField, StructType}
+import org.apache.spark.sql.types._
 import org.apache.spark.unsafe.types.UTF8String
 
 /**
@@ -119,7 +122,7 @@ trait SparkConnectPlanTest extends SharedSparkSession {
 class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
 
   test("Simple Limit") {
-    assertThrows[IndexOutOfBoundsException] {
+    assertThrows[InvalidPlanInput] {
       new SparkConnectPlanner(SparkConnectTestUtils.createDummySessionHolder(None.orNull))
         .transformRelation(
           proto.Relation.newBuilder
@@ -130,14 +133,20 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
 
   test("InvalidInputs") {
     // No Relation Set
-    intercept[IndexOutOfBoundsException](
+    val notSetException = intercept[InvalidPlanInput](
       new SparkConnectPlanner(SparkConnectTestUtils.createDummySessionHolder(None.orNull))
         .transformRelation(proto.Relation.newBuilder().build()))
+    assert(
+      notSetException.getMessage.contains(
+        "This oneOf field in spark.connect.Relation is not set: RELTYPE_NOT_SET"))
 
-    intercept[InvalidPlanInput](
+    val notSupportedException = intercept[InvalidPlanInput](
       new SparkConnectPlanner(SparkConnectTestUtils.createDummySessionHolder(None.orNull))
         .transformRelation(
           proto.Relation.newBuilder.setUnknown(proto.Unknown.newBuilder().build()).build()))
+    assert(
+      notSupportedException.getMessage.contains(
+        "This oneOf field message in spark.connect.Relation is not supported: UNKNOWN(999)"))
   }
 
   test("Simple Read") {
@@ -150,6 +159,130 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val res = transform(proto.Relation.newBuilder.setRead(readWithTable).build())
     assert(res !== null)
     assert(res.nodeName == "UnresolvedRelation")
+  }
+
+  test("streaming table source name") {
+    for {
+      isStreaming <- Seq(false, true)
+      sourceName <- Seq(None, Some("orders_source"))
+    } {
+      val table = proto.Read.NamedTable
+        .newBuilder()
+        .setUnparsedIdentifier("db.orders")
+        .putOptions("maxFilesPerTrigger", "1")
+      sourceName.foreach(table.setSourceName)
+      val read = proto.Read.newBuilder().setNamedTable(table).setIsStreaming(isStreaming)
+      val plan = transform(proto.Relation.newBuilder().setRead(read).build())
+      val relation = plan match {
+        case NamedStreamingRelation(child: UnresolvedRelation, UserProvided(name)) =>
+          assert(isStreaming && sourceName.contains(name))
+          child
+        case NamedStreamingRelation(child: UnresolvedRelation, Unassigned) =>
+          assert(isStreaming && sourceName.isEmpty)
+          child
+        case child: UnresolvedRelation =>
+          assert(!isStreaming)
+          child
+        case other => fail(s"Unexpected table read: $other")
+      }
+      assert(relation.multipartIdentifier == Seq("db", "orders"))
+      assert(relation.options.get("maxFilesPerTrigger") == "1")
+      assert(relation.isStreaming == isStreaming)
+    }
+  }
+
+  test("unnamed streaming table sources obey source naming enforcement") {
+    val read = proto.Read
+      .newBuilder()
+      .setNamedTable(proto.Read.NamedTable.newBuilder().setUnparsedIdentifier("db.orders"))
+      .setIsStreaming(true)
+    val plan = transform(proto.Relation.newBuilder().setRead(read).build())
+    withSQLConf(SQLConf.ENABLE_STREAMING_SOURCE_EVOLUTION.key -> "true") {
+      checkError(
+        exception = intercept[AnalysisException] {
+          NameStreamingSources(plan)
+        },
+        condition = "STREAMING_QUERY_EVOLUTION_ERROR.UNNAMED_STREAMING_SOURCES_WITH_ENFORCEMENT",
+        parameters = Map("sourceInfo" -> "Leaf position 0 - UnresolvedRelation"))
+    }
+  }
+
+  test("streaming table source names are validated") {
+    val table = proto.Read.NamedTable
+      .newBuilder()
+      .setUnparsedIdentifier("db.orders")
+      .setSourceName("orders-source")
+    val read = proto.Read.newBuilder().setNamedTable(table).setIsStreaming(true)
+    checkError(
+      exception = intercept[AnalysisException] {
+        transform(proto.Relation.newBuilder().setRead(read).build())
+      },
+      condition = "STREAMING_QUERY_EVOLUTION_ERROR.INVALID_SOURCE_NAME",
+      parameters = Map("sourceName" -> "orders-source"))
+
+    read.setNamedTable(table.setSourceName(""))
+    intercept[IllegalArgumentException] {
+      transform(proto.Relation.newBuilder().setRead(read).build())
+    }
+  }
+
+  test("Read with at syntax time travel") {
+    // Version time travel
+    val read = proto.Read
+      .newBuilder()
+      .setNamedTable(proto.Read.NamedTable.newBuilder.setUnparsedIdentifier("name@v1").build())
+      .build()
+    val res = transform(proto.Relation.newBuilder.setRead(read).build())
+    res match {
+      case RelationTimeTravel(relation: UnresolvedRelation, timestamp, version) =>
+        assert(relation.multipartIdentifier === Seq("name"))
+        assert(timestamp.isEmpty)
+        assert(version === Some("1"))
+      case other => fail(s"Expected RelationTimeTravel but got: $other")
+    }
+
+    // Timestamp time travel
+    val tsRead = read.toBuilder
+      .setNamedTable(
+        proto.Read.NamedTable.newBuilder.setUnparsedIdentifier("name@20190129003758000").build())
+      .build()
+    transform(proto.Relation.newBuilder.setRead(tsRead).build()) match {
+      case RelationTimeTravel(relation: UnresolvedRelation, timestamp, version) =>
+        assert(relation.multipartIdentifier === Seq("name"))
+        assert(timestamp.isDefined)
+        assert(version.isEmpty)
+      case other => fail(s"Expected RelationTimeTravel but got: $other")
+    }
+
+    // Streaming reads do not support time travel.
+    val streamingRead = read.toBuilder.setIsStreaming(true).build()
+    val e = intercept[AnalysisException] {
+      transform(proto.Relation.newBuilder.setRead(streamingRead).build())
+    }
+    assert(e.getCondition === "UNSUPPORTED_FEATURE.TIME_TRAVEL")
+    val streamingTsRead = tsRead.toBuilder.setIsStreaming(true).build()
+    val tsErr = intercept[AnalysisException] {
+      transform(proto.Relation.newBuilder.setRead(streamingTsRead).build())
+    }
+    assert(tsErr.getCondition === "UNSUPPORTED_FEATURE.TIME_TRAVEL")
+
+    // A non-time-travel '@' suffix is a parse error.
+    val badRead = read.toBuilder
+      .setNamedTable(proto.Read.NamedTable.newBuilder.setUnparsedIdentifier("name@foo").build())
+      .build()
+    val pe = intercept[AnalysisException] {
+      transform(proto.Relation.newBuilder.setRead(badRead).build())
+    }
+    assert(pe.getCondition === "PARSE_SYNTAX_ERROR")
+
+    // A backticked '@' name stays a literal table name.
+    val quotedRead = read.toBuilder
+      .setNamedTable(proto.Read.NamedTable.newBuilder.setUnparsedIdentifier("`name@v1`").build())
+      .build()
+    transform(proto.Relation.newBuilder.setRead(quotedRead).build()) match {
+      case u: UnresolvedRelation => assert(u.multipartIdentifier === Seq("name@v1"))
+      case other => fail(s"Expected a literal UnresolvedRelation but got: $other")
+    }
   }
 
   test("Simple Table with options") {
@@ -194,7 +327,7 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val sort = proto.Sort.newBuilder
       .addAllOrder(Seq(proto.Expression.SortOrder.newBuilder().build()).asJava)
       .build()
-    intercept[IndexOutOfBoundsException](
+    intercept[InvalidPlanInput](
       transform(proto.Relation.newBuilder().setSort(sort).build()),
       "No Input set.")
 
@@ -242,7 +375,9 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val msg = intercept[InvalidPlanInput] {
       transform(union)
     }
-    assert(msg.getMessage.contains("Unsupported set operation"))
+    assert(
+      msg.getMessage.contains("This enum value of spark.connect.SetOperation.SetOpType " +
+        "is invalid: SET_OP_TYPE_UNSPECIFIED(0)"))
 
     val res = transform(
       proto.Relation.newBuilder
@@ -374,6 +509,169 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(res.nodeName == "Aggregate")
   }
 
+  // Builds a typed Scala UDF expression whose payload cannot be deserialized, optionally carrying
+  // a JVM origin whose head frame reports `fragment` as the API method name and whose next frame
+  // becomes the call site. `numArgs` controls how many `UnresolvedStar` arguments the UDF carries,
+  // matching the client encoding of each operation (1 for groupByKey/filter, 2 for Dataset.reduce's
+  // `udf(col("*"), col("*"))`).
+  private def malformedTypedScalaUdf(
+      includeOrigin: Boolean,
+      fragment: String,
+      numArgs: Int = 1): proto.Expression = {
+    val udf = proto.CommonInlineUserDefinedFunction
+      .newBuilder()
+      .setScalarScalaUdf(
+        proto.ScalarScalaUDF
+          .newBuilder()
+          .setPayload(ByteString.copyFromUtf8("invalid serialized function")))
+    (1 to numArgs).foreach { _ =>
+      udf.addArguments(
+        proto.Expression
+          .newBuilder()
+          .setUnresolvedStar(proto.Expression.UnresolvedStar.newBuilder()))
+    }
+    val expr = proto.Expression.newBuilder().setCommonInlineUserDefinedFunction(udf)
+    if (includeOrigin) {
+      expr.setCommon(
+        proto.ExpressionCommon
+          .newBuilder()
+          .setOrigin(
+            proto.Origin
+              .newBuilder()
+              .setJvmOrigin(
+                proto.JvmOrigin
+                  .newBuilder()
+                  .addStackTrace(
+                    proto.StackTraceElement
+                      .newBuilder()
+                      .setDeclaringClass("org.apache.spark.sql.Dataset")
+                      .setMethodName(fragment)
+                      .setFileName("Dataset.scala")
+                      .setLineNumber(1))
+                  .addStackTrace(proto.StackTraceElement
+                    .newBuilder()
+                    .setDeclaringClass("example.AggregationJob")
+                    .setMethodName("run")
+                    .setFileName("AggregationJob.scala")
+                    .setLineNumber(42)))))
+    }
+    expr.build()
+  }
+
+  private def rangeRelation: proto.Relation.Builder =
+    proto.Relation
+      .newBuilder()
+      .setRange(proto.Range.newBuilder().setStart(0).setEnd(1).setStep(1))
+
+  // name: test name; operation: the label expected in the failure message; fragment: the API
+  // method name reported by the origin's head frame; udfArgs: number of UnresolvedStar arguments
+  // in the client encoding; relation: wraps the typed UDF for the op.
+  private case class TypedUdfUnpackScenario(
+      name: String,
+      operation: String,
+      fragment: String,
+      udfArgs: Int,
+      relation: proto.Expression => proto.Relation)
+
+  private val typedUdfUnpackScenarios: Seq[TypedUdfUnpackScenario] = Seq(
+    TypedUdfUnpackScenario(
+      "groupByKey",
+      "Dataset.groupByKey",
+      "groupByKey",
+      1,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setAggregate(
+            proto.Aggregate
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_GROUPBY)
+              .addGroupingExpressions(udf))
+          .build()),
+    TypedUdfUnpackScenario(
+      "filter",
+      "Dataset.filter",
+      "filter",
+      1,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setFilter(
+            proto.Filter
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setCondition(udf))
+          .build()),
+    // Mirrors Dataset.reduce: a GROUP_TYPE_GROUPBY aggregate whose only aggregate expression is the
+    // deprecated unresolved `reduce` function wrapping a two-argument scalar Scala UDF.
+    TypedUdfUnpackScenario(
+      "reduce",
+      "Dataset.reduce",
+      "reduce",
+      2,
+      udf =>
+        proto.Relation
+          .newBuilder()
+          .setAggregate(
+            proto.Aggregate
+              .newBuilder()
+              .setInput(rangeRelation)
+              .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_GROUPBY)
+              .addAggregateExpressions(
+                proto.Expression
+                  .newBuilder()
+                  .setUnresolvedFunction(proto.Expression.UnresolvedFunction
+                    .newBuilder()
+                    .setFunctionName("reduce")
+                    .addArguments(udf))))
+          .build()))
+
+  for {
+    scenario <- typedUdfUnpackScenarios
+    includeOrigin <- Seq(false, true)
+  } {
+    test(
+      s"${scenario.name} unpacking failure includes operation context " +
+        s"(origin=$includeOrigin)") {
+      val udf = malformedTypedScalaUdf(includeOrigin, scenario.fragment, scenario.udfArgs)
+      val originalOrigin = CurrentOrigin.get
+      val error = intercept[SparkException] {
+        transform(scenario.relation(udf))
+      }
+      assert(error.getCondition == "INTERNAL_ERROR")
+      assert(
+        error.getMessageParameters.get("message") ==
+          s"Failed to unpack scala udf for ${scenario.operation}.")
+      assert(error.getCause.isInstanceOf[java.io.StreamCorruptedException])
+      if (includeOrigin) {
+        assert(error.getQueryContext.length == 1)
+        assert(error.getQueryContext.head.fragment() == scenario.fragment)
+        assert(
+          error.getQueryContext.head.callSite() ==
+            "example.AggregationJob.run(AggregationJob.scala:42)")
+        assert(error.getMessage.contains("AggregationJob.scala:42"))
+      } else {
+        assert(error.getQueryContext.isEmpty)
+      }
+      assert(CurrentOrigin.get == originalOrigin)
+    }
+  }
+
+  test("Scala UDF unpacking without operation context preserves the existing message") {
+    val planner = new SparkConnectPlanner(SparkConnectTestUtils.createDummySessionHolder(spark))
+    val error = intercept[SparkException] {
+      planner.unpackScalaUDF[AnyRef](
+        proto.ScalarScalaUDF
+          .newBuilder()
+          .setPayload(ByteString.copyFromUtf8("invalid serialized function"))
+          .build())
+    }
+    assert(error.getMessageParameters.get("message") == "Failed to unpack scala udf.")
+    assert(error.getCause.isInstanceOf[java.io.StreamCorruptedException])
+    assert(error.getQueryContext.isEmpty)
+  }
+
   test("Test invalid deduplicate") {
     val deduplicate = proto.Deduplicate
       .newBuilder()
@@ -475,6 +773,19 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
       assert(s"str-$i" == array(i).getString(1))
       assert(i == array(i).getStruct(2).getInt(0))
     }
+  }
+
+  test("SPARK-59276: restore an ordinary requested UDT in a local relation") {
+    val ordinaryUdt = new PythonUserDefinedType(
+      ArrayType(DoubleType, containsNull = false),
+      "pyspark.testing.objects.PythonOnlyUDT",
+      "serialized")
+    val requestedSchema = StructType(StructField("value", ordinaryUdt) :: Nil)
+    val relation = proto.Relation
+      .newBuilder()
+      .setLocalRelation(proto.LocalRelation.newBuilder().setSchema(requestedSchema.json))
+      .build()
+    assert(Dataset.ofRows(spark, transform(relation)).schema("value").dataType === ordinaryUdt)
   }
 
   test("Empty ArrowBatch") {
@@ -586,6 +897,18 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     assert(array(0).toString == InternalRow(1, "spark", 1, "spark").toString)
     assert(array(1).toString == InternalRow(2, "hadoop", 2, "hadoop").toString)
     assert(array(2).toString == InternalRow(3, "kafka", 3, "kafka").toString)
+  }
+
+  test("SPARK-58341: transform SQL with 5 or more positional arguments binds in order") {
+    val sql = proto.SQL
+      .newBuilder()
+      .setQuery("SELECT ?, ?, ?, ?, ?, ?")
+    (1 to 6).foreach { v =>
+      sql.addPosArguments(proto.Expression.newBuilder().setLiteral(toLiteralProto(v)))
+    }
+
+    val df = Dataset.ofRows(spark, transform(proto.Relation.newBuilder.setSql(sql).build()))
+    assert(df.collect() === Array(Row(1, 2, 3, 4, 5, 6)))
   }
 
   test("transform UnresolvedStar with target field") {
@@ -921,5 +1244,162 @@ class SparkConnectPlannerSuite extends SparkFunSuite with SparkConnectPlanTest {
     val fn3 = getUnresolvedFunction(plan3)
     assert(fn3.nameParts.head == "abcde")
     assert(fn3.isInternal)
+  }
+
+  test("SPARK-51820 aggregate list should not contain UnresolvedOrdinal") {
+    val ordinal = proto.Expression
+      .newBuilder()
+      .setLiteral(proto.Expression.Literal.newBuilder().setInteger(1).build())
+      .build()
+
+    val sum =
+      proto.Expression
+        .newBuilder()
+        .setUnresolvedFunction(
+          proto.Expression.UnresolvedFunction
+            .newBuilder()
+            .setFunctionName("sum")
+            .addArguments(ordinal))
+        .build()
+
+    val aggregate = proto.Aggregate.newBuilder
+      .setInput(readRel)
+      .addAggregateExpressions(sum)
+      .addGroupingExpressions(ordinal)
+      .setGroupType(proto.Aggregate.GroupType.GROUP_TYPE_ROLLUP)
+      .build()
+
+    val plan =
+      transform(proto.Relation.newBuilder.setAggregate(aggregate).build()).asInstanceOf[Aggregate]
+
+    assert(plan.aggregateExpressions.forall(aggregateExpression =>
+      !aggregateExpression.containsPattern(TreePattern.UNRESOLVED_ORDINAL)))
+  }
+
+  test("SPARK-51820 Literals in SortOrder should only be replaced under Sort node") {
+    val schema = StructType(Seq(StructField("col1", IntegerType)))
+    val data = Seq(InternalRow(1))
+    val inputRows = data.map { row =>
+      val proj = UnsafeProjection.create(schema)
+      proj(row).copy()
+    }
+    val localRelation = createLocalRelationProto(schema, inputRows)
+
+    val sumFunction = proto.Expression
+      .newBuilder()
+      .setUnresolvedFunction(
+        proto.Expression.UnresolvedFunction
+          .newBuilder()
+          .setFunctionName("sum")
+          .addArguments(
+            proto.Expression
+              .newBuilder()
+              .setUnresolvedAttribute(proto.Expression.UnresolvedAttribute
+                .newBuilder()
+                .setUnparsedIdentifier("col1"))))
+      .build()
+
+    val windowExpression = proto.Expression
+      .newBuilder()
+      .setWindow(
+        proto.Expression.Window
+          .newBuilder()
+          .setWindowFunction(sumFunction)
+          .addOrderSpec(
+            proto.Expression.SortOrder
+              .newBuilder()
+              .setChild(proto.Expression
+                .newBuilder()
+                .setLiteral(proto.Expression.Literal.newBuilder().setInteger(4)))
+              .setDirection(proto.Expression.SortOrder.SortDirection.SORT_DIRECTION_ASCENDING)
+              .setNullOrdering(proto.Expression.SortOrder.NullOrdering.SORT_NULLS_FIRST)))
+      .build()
+
+    val aliasedWindowExpression = proto.Expression
+      .newBuilder()
+      .setAlias(
+        proto.Expression.Alias
+          .newBuilder()
+          .setExpr(windowExpression)
+          .addName("sum_over"))
+      .build()
+
+    val project = proto.Project
+      .newBuilder()
+      .setInput(localRelation)
+      .addExpressions(aliasedWindowExpression)
+      .build()
+
+    val result = transform(proto.Relation.newBuilder().setProject(project).build())
+    val df = Dataset.ofRows(spark, result)
+
+    val collected = df.collect()
+    assert(collected.length == 1)
+    assert(df.schema.fields.head.name == "sum_over")
+    assert(collected(0).getAs[Long]("sum_over") == 1L)
+  }
+
+  test("Time literal") {
+    val project = proto.Project.newBuilder
+      .addExpressions(
+        proto.Expression.newBuilder
+          .setLiteral(proto.Expression.Literal.newBuilder.setTime(
+            proto.Expression.Literal.newBuilder.getTimeBuilder
+              .setNano(86399999999999L)
+              .setPrecision(TimeType.MIN_PRECISION)))
+          .build())
+      .addExpressions(
+        proto.Expression.newBuilder
+          .setLiteral(
+            proto.Expression.Literal.newBuilder.setTime(
+              proto.Expression.Literal.newBuilder.getTimeBuilder
+                .setNano(86399999999999L)
+                .setPrecision(TimeType.MAX_PRECISION)))
+          .build())
+      .addExpressions(
+        proto.Expression.newBuilder
+          .setLiteral(
+            proto.Expression.Literal.newBuilder.setTime(
+              proto.Expression.Literal.newBuilder.getTimeBuilder
+                .setNano(86399999999999L)
+                .setPrecision(TimeType.DEFAULT_PRECISION)))
+          .build())
+      .addExpressions(proto.Expression.newBuilder
+        .setLiteral(proto.Expression.Literal.newBuilder.setTime(
+          proto.Expression.Literal.newBuilder.getTimeBuilder.setNano(86399999999999L)))
+        .build())
+      .build()
+
+    val logical = transform(proto.Relation.newBuilder.setProject(project).build())
+    val df = Dataset.ofRows(spark, logical)
+    assertResult(df.schema.fields(0).dataType)(TimeType(TimeType.MIN_PRECISION))
+    assertResult(df.schema.fields(1).dataType)(TimeType(TimeType.MAX_PRECISION))
+    assertResult(df.schema.fields(2).dataType)(TimeType(TimeType.DEFAULT_PRECISION))
+    assertResult(df.schema.fields(3).dataType)(TimeType(TimeType.DEFAULT_PRECISION))
+    assertResult(df.collect()(0).toString)(
+      InternalRow(
+        "23:59:59.999999999",
+        "23:59:59.999999999",
+        "23:59:59.999999999",
+        "23:59:59.999999999").toString)
+  }
+
+  test("No handler found for extension shows extension type URL - Relation extension") {
+    val extension = StringValue
+      .newBuilder()
+      .setValue("unknown-relation")
+      .build()
+    val relation = proto.Relation
+      .newBuilder()
+      .setExtension(Any.pack(extension))
+      .build()
+
+    val intercepted = intercept[InvalidPlanInput] {
+      transform(relation)
+    }
+
+    assert(
+      intercepted.getMessage.contains("No handler found for extension type: " +
+        "type.googleapis.com/google.protobuf.StringValue"))
   }
 }

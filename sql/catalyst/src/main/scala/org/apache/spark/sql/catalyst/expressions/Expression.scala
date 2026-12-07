@@ -27,14 +27,18 @@ import org.apache.spark.sql.catalyst.expressions.Cast.{toSQLExpr, toSQLType}
 import org.apache.spark.sql.catalyst.expressions.aggregate.AggregateFunction
 import org.apache.spark.sql.catalyst.expressions.codegen._
 import org.apache.spark.sql.catalyst.expressions.codegen.Block._
-import org.apache.spark.sql.catalyst.trees.{BinaryLike, CurrentOrigin, LeafLike, QuaternaryLike, TernaryLike, TreeNode, UnaryLike}
-import org.apache.spark.sql.catalyst.trees.TreePattern.{RUNTIME_REPLACEABLE, TreePattern}
+import org.apache.spark.sql.catalyst.trees.{BinaryLike, CurrentOrigin, LeafLike, QuaternaryLike, SQLQueryContext, TernaryLike, TreeNode, UnaryLike}
+import org.apache.spark.sql.catalyst.trees.TreePattern
+import org.apache.spark.sql.catalyst.trees.TreePattern._
+import org.apache.spark.sql.catalyst.trees.TreePatternBits.toPatternBits
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util.truncatedString
 import org.apache.spark.sql.errors.{QueryErrorsBase, QueryExecutionErrors}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.MULTI_COMMUTATIVE_OP_OPT_THRESHOLD
 import org.apache.spark.sql.types._
+import org.apache.spark.util.Utils
+import org.apache.spark.util.collection.BitSet
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // This file defines the basic expression abstract classes in Catalyst.
@@ -100,6 +104,18 @@ abstract class Expression extends TreeNode[Expression] {
   def foldable: Boolean = false
 
   /**
+   * Returns true if the expression can be folded without relying on external context,
+   * such as current time zone, session configurations, or catalogs.
+   *
+   * When an expression is context-independent foldable, it can be safely evaluated during DDL
+   * operations like creating tables, views, or constraints. This allows systems to store the
+   * computed value rather than the expression itself, improving both simplicity and performance.
+   *
+   * Default is false to ensure explicit marking of context independence.
+   */
+  def contextIndependentFoldable: Boolean = false
+
+  /**
    * Returns true when the current expression always return the same result for fixed inputs from
    * children. The non-deterministic expressions should not change in number and order. They should
    * not be evaluated during the query planning.
@@ -151,6 +167,27 @@ abstract class Expression extends TreeNode[Expression] {
    * Returns true if the expression could potentially throw an exception when evaluated.
    */
   lazy val throwable: Boolean = children.exists(_.throwable)
+
+  /**
+   * Returns true if this expression is total by itself, whatever its children are: it cannot
+   * raise an error for any values of its children of their current types, and it gives equal
+   * results for equal children of a binary-stable type (strings of a non-binary collation are
+   * guarded by the callers). This is about this node only, not about its children, and it is the
+   * declaration that [[ExprUtils.isTotalOperator]] and [[ExprUtils.canEvaluateUnconditionally]]
+   * read: the optimizer evaluates a total expression on rows it would otherwise not see, and
+   * replaces a child of it with a value equal to that child.
+   *
+   * Unlike [[throwable]], this is false unless an expression says otherwise, so an expression
+   * that says nothing is only left out of some optimizations. An expression that is always total
+   * mixes in [[NoThrow]]. An expression that is total only for some input types or in some eval
+   * modes, such as [[Cast]] and the arithmetic expressions, overrides this method instead. Before
+   * returning true, check every path of `eval` and of the generated code, in every eval mode and
+   * for every input type the expression accepts.
+   *
+   * This is meant for resolved expressions: an override may read the data types of the children,
+   * which fails for an unresolved one.
+   */
+  def isTotal: Boolean = false
 
   /**
    * Returns a copy of this expression where all stateful expressions are replaced with fresh
@@ -371,6 +408,14 @@ abstract class Expression extends TreeNode[Expression] {
     throw SparkException.internalError(s"$nodeName does not implement simpleStringWithNodeId")
   }
 
+  final override def validateNodePatterns(): Unit = {
+    if (Utils.isTesting) {
+      assert(
+        !toPatternBits(nodePatterns: _*).intersects(ExpressionPatternBitMask.mask),
+        s"${this.getClass.getName} returns Operator patterns")
+    }
+  }
+
   protected def typeSuffix =
     if (resolved) {
       dataType match {
@@ -380,14 +425,36 @@ abstract class Expression extends TreeNode[Expression] {
     } else {
       ""
     }
+
+  /**
+   * Mark if an expression is likely to be expensive.
+   * The current only consumer of this is the pushdown optimizer.
+   * By default an expression is expensive if any of it's children are expensive.
+   */
+  def expensive: Boolean = hasExpensiveChild
+
+  protected lazy val hasExpensiveChild: Boolean = children.exists(_.expensive)
 }
 
+object ExpressionPatternBitMask {
+  val mask: BitSet = {
+    val bits = new BitSet(TreePattern.maxId)
+    bits.setUntil(TreePattern.maxId)
+    bits.clearUntil(OPERATOR_START.id)
+    bits
+  }
+}
+
+
 /**
- * An expression that cannot be evaluated but is guaranteed to be replaced with a foldable value
- * by query optimizer (e.g. CurrentDate).
+ * An expression that cannot be evaluated. These expressions don't live past analysis or
+ * optimization time (e.g. Star) and should not be evaluated during query planning and
+ * execution.
  */
-trait FoldableUnevaluable extends Expression {
-  override def foldable: Boolean = true
+trait Unevaluable extends Expression {
+
+  /** Unevaluable is not foldable because we don't have an eval for it. */
+  final override def foldable: Boolean = false
 
   override def eval(input: InternalRow = null): Any =
     throw QueryExecutionErrors.cannotEvaluateExpressionError(this)
@@ -396,19 +463,6 @@ trait FoldableUnevaluable extends Expression {
     throw QueryExecutionErrors.cannotGenerateCodeForExpressionError(this)
 }
 
-/**
- * An expression that cannot be evaluated. These expressions don't live past analysis or
- * optimization time (e.g. Star) and should not be evaluated during query planning and
- * execution.
- */
-trait Unevaluable extends Expression with FoldableUnevaluable {
-
-  /** Unevaluable is not foldable by default because we don't have an eval for it.
-   * Exception are expressions that will be replaced by a literal by Optimizer (e.g. CurrentDate).
-   * Hence we allow overriding overriding of this field in special cases.
-   */
-  final override def foldable: Boolean = false
-}
 
 /**
  * An expression that gets replaced at runtime (currently by the optimizer) into a different
@@ -486,6 +540,11 @@ trait NonSQLExpression extends Expression {
       case a: Attribute => new PrettyAttribute(a)
       case a: Alias => PrettyAttribute(a.sql, a.dataType)
       case p: PythonFuncExpression => PrettyPythonUDF(p.name, p.dataType, p.children)
+      case udf: ExternalUserDefinedFunction =>
+        PrettyPythonUDF(udf.name.getOrElse(udf.prettyName), udf.dataType, udf.children)
+      // Render a transpiled UDF like the UDF it wraps (options must not leak
+      // into user-visible strings).
+      case t: TranspiledPythonUDF => PrettyPythonUDF(t.name, t.dataType, t.pythonUDFExpr.children)
     }.toString
   }
 }
@@ -524,6 +583,29 @@ trait Nondeterministic extends Expression {
   }
 
   protected def evalInternal(input: InternalRow): Any
+}
+
+/**
+ * Trait to indicate the expression does not throw an exception by itself when they are evaluated.
+ * For example, UDFs, [[AssertTrue]], etc can throw an exception when they are executed.
+ * In such case, it is necessary to call [[Expression.eval]], and the optimization rule should
+ * not ignore it.
+ *
+ * This trait can be used in an optimization rule such as
+ * [[org.apache.spark.sql.catalyst.optimizer.ConstantFolding]] to fold the expressions that
+ * do not need to execute, for example, `size(array(c0, c1, c2))`. That rule only does so for
+ * [[CreateArray]] and [[CreateNamedStruct]] for now.
+ *
+ * Mixing it in is a promise by the author of the expression that it is always total, as
+ * [[Expression.isTotal]] defines it: it must not raise for any input of its children, in any eval
+ * mode, and it must give equal results for equal children of a binary-stable type. The promise
+ * covers every subclass of the expression that mixes it in, which cannot override
+ * [[Expression.isTotal]] any more, so mix it into concrete expressions and not into a base class
+ * or trait that other expressions may extend later. An expression that is total only for some
+ * input types or in some eval modes overrides [[Expression.isTotal]] instead.
+ */
+trait NoThrow extends Expression {
+  final override def isTotal: Boolean = true
 }
 
 /**
@@ -661,13 +743,30 @@ trait SupportQueryContext extends Expression with Serializable {
   //       empty "Origin" during rule transforms since "Origin"s are not serialized to executors
   //       for better performance. Thus, we need to copy the original query context during
   //       transforms. The query context string is considered as a "tag" on the expression here.
+  //       It is copied only when the replaced node has one with an origin: a node without a
+  //       context, such as a non-ANSI `Divide` that the analyzer turns into an interval
+  //       division, or with one built from an empty "Origin", would otherwise leave the
+  //       expression that replaces it, such as an interval division, which raises in every
+  //       mode, without a usable one.
   override def copyTagsFrom(other: Expression): Unit = {
     other match {
-      case s: SupportQueryContext =>
+      case s: SupportQueryContext if s.queryContext.exists(SupportQueryContext.hasOrigin) =>
         queryContext = s.queryContext
       case _ =>
     }
     super.copyTagsFrom(other)
+  }
+}
+
+object SupportQueryContext {
+  /**
+   * Whether `context` comes from an origin. A SQL context built from an empty "Origin" has no
+   * text and no start index. This test is O(1), unlike `SQLQueryContext.isValid`, which counts
+   * the code points of any non-Latin-1 text, so it can run on every transform.
+   */
+  def hasOrigin(context: QueryContext): Boolean = context match {
+    case c: SQLQueryContext => c.sqlText.isDefined && c.originStartIndex.isDefined
+    case _ => true
   }
 }
 
@@ -1399,13 +1498,13 @@ trait CommutativeExpression extends Expression {
   protected def buildCanonicalizedPlan(
       collectOperands: PartialFunction[Expression, Seq[Expression]],
       buildBinaryOp: (Expression, Expression) => Expression,
-      evalMode: Option[EvalMode.Value] = None): Expression = {
+      evalContext: Option[NumericEvalContext] = None): Expression = {
     val operands = orderCommutative(collectOperands)
     val reorderResult =
       if (operands.length < SQLConf.get.getConf(MULTI_COMMUTATIVE_OP_OPT_THRESHOLD)) {
         operands.reduce(buildBinaryOp)
       } else {
-        MultiCommutativeOp(operands, this.getClass, evalMode)(this)
+        MultiCommutativeOp(operands, this.getClass, evalContext)(this)
       }
     reorderResult
   }
@@ -1422,7 +1521,7 @@ trait CommutativeExpression extends Expression {
  *      Add, Multiply, And, Or, BitwiseAnd, BitwiseOr, BitwiseXor.
  * @param operands A sequence of operands that produces a commutative expression tree.
  * @param opCls The class of the root operator of the expression tree.
- * @param evalMode The optional expression evaluation mode.
+ * @param evalContext The optional expression evaluation context.
  * @param originalRoot Root operator of the commutative expression tree before canonicalization.
  *                     This object reference is used to deduce the return dataType of Add and
  *                     Multiply operations when the input datatype is decimal.
@@ -1430,7 +1529,7 @@ trait CommutativeExpression extends Expression {
 case class MultiCommutativeOp(
     operands: Seq[Expression],
     opCls: Class[_],
-    evalMode: Option[EvalMode.Value])(originalRoot: Expression) extends Unevaluable {
+    evalContext: Option[NumericEvalContext])(originalRoot: Expression) extends Unevaluable {
   // Helper method to deduce the data type of a single operation.
   private def singleOpDataType(lType: DataType, rType: DataType): DataType = {
     originalRoot match {

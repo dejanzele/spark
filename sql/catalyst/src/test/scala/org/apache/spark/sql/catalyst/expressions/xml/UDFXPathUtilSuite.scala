@@ -17,9 +17,13 @@
 
 package org.apache.spark.sql.catalyst.expressions.xml
 
+import java.net.InetSocketAddress
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.util.concurrent.atomic.AtomicInteger
 import javax.xml.xpath.XPathConstants.STRING
 
+import com.sun.net.httpserver.HttpServer
 import org.w3c.dom.Node
 import org.w3c.dom.NodeList
 
@@ -79,14 +83,13 @@ class UDFXPathUtilSuite extends SparkFunSuite {
   }
 
   test("embedFailure") {
-    import org.apache.commons.io.FileUtils
     import java.io.File
     val secretValue = String.valueOf(Math.random)
     val tempFile = File.createTempFile("verifyembed", ".tmp")
     tempFile.deleteOnExit()
     val fname = tempFile.getAbsolutePath
 
-    FileUtils.writeStringToFile(tempFile, secretValue, StandardCharsets.UTF_8)
+    Files.writeString(tempFile.toPath(), secretValue, StandardCharsets.UTF_8)
 
     val xml =
       s"""<?xml version="1.0" encoding="utf-8"?>
@@ -97,6 +100,33 @@ class UDFXPathUtilSuite extends SparkFunSuite {
       """.stripMargin
     val evaled = new UDFXPathUtil().evalString(xml, "/foo")
     assert(evaled.isEmpty)
+  }
+
+  test("external DTD is not loaded") {
+    val requests = new AtomicInteger(0)
+    val dtd = "<!ATTLIST a attr CDATA \"from-dtd\">".getBytes(StandardCharsets.UTF_8)
+    val server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0)
+    server.createContext("/x.dtd", exchange => {
+      requests.incrementAndGet()
+      exchange.sendResponseHeaders(200, dtd.length)
+      val out = exchange.getResponseBody
+      out.write(dtd)
+      out.close()
+    })
+    server.start()
+    try {
+      val port = server.getAddress.getPort
+      val xml = s"""<!DOCTYPE a SYSTEM "http://127.0.0.1:$port/x.dtd"><a/>"""
+      val xpathUtil = new UDFXPathUtil()
+      assert(xpathUtil.evalBoolean(xml, "a"))
+      assert(xpathUtil.evalString(xml, "/a/@attr").isEmpty)
+      assert(requests.get() == 0)
+
+      val internalDtdXml = """<!DOCTYPE a [<!ENTITY v "ok">]><a>&v;</a>"""
+      assert(xpathUtil.evalString(internalDtdXml, "/a") == "ok")
+    } finally {
+      server.stop(0)
+    }
   }
 
   test("number eval") {

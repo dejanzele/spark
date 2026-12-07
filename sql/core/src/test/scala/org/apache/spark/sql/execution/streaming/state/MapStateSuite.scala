@@ -22,7 +22,9 @@ import java.util.UUID
 
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.sql.Encoders
-import org.apache.spark.sql.execution.streaming.{ImplicitGroupingKeyTracker, MapStateImplWithTTL, StatefulProcessorHandleImpl}
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.TransformWithStateVariableUtils
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.statefulprocessor.{ImplicitGroupingKeyTracker, StatefulProcessorHandleImpl}
+import org.apache.spark.sql.execution.streaming.operators.stateful.transformwithstate.ttl.MapStateImplWithTTL
 import org.apache.spark.sql.streaming.{ListState, MapState, TimeMode, TTLConfig, ValueState}
 import org.apache.spark.sql.types.{BinaryType, StructType}
 
@@ -231,6 +233,61 @@ class MapStateSuite extends StateVariableSuiteBase {
     }
   }
 
+  test("TTL cleanup of a stale index entry does not delete a rewritten value") {
+    tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
+      val store = provider.getStore(0)
+      var timestampMs = 1000L
+      val handle = new StatefulProcessorHandleImpl(store, UUID.randomUUID(),
+        stringEncoder, TimeMode.ProcessingTime(),
+        batchTimestampMs = Some(timestampMs),
+        currentTimestampMs = Some(() => timestampMs))
+
+      val ttlConfig = TTLConfig(ttlDuration = Duration.ofMinutes(1))
+      val testState: MapStateImplWithTTL[String, String] =
+        handle.getMapState[String, String]("testState", Encoders.STRING,
+          Encoders.STRING, ttlConfig).asInstanceOf[MapStateImplWithTTL[String, String]]
+      ImplicitGroupingKeyTracker.setImplicitKey("test_key")
+
+      testState.updateValue("k1", "v1")
+      testState.updateValue("k2", "v2")
+      val firstExpirationMs = testState.getTTLValue("k1").get._2
+      assert(firstExpirationMs === timestampMs + 60000)
+      assert(testState.getTTLValue("k2").get._2 === firstExpirationMs)
+
+      // Seed the state left by older Spark: remove only the primary rows, so both TTL index
+      // entries stay behind. k2 is never written again, so its leftover entry has no primary row.
+      val stalePrimaryKeys = store.iterator("testState").map(_.key.copy()).toSeq
+      assert(stalePrimaryKeys.size === 2)
+      stalePrimaryKeys.foreach(store.remove(_, "testState"))
+      assert(testState.getTTLValue("k1").isEmpty)
+      assert(testState.getTTLValue("k2").isEmpty)
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, firstExpirationMs))
+
+      // Rewrite only k1 in a later batch with a later expiration.
+      timestampMs = 4000L
+      testState.updateValue("k1", "v2")
+      val secondExpirationMs = testState.getTTLValue("k1").get._2
+      assert(secondExpirationMs === timestampMs + 60000)
+      assert(testState.getKeyValuesInTTLState().map(_._2).toSeq.sorted ===
+        Seq(firstExpirationMs, firstExpirationMs, secondExpirationMs))
+
+      // At the old expiry, both leftover index entries are dropped and nothing is counted.
+      // k1 was rewritten with a later expiry, so its row stays. k2 has no row, so there is
+      // nothing to delete and nothing to count.
+      assert(testState.clearExpiredStateForAllKeys(firstExpirationMs) === 0L)
+      assert(testState.getWithoutEnforcingTTL("k1").contains("v2"))
+      assert(testState.getTTLValue("k1").contains(("v2", secondExpirationMs)))
+      assert(testState.getWithoutEnforcingTTL("k2").isEmpty)
+      assert(testState.getKeyValuesInTTLState().toSeq === Seq(("k1", secondExpirationMs)))
+
+      // At the new expiry, remove the rewritten row as well.
+      assert(testState.clearExpiredStateForAllKeys(secondExpirationMs) === 1L)
+      assert(testState.getWithoutEnforcingTTL("k1").isEmpty)
+      assert(testState.getKeyValuesInTTLState().isEmpty)
+    }
+  }
+
   test("test null or negative TTL duration throws error") {
     tryWithProviderResource(newStoreProviderWithStateVariable(true)) { provider =>
       val store = provider.getStore(0)
@@ -288,4 +345,35 @@ class MapStateSuite extends StateVariableSuiteBase {
       assert(ttlStateValueIterator.hasNext)
     }
   }
+
+  test("Partition key extraction - MapState without TTL") {
+    testMapStatePartitionKeyExtraction(ttlEnabled = false)
+  }
+
+  test("Partition key extraction - MapState with TTL") {
+    testMapStatePartitionKeyExtraction(ttlEnabled = true)
+  }
+
+  private def testMapStatePartitionKeyExtraction(ttlEnabled: Boolean): Unit = {
+    testPartitionKeyExtraction(
+      addStateFunc = { (handle, ttlConfig, _) =>
+        val testState: MapState[String, Long] =
+          handle.getMapState[String, Long]("testState", ttlConfig)
+        ImplicitGroupingKeyTracker.setImplicitKey("key1")
+        testState.updateValue("userKey1", 100L)
+        testState.updateValue("userKey2", 101L)
+        ImplicitGroupingKeyTracker.setImplicitKey("key2")
+        testState.updateValue("userKey3", 200L)
+      },
+      stateVariableInfo = TransformWithStateVariableUtils.getMapState("testState", ttlEnabled),
+      ttlEnabled = ttlEnabled,
+      expectedNumColFamilies = if (ttlEnabled) 2 else 1,
+      groupingKeyToExpectedCount = Map("key1" -> 2, "key2" -> 1)
+    )
+  }
 }
+
+/**
+ * Test suite that runs all MapStateSuite tests with row checksum enabled.
+ */
+class MapStateSuiteWithRowChecksum extends MapStateSuite with EnableStateStoreRowChecksum

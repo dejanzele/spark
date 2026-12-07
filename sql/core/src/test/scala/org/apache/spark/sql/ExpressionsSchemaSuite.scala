@@ -18,12 +18,15 @@
 package org.apache.spark.sql
 
 import java.io.File
+import java.nio.file.Files
 
 import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.sql.catalyst.util.{fileToString, stringToFile}
+import org.apache.spark.sql.catalyst.util.stringToFile
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.tags.ExtendedSQLTest
+import org.apache.spark.util.Utils
 
 // scalastyle:off line.size.limit
 /**
@@ -64,7 +67,7 @@ import org.apache.spark.tags.ExtendedSQLTest
  */
 // scalastyle:on line.size.limit
 @ExtendedSQLTest
-class ExpressionsSchemaSuite extends QueryTest with SharedSparkSession {
+class ExpressionsSchemaSuite extends SharedSparkSession {
 
   private val baseResourcePath = {
     // We use a path based on Spark home for 2 reasons:
@@ -125,12 +128,17 @@ class ExpressionsSchemaSuite extends QueryTest with SharedSparkSession {
               // AvroDataToCatalyst or CatalystDataToAvro classes which are not available in this
               // test.
           case exampleRe(sql, _) =>
-            val df = spark.sql(sql)
-            val escapedSql = sql.replaceAll("\\|", "&#124;")
-            val schema = df.schema.catalogString.replaceAll("\\|", "&#124;")
-            val queryOutput = QueryOutput(className, funcName, escapedSql, schema)
-            outputBuffer += queryOutput.toString
-            outputs += queryOutput
+            // parse_sql and the INTERPOLATE functions need their feature flags.
+            withSQLConf(
+                SQLConf.PARSE_SQL_ENABLED.key -> true.toString,
+                SQLConf.INTERPOLATE_FUNCTIONS_ENABLED.key -> true.toString) {
+              val df = spark.sql(sql)
+              val escapedSql = sql.replaceAll("\\|", "&#124;")
+              val schema = df.schema.catalogString.replaceAll("\\|", "&#124;")
+              val queryOutput = QueryOutput(className, funcName, escapedSql, schema)
+              outputBuffer += queryOutput.toString
+              outputs += queryOutput
+            }
           case _ =>
         }
       }
@@ -147,7 +155,7 @@ class ExpressionsSchemaSuite extends QueryTest with SharedSparkSession {
       val goldenOutput = (header ++ outputBuffer).mkString("\n")
       val parent = resultFile.getParentFile
       if (!parent.exists()) {
-        assert(parent.mkdirs(), "Could not create directory: " + parent)
+        assert(Utils.createDirectory(parent), "Could not create directory: " + parent)
       }
       stringToFile(resultFile, goldenOutput)
       // scalastyle:off println
@@ -164,7 +172,7 @@ class ExpressionsSchemaSuite extends QueryTest with SharedSparkSession {
     val outputSize = outputs.size
     val headerSize = header.size
     val expectedOutputs = {
-      val expectedGoldenOutput = fileToString(resultFile)
+      val expectedGoldenOutput = Files.readString(resultFile.toPath)
       val lines = expectedGoldenOutput.split("\n")
       val expectedSize = lines.size
 

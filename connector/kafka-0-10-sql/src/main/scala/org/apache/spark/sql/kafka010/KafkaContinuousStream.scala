@@ -24,7 +24,7 @@ import org.apache.kafka.clients.consumer.{ConsumerConfig, ConsumerRecord, Offset
 import org.apache.kafka.common.TopicPartition
 
 import org.apache.spark.TaskContext
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{ERROR, OFFSETS, TIP}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.expressions.UnsafeRow
@@ -70,7 +70,7 @@ class KafkaContinuousStream(
     val offsets = initialOffsets match {
       case EarliestOffsetRangeLimit => KafkaSourceOffset(offsetReader.fetchEarliestOffsets())
       case LatestOffsetRangeLimit => KafkaSourceOffset(offsetReader.fetchLatestOffsets(None))
-      case SpecificOffsetRangeLimit(p) => offsetReader.fetchSpecificOffsets(p, reportDataLoss)
+      case o: SpecificOffsetRangeLimit => offsetReader.fetchSpecificOffsets(o, reportDataLoss)
       case SpecificTimestampRangeLimit(p, strategy) =>
         offsetReader.fetchSpecificTimestampBasedOffsets(p, isStartingOffsets = true, strategy)
       case GlobalTimestampRangeLimit(ts, strategy) =>

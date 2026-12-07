@@ -19,6 +19,7 @@ package org.apache.spark.sql.catalyst.trees
 import java.util.regex.Pattern
 
 import org.apache.spark.QueryContext
+import org.apache.spark.sql.catalyst.parser.PositionMapper
 import org.apache.spark.sql.internal.SqlApiConf
 import org.apache.spark.util.ArrayImplicits._
 
@@ -36,12 +37,32 @@ case class Origin(
     objectType: Option[String] = None,
     objectName: Option[String] = None,
     stackTrace: Option[Array[StackTraceElement]] = None,
-    pysparkErrorContext: Option[(String, String)] = None) {
+    pysparkErrorContext: Option[(String, String)] = None,
+    positionMapper: Option[PositionMapper] = None) {
 
   lazy val context: QueryContext = if (stackTrace.isDefined) {
     DataFrameQueryContext(stackTrace.get.toImmutableArraySeq, pysparkErrorContext)
   } else {
-    SQLQueryContext(line, startPosition, startIndex, stopIndex, sqlText, objectType, objectName)
+    // Apply position mapping if available
+    val (mappedStartIndex, mappedStopIndex, originalSqlText) =
+      positionMapper match {
+        case Some(mapper) =>
+          // Map substituted positions back to original SQL positions
+          val mappedStart = startIndex.map(mapper.mapToOriginal)
+          val mappedStop = stopIndex.map(mapper.mapToOriginal)
+          (mappedStart, mappedStop, Some(mapper.originalText))
+        case None =>
+          (startIndex, stopIndex, sqlText)
+      }
+
+    SQLQueryContext(
+      line,
+      startPosition,
+      mappedStartIndex,
+      mappedStopIndex,
+      originalSqlText,
+      objectType,
+      objectName)
   }
 
   def getQueryContext: Array[QueryContext] = {
@@ -49,6 +70,16 @@ case class Origin(
       case s: SQLQueryContext => s.isValid
       case _ => true
     }.toArray
+  }
+
+  /**
+   * The SQL text covered by this origin. Indexes are Unicode code points, matching parser
+   * origins.
+   */
+  def sqlTextSlice: Option[String] = (sqlText, startIndex, stopIndex) match {
+    case (Some(text), Some(from), Some(to)) =>
+      Some(SQLQueryContext.sliceByCodePoints(text, from, to))
+    case _ => None
   }
 }
 
@@ -131,8 +162,20 @@ object CurrentOrigin {
     "(org\\.apache\\.spark\\.sql\\." +
       "(?:(classic|connect)\\.)?" +
       "(?:functions|Column|ColumnName|SQLImplicits|Dataset|DataFrameStatFunctions|DatasetHolder" +
-      "|SparkSession|ColumnNodeToProtoConverter)" +
+      "|SparkSession|ColumnNodeToProtoConverter" +
+      // `KeyValueGroupedDataset` and its Connect impl build columns the user never names directly:
+      // `KeyValueGroupedDatasetImpl.apply` builds the Connect `groupByKey` grouping UDF, and
+      // methods on the abstract `KeyValueGroupedDataset` build aggregate columns (e.g. `count()`
+      // builds `count(1)`). Both must count as Spark frames or the captured call site stops at the
+      // helper instead of the user code that invoked the typed API.
+      "|KeyValueGroupedDataset|KeyValueGroupedDatasetImpl)" +
       "(?:|\\..*|\\$.*))" +
+      // Every UDF column is created via `UserDefinedFunction.apply(Column*)`, so this covers both
+      // ordinary UDF usage (`df.select(myUdf(col("x")))`) and the typed Connect APIs that encode
+      // themselves as a scalar UDF (`filter`/`reduce` call `udf.apply(col("*"))` directly, and
+      // `groupByKey` builds its grouping UDF the same way); otherwise the call site would stop at
+      // this helper.
+      "|(org\\.apache\\.spark\\.sql\\.expressions\\.UserDefinedFunction(?:|\\..*|\\$.*))" +
       "|(scala\\.collection\\..*)")
 
   private def sparkCode(ste: StackTraceElement): Boolean = {

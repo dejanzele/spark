@@ -20,7 +20,7 @@ package org.apache.spark.sql.catalyst.analysis
 import scala.collection.mutable.ArrayBuffer
 
 import org.apache.spark.sql.catalyst.expressions.SubqueryExpression
-import org.apache.spark.sql.catalyst.plans.logical.{Command, CTEInChildren, CTERelationDef, CTERelationRef, InsertIntoDir, LogicalPlan, ParsedStatement, SubqueryAlias, UnresolvedWith, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{Command, CTEInChildren, CTERelationDef, CTERelationRef, InsertIntoDir, LogicalPlan, ParsedStatement, SubqueryAlias, UnresolvedCTERelation, UnresolvedWith, WithCTE}
 import org.apache.spark.sql.catalyst.rules.Rule
 import org.apache.spark.sql.catalyst.trees.TreePattern._
 import org.apache.spark.sql.errors.DataTypeErrors.toSQLId
@@ -59,25 +59,33 @@ object CTESubstitution extends Rule[LogicalPlan] {
     def collectCommands(p: LogicalPlan): Seq[LogicalPlan] = p match {
       case c @ (_: Command | _: ParsedStatement | _: InsertIntoDir) => Seq(c)
       case u: UnresolvedWith =>
-        collectCommands(u.child) ++ u.cteRelations.flatMap {
-          case (_, relation) => collectCommands(relation)
-        }
+        collectCommands(u.child) ++ u.cteRelations.flatMap(r => collectCommands(r.plan))
       case p => p.children.flatMap(collectCommands)
     }
     val commands = collectCommands(plan)
+    val hasRecursiveCTE = plan.collectFirstWithSubqueries {
+      case UnresolvedWith(_, _, true) =>
+        true
+    }.getOrElse(false)
+
+    // If the CTE is recursive we can't inline it as it has a self reference.
     val forceInline = if (commands.length == 1) {
       if (conf.getConf(SQLConf.LEGACY_INLINE_CTE_IN_COMMANDS)) {
         // The legacy behavior always inlines the CTE relations for queries in commands.
+        if (hasRecursiveCTE) {
+          plan.failAnalysis(errorClass = "RECURSIVE_CTE_WITH_LEGACY_INLINE_FLAG",
+            messageParameters = Map.empty)
+        }
         true
       } else {
         // If there is only one command and it's `CTEInChildren`, we can resolve
         // CTE normally and don't need to force inline.
-        !commands.head.isInstanceOf[CTEInChildren]
+        !hasRecursiveCTE && !commands.head.isInstanceOf[CTEInChildren]
       }
     } else if (commands.length > 1) {
       // This can happen with the multi-insert statement. We should fall back to
-      // the legacy behavior.
-      true
+      // the legacy behavior, unless the CTE is recursive.
+      !hasRecursiveCTE
     } else {
       false
     }
@@ -133,7 +141,7 @@ object CTESubstitution extends Rule[LogicalPlan] {
         val newNames = ArrayBuffer.empty[String]
         newNames ++= outerCTERelationNames
         relations.foreach {
-          case (name, relation) =>
+          case UnresolvedCTERelation(name, relation, _, _) =>
             if (startOfQuery && outerCTERelationNames.exists(resolver(_, name))) {
               throw QueryCompilationErrors.ambiguousRelationAliasNameInNestedCTEError(name)
             }
@@ -219,11 +227,6 @@ object CTESubstitution extends Rule[LogicalPlan] {
         _.containsAnyPattern(UNRESOLVED_WITH, PLAN_EXPRESSION)) {
       // allowRecursion flag is set to `True` by the parser if the `RECURSIVE` keyword is used.
       case cte @ UnresolvedWith(child: LogicalPlan, relations, allowRecursion) =>
-        if (allowRecursion && forceInline) {
-          cte.failAnalysis(
-            errorClass = "RECURSIVE_CTE_WHEN_INLINING_IS_FORCED",
-            messageParameters = Map.empty)
-        }
 
         val tempCteDefs = ArrayBuffer.empty[CTERelationDef]
         val resolvedCTERelations = if (recursiveCTERelationAncestor.isDefined) {
@@ -259,7 +262,7 @@ object CTESubstitution extends Rule[LogicalPlan] {
   }
 
   private def resolveCTERelations(
-      relations: Seq[(String, SubqueryAlias)],
+      relations: Seq[UnresolvedCTERelation],
       isLegacy: Boolean,
       forceInline: Boolean,
       outerCTEDefs: Seq[(String, CTERelationDef)],
@@ -272,7 +275,11 @@ object CTESubstitution extends Rule[LogicalPlan] {
     } else {
       outerCTEDefs
     }
-    for ((name, relation) <- relations) {
+    for (UnresolvedCTERelation(name, relation, maxDepth, materialized) <- relations) {
+      // A MATERIALIZED CTE cannot be evaluated once when the CTEs are inlined here.
+      if (alwaysInline && materialized.contains(true)) {
+        throw QueryCompilationErrors.materializedCTEAlwaysInlinedError(name, relation.origin)
+      }
       // If recursion is allowed (RECURSIVE keyword specified)
       // then it has higher priority than outer or previous relations.
       // Therefore, we construct a `CTERelationDef` for the current relation.
@@ -280,7 +287,7 @@ object CTESubstitution extends Rule[LogicalPlan] {
       // referencing to, we first check if it is a reference to this one. If yes, then we set the
       // reference as being recursive.
       val recursiveCTERelation = if (allowRecursion) {
-        Some(name -> CTERelationDef(relation))
+        Some(name -> CTERelationDef(relation, maxDepth = maxDepth, materialized = materialized))
       } else {
         // If there is an outer recursive CTE relative to this one, and this one isn't recursive,
         // then the self reference with the first-check priority is going to be the CteRelationDef
@@ -348,9 +355,9 @@ object CTESubstitution extends Rule[LogicalPlan] {
       val cteRelation = if (allowRecursion) {
         recursiveCTERelation
         .map(_._2.copy(child = substituted))
-        .getOrElse(CTERelationDef(substituted))
+        .getOrElse(CTERelationDef(substituted, maxDepth = maxDepth, materialized = materialized))
       } else {
-        CTERelationDef(substituted)
+        CTERelationDef(substituted, materialized = materialized)
       }
       if (!alwaysInline) {
         cteDefs += cteRelation
@@ -407,11 +414,18 @@ object CTESubstitution extends Rule[LogicalPlan] {
       cteRelations: Seq[(String, CTERelationDef)],
       recursiveCTERelation: Option[(String, CTERelationDef)]): LogicalPlan = {
     plan.resolveOperatorsUpWithPruning(
-        _.containsAnyPattern(RELATION_TIME_TRAVEL, UNRESOLVED_RELATION, PLAN_EXPRESSION,
-          UNRESOLVED_IDENTIFIER)) {
+        _.containsAnyPattern(RELATION_TIME_TRAVEL, RELATION_CHANGES, UNRESOLVED_RELATION,
+          PLAN_EXPRESSION, UNRESOLVED_IDENTIFIER, PLAN_WITH_UNRESOLVED_IDENTIFIER)) {
       case RelationTimeTravel(UnresolvedRelation(Seq(table), _, _), _, _)
         if cteRelations.exists(r => plan.conf.resolver(r._1, table)) =>
         throw QueryCompilationErrors.timeTravelUnsupportedError(toSQLId(table))
+
+      // CDC CHANGES requires a real catalog table to load a Changelog from. A CTE is an
+      // inline subquery definition with no versioned history, so it cannot be a CDC source.
+      // This mirrors the time travel restriction above.
+      case RelationChanges(UnresolvedRelation(Seq(table), _, _), _)
+        if cteRelations.exists(r => plan.conf.resolver(r._1, table)) =>
+        throw QueryCompilationErrors.cdcUnsupportedOnRelationError(toSQLId(table))
 
       case u @ UnresolvedRelation(Seq(table), _, _) =>
         resolveWithCTERelations(table, alwaysInline, cteRelations,

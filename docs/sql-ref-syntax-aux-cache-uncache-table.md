@@ -1,7 +1,6 @@
 ---
 layout: global
 title: UNCACHE TABLE
-displayTitle: UNCACHE TABLE
 license: |
   Licensed to the Apache Software Foundation (ASF) under one or more
   contributor license agreements.  See the NOTICE file distributed with
@@ -23,6 +22,8 @@ license: |
 
 `UNCACHE TABLE` removes the entries and associated data from the in-memory and/or on-disk cache for a given table or view. The
 underlying entries should already have been brought to cache by previous `CACHE TABLE` operation. `UNCACHE TABLE` on a non-existent table throws an exception if `IF EXISTS` is not specified.
+
+**Note:** Cached data is shared across all Spark sessions on the cluster, so uncaching it affects all sessions.
 
 ### Syntax
 

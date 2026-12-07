@@ -26,6 +26,7 @@ import org.apache.spark.sql.execution.adaptive.LogicalQueryStageStrategy
 import org.apache.spark.sql.execution.command.v2.V2CommandStrategy
 import org.apache.spark.sql.execution.datasources.{DataSourceStrategy, FileSourceStrategy}
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Strategy
+import org.apache.spark.sql.execution.joins.ExternalLookupJoinStrategy
 import org.apache.spark.sql.internal.SQLConf
 
 class SparkPlanner(val session: SparkSession, val experimentalMethods: ExperimentalMethods)
@@ -40,6 +41,7 @@ class SparkPlanner(val session: SparkSession, val experimentalMethods: Experimen
       extraPlanningStrategies ++ (
       LogicalQueryStageStrategy ::
       PythonEvals ::
+      ExternalLookupJoinStrategy ::
       new DataSourceV2Strategy(session) ::
       V2CommandStrategy ::
       FileSourceStrategy ::
@@ -49,9 +51,13 @@ class SparkPlanner(val session: SparkSession, val experimentalMethods: Experimen
       Window ::
       WindowGroupLimit ::
       JoinSelection ::
+      AsOfJoinSelection ::
       InMemoryScans ::
       SparkScripts ::
-      BasicOperators :: Nil)
+      Pipelines ::
+      BasicOperators ::
+      // Need to be here since users can specify withWatermark in stateless streaming query.
+      EventTimeWatermarkStrategy :: Nil)
 
   /**
    * Override to add extra planning strategies to the planner. These strategies are tried after

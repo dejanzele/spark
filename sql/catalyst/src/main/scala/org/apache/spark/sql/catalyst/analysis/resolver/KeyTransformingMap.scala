@@ -17,16 +17,17 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import java.util.{HashMap, Iterator}
+import java.util.{Collection, Iterator, LinkedHashMap}
 import java.util.Map.Entry
 import java.util.function.Function
 
 /**
  * The [[KeyTransformingMap]] is a partial implementation of [[mutable.Map]] that transforms input
  * keys with a custom [[mapKey]] method.
+ * It preserves the order of insertion by using the [[LinkedHashMap]] as an underlying map.
  */
-private abstract class KeyTransformingMap[K, V] {
-  private val impl = new HashMap[K, V]
+abstract class KeyTransformingMap[K, V] {
+  private val impl = new LinkedHashMap[K, V]
 
   def get(key: K): Option[V] = Option(impl.get(mapKey(key)))
 
@@ -39,14 +40,24 @@ private abstract class KeyTransformingMap[K, V] {
 
   def iterator: Iterator[Entry[K, V]] = impl.entrySet().iterator()
 
+  def keys: Collection[K] = impl.keySet()
+
+  def values: Collection[V] = impl.values()
+
   def +=(kv: (K, V)): this.type = {
     impl.put(mapKey(kv._1), kv._2)
     this
   }
 
-  def -=(key: K): this.type = {
-    impl.remove(mapKey(key))
-    this
+  def clear(): Unit = impl.clear()
+
+  def copyTo[M <: KeyTransformingMap[K, V]](destination: M): M = {
+    val iter = iterator
+    while (iter.hasNext) {
+      val entry = iter.next()
+      destination += (entry.getKey, entry.getValue)
+    }
+    destination
   }
 
   def mapKey(key: K): K

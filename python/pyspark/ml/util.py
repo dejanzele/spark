@@ -15,13 +15,16 @@
 # limitations under the License.
 #
 
+import functools
 import json
+import logging
 import os
 import threading
 import time
 import uuid
-import functools
+from contextlib import contextmanager
 from typing import (
+    TYPE_CHECKING,
     Any,
     Callable,
     Dict,
@@ -32,11 +35,9 @@ from typing import (
     Sequence,
     Type,
     TypeVar,
-    cast,
-    TYPE_CHECKING,
     Union,
+    cast,
 )
-from contextlib import contextmanager
 
 from pyspark import since
 from pyspark.ml.common import inherit_doc
@@ -47,14 +48,14 @@ from pyspark.util import VersionUtils
 
 if TYPE_CHECKING:
     from py4j.java_gateway import JavaGateway, JavaObject
+
+    from pyspark.core.context import SparkContext
     from pyspark.ml._typing import PipelineStage
     from pyspark.ml.base import Params
-    from pyspark.ml.wrapper import JavaWrapper
-    from pyspark.core.context import SparkContext
+    from pyspark.ml.evaluation import JavaEvaluator
+    from pyspark.ml.wrapper import JavaEstimator, JavaWrapper
     from pyspark.sql import DataFrame
     from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
-    from pyspark.ml.wrapper import JavaWrapper, JavaEstimator
-    from pyspark.ml.evaluation import JavaEvaluator
 
 T = TypeVar("T")
 RW = TypeVar("RW", bound="BaseReadWrite")
@@ -68,19 +69,7 @@ FuncT = TypeVar("FuncT", bound=Callable[..., Any])
 
 ML_CONNECT_HELPER_ID = "______ML_CONNECT_HELPER______"
 
-
-def try_remote_intermediate_result(f: FuncT) -> FuncT:
-    """Mark the function/property that returns the intermediate result of the remote call.
-    Eg, model.summary"""
-
-    @functools.wraps(f)
-    def wrapped(self: "JavaWrapper") -> Any:
-        if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
-            return f"{str(self._java_obj)}.{f.__name__}"
-        else:
-            return f(self)
-
-    return cast(FuncT, wrapped)
+_logger = logging.getLogger("pyspark.ml.util")
 
 
 def invoke_helper_attr(method: str, *args: Any) -> Any:
@@ -101,15 +90,15 @@ def invoke_remote_attribute_relation(
     instance: "JavaWrapper", method: str, *args: Any
 ) -> "ConnectDataFrame":
     import pyspark.sql.connect.proto as pb2
-    from pyspark.ml.connect.util import _extract_id_methods
-    from pyspark.ml.connect.serialize import serialize
 
     # The attribute returns a dataframe, we need to wrap it
     # in the AttributeRelation
     from pyspark.ml.connect.proto import AttributeRelation
-    from pyspark.sql.connect.session import SparkSession
-    from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
+    from pyspark.ml.connect.serialize import serialize
+    from pyspark.ml.connect.util import _extract_id_methods
     from pyspark.ml.wrapper import JavaModel
+    from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
+    from pyspark.sql.connect.session import SparkSession
 
     session = SparkSession.getActiveSession()
     assert session is not None
@@ -119,10 +108,16 @@ def invoke_remote_attribute_relation(
         object_id = instance._java_obj.ref_id
     else:
         # model summary
-        object_id = instance._java_obj  # type: ignore
+        assert isinstance(instance._java_obj, str)
+        object_id = instance._java_obj
     methods, obj_ref = _extract_id_methods(object_id)
     methods.append(pb2.Fetch.Method(method=method, args=serialize(session.client, *args)))
-    plan = AttributeRelation(obj_ref, methods)
+
+    if methods[0].method == "summary":
+        child = instance._summary_dataset._plan  # type: ignore
+    else:
+        child = None
+    plan = AttributeRelation(obj_ref, methods, child=child)
 
     # To delay the GC of the model, keep a reference to the source instance,
     # might be a model or a summary.
@@ -179,7 +174,7 @@ def try_remote_fit(f: FuncT) -> FuncT:
     def wrapped(self: "JavaEstimator", dataset: "ConnectDataFrame") -> Any:
         if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
             import pyspark.sql.connect.proto as pb2
-            from pyspark.ml.connect.serialize import serialize_ml_params, deserialize
+            from pyspark.ml.connect.serialize import deserialize, serialize_ml_params
 
             client = dataset.sparkSession.client
             input = dataset._plan.plan(client)
@@ -195,11 +190,21 @@ def try_remote_fit(f: FuncT) -> FuncT:
                     dataset=input,
                 )
             )
-            (_, properties, _) = client.execute_command(command)
+            _, properties, _ = client.execute_command(command)
             model_info = deserialize(properties)
-            client.add_ml_cache(model_info.obj_ref.id)
+            if warning_msg := getattr(model_info, "warning_message", None):
+                _logger.warning(warning_msg)
             remote_model_ref = RemoteModelRef(model_info.obj_ref.id)
             model = self._create_model(remote_model_ref)
+            if isinstance(model, HasTrainingSummary):
+                summary_dataset = model._summary_dataset(dataset)
+
+                summary = model._summaryCls(f"{str(model._java_obj)}.summary")  # type: ignore
+                summary._summary_dataset = summary_dataset
+                summary._remote_model_obj = model._java_obj  # type: ignore
+                summary._remote_model_obj.add_ref()
+
+                model._summary = summary  # type: ignore
             if model.__class__.__name__ not in ["Bucketizer"]:
                 model._resetUid(self.uid)
             return self._copyValues(model)
@@ -216,8 +221,8 @@ def try_remote_transform_relation(f: FuncT) -> FuncT:
     def wrapped(self: "JavaWrapper", dataset: "ConnectDataFrame") -> Any:
         if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
             from pyspark.ml import Model, Transformer
-            from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
             from pyspark.ml.connect.serialize import serialize_ml_params
+            from pyspark.sql.connect.dataframe import DataFrame as ConnectDataFrame
 
             session = dataset.sparkSession
             assert session is not None
@@ -275,44 +280,70 @@ def try_remote_call(f: FuncT) -> FuncT:
     @functools.wraps(f)
     def wrapped(self: "JavaWrapper", name: str, *args: Any) -> Any:
         if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
-            # Launch a remote call if possible
             import pyspark.sql.connect.proto as pb2
+            from pyspark.errors.exceptions.connect import SparkException
             from pyspark.sql.connect.session import SparkSession
-            from pyspark.ml.connect.util import _extract_id_methods
-            from pyspark.ml.connect.serialize import serialize, deserialize
-            from pyspark.ml.wrapper import JavaModel
 
             session = SparkSession.getActiveSession()
-            assert session is not None
-            if self._java_obj == ML_CONNECT_HELPER_ID:
-                obj_id = ML_CONNECT_HELPER_ID
-            else:
-                if isinstance(self, JavaModel):
-                    assert isinstance(self._java_obj, RemoteModelRef)
-                    obj_id = self._java_obj.ref_id
+
+            def remote_call() -> Any:
+                from pyspark.ml.connect.serialize import deserialize, serialize
+                from pyspark.ml.connect.util import _extract_id_methods
+                from pyspark.ml.wrapper import JavaModel
+
+                assert session is not None
+                if self._java_obj == ML_CONNECT_HELPER_ID:
+                    obj_id = ML_CONNECT_HELPER_ID
                 else:
-                    # model summary
-                    obj_id = self._java_obj  # type: ignore
-            methods, obj_ref = _extract_id_methods(obj_id)
-            methods.append(pb2.Fetch.Method(method=name, args=serialize(session.client, *args)))
-            command = pb2.Command()
-            command.ml_command.fetch.CopyFrom(
-                pb2.Fetch(obj_ref=pb2.ObjectRef(id=obj_ref), methods=methods)
-            )
-            (_, properties, _) = session.client.execute_command(command)
-            ml_command_result = properties["ml_command_result"]
-            if ml_command_result.HasField("summary"):
-                summary = ml_command_result.summary
-                session.client.add_ml_cache(summary)
-                return summary
-            elif ml_command_result.HasField("operator_info"):
-                model_info = deserialize(properties)
-                session._client.add_ml_cache(model_info.obj_ref.id)
-                # get a new model ref id from the existing model,
-                # it is up to the caller to build the model
-                return model_info.obj_ref.id
-            else:
-                return deserialize(properties)
+                    if isinstance(self, JavaModel):
+                        assert isinstance(self._java_obj, RemoteModelRef)
+                        obj_id = self._java_obj.ref_id
+                    else:
+                        # model summary
+                        assert isinstance(self._java_obj, str)
+                        obj_id = self._java_obj
+                methods, obj_ref = _extract_id_methods(obj_id)
+                methods.append(pb2.Fetch.Method(method=name, args=serialize(session.client, *args)))
+                command = pb2.Command()
+                command.ml_command.fetch.CopyFrom(
+                    pb2.Fetch(obj_ref=pb2.ObjectRef(id=obj_ref), methods=methods)
+                )
+                _, properties, _ = session.client.execute_command(command)
+                ml_command_result = properties["ml_command_result"]
+                if ml_command_result.HasField("summary"):
+                    summary = ml_command_result.summary
+                    return summary
+                elif ml_command_result.HasField("operator_info"):
+                    model_info = deserialize(properties)
+                    # get a new model ref id from the existing model,
+                    # it is up to the caller to build the model
+                    return model_info.obj_ref.id
+                else:
+                    return deserialize(properties)
+
+            try:
+                return remote_call()
+            except SparkException as e:
+                if e.getErrorClass() == "CONNECT_ML.MODEL_SUMMARY_LOST":
+                    # the model summary is lost because the remote model was offloaded,
+                    # send request to restore model.summary
+                    create_summary_command = pb2.Command()
+                    create_summary_command.ml_command.create_summary.CopyFrom(
+                        pb2.MlCommand.CreateSummary(
+                            model_ref=pb2.ObjectRef(
+                                id=self._remote_model_obj.ref_id  # type: ignore
+                            ),
+                            dataset=self._summary_dataset._plan.plan(  # type: ignore
+                                session.client  # type: ignore
+                            ),
+                        )
+                    )
+                    session.client.execute_command(create_summary_command)  # type: ignore
+
+                    return remote_call()
+
+                # for other unexpected error, re-raise it.
+                raise
         else:
             return f(self, name, *args)
 
@@ -327,7 +358,7 @@ def del_remote_cache(ref_id: str) -> None:
 
             session = SparkSession.getActiveSession()
             if session is not None:
-                session.client.remove_ml_cache(ref_id)
+                session.client._delete_ml_cache([ref_id])
                 return
         except Exception:
             # SparkSession's down.
@@ -344,8 +375,11 @@ def try_remote_del(f: FuncT) -> FuncT:
         except Exception:
             return
 
-        if in_remote and isinstance(self._java_obj, RemoteModelRef):
-            self._java_obj.release_ref()
+        if in_remote:
+            if isinstance(self._java_obj, RemoteModelRef):
+                self._java_obj.release_ref()
+            if hasattr(self, "_remote_model_obj"):
+                self._remote_model_obj.release_ref()
             return
         else:
             return f(self)
@@ -429,7 +463,7 @@ def try_remote_evaluate(f: FuncT) -> FuncT:
     def wrapped(self: "JavaEvaluator", dataset: "ConnectDataFrame") -> Any:
         if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
             import pyspark.sql.connect.proto as pb2
-            from pyspark.ml.connect.serialize import serialize_ml_params, deserialize
+            from pyspark.ml.connect.serialize import deserialize, serialize_ml_params
 
             client = dataset.sparkSession.client
             input = dataset._plan.plan(client)
@@ -445,7 +479,7 @@ def try_remote_evaluate(f: FuncT) -> FuncT:
                     dataset=input,
                 )
             )
-            (_, properties, _) = client.execute_command(command)
+            _, properties, _ = client.execute_command(command)
             return deserialize(properties)
         else:
             return f(self, dataset)
@@ -535,7 +569,7 @@ class MLWriter(BaseReadWrite):
     """
 
     def __init__(self) -> None:
-        super(MLWriter, self).__init__()
+        super().__init__()
         self.shouldOverwrite: bool = False
         self.optionMap: Dict[str, Any] = {}
 
@@ -599,7 +633,7 @@ class JavaMLWriter(MLWriter):
     _jwrite: "JavaObject"
 
     def __init__(self, instance: "JavaMLWritable"):
-        super(JavaMLWriter, self).__init__()
+        super().__init__()
         _java_obj = instance._to_java()  # type: ignore[attr-defined]
         self._jwrite = _java_obj.write()
 
@@ -631,7 +665,7 @@ class GeneralJavaMLWriter(JavaMLWriter):
     """
 
     def __init__(self, instance: "JavaMLWritable"):
-        super(GeneralJavaMLWriter, self).__init__(instance)
+        super().__init__(instance)
 
     def format(self, source: str) -> "GeneralJavaMLWriter":
         """
@@ -692,7 +726,7 @@ class MLReader(BaseReadWrite, Generic[RL]):
     """
 
     def __init__(self) -> None:
-        super(MLReader, self).__init__()
+        super().__init__()
 
     def load(self, path: str) -> RL:
         """Load the ML instance from the input path."""
@@ -706,7 +740,7 @@ class JavaMLReader(MLReader[RL]):
     """
 
     def __init__(self, clazz: Type["JavaMLReadable[RL]"]) -> None:
-        super(JavaMLReader, self).__init__()
+        super().__init__()
         self._clazz = clazz
         self._jread = self._load_java_obj(clazz).read()
 
@@ -819,7 +853,7 @@ class DefaultParamsWriter(MLWriter):
     """
 
     def __init__(self, instance: "Params"):
-        super(DefaultParamsWriter, self).__init__()
+        super().__init__()
         self.instance = instance
 
     def saveImpl(self, path: str) -> None:
@@ -945,7 +979,7 @@ class DefaultParamsReader(MLReader[RL]):
     """
 
     def __init__(self, cls: Type[DefaultParamsReadable[RL]]):
-        super(DefaultParamsReader, self).__init__()
+        super().__init__()
         self.cls = cls
 
     @staticmethod
@@ -1074,25 +1108,40 @@ class HasTrainingSummary(Generic[T]):
         Indicates whether a training summary exists for this model
         instance.
         """
+        if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
+            return hasattr(self, "_summary")
         return cast("JavaWrapper", self)._call_java("hasSummary")
 
     @property
     @since("2.1.0")
-    @try_remote_intermediate_result
     def summary(self) -> T:
         """
         Gets summary of the model trained on the training set. An exception is thrown if
         no summary exists.
         """
-        return cast("JavaWrapper", self)._call_java("summary")
+        if is_remote() and "PYSPARK_NO_NAMESPACE_SHARE" not in os.environ:
+            if hasattr(self, "_summary"):
+                return self._summary
+            else:
+                raise RuntimeError(
+                    "No training summary available for this %s" % self.__class__.__name__
+                )
+        return self._summaryCls(cast("JavaWrapper", self)._call_java("summary"))
+
+    @property
+    def _summaryCls(self) -> type:
+        raise NotImplementedError()
+
+    def _summary_dataset(self, train_dataset: "DataFrame") -> "DataFrame":
+        return self.transform(train_dataset)  # type: ignore
 
 
 class MetaAlgorithmReadWrite:
     @staticmethod
     def isMetaEstimator(pyInstance: Any) -> bool:
         from pyspark.ml import Estimator, Pipeline
-        from pyspark.ml.tuning import _ValidatorParams
         from pyspark.ml.classification import OneVsRest
+        from pyspark.ml.tuning import _ValidatorParams
 
         return (
             isinstance(pyInstance, Pipeline)
@@ -1103,8 +1152,8 @@ class MetaAlgorithmReadWrite:
     @staticmethod
     def getAllNestedStages(pyInstance: Any) -> List["Params"]:
         from pyspark.ml import Pipeline, PipelineModel
-        from pyspark.ml.tuning import _ValidatorParams
         from pyspark.ml.classification import OneVsRest, OneVsRestModel
+        from pyspark.ml.tuning import _ValidatorParams
 
         # TODO: We need to handle `RFormulaModel.pipelineModel` here after Pyspark RFormulaModel
         #  support pipelineModel property.
