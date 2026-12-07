@@ -501,7 +501,8 @@ class SparkSubmitSuite
         "YARN and Kubernetes"))
   }
 
-  test("handles external cluster mode") {
+  test("SPARK-52041: handles external cluster mode") {
+    val submitClass = classOf[ExternalClusterManagerSubmitTest].getName
     val clArgs = Seq(
       "--deploy-mode", "cluster",
       "--proxy-user", "test.user",
@@ -509,7 +510,7 @@ class SparkSubmitSuite
       "--executor-memory", "5g",
       "--class", "org.SomeClass",
       "--driver-memory", "4g",
-      "--conf", "spark.submit.external.class=org.apache.spark.submit.ArmadaClusterSubmit",
+      "--conf", s"spark.submit.externalClusterManager.submitClass=$submitClass",
       "/home/thejar.jar",
       "arg1")
     val appArgs = new SparkSubmitArguments(clArgs)
@@ -520,13 +521,72 @@ class SparkSubmitSuite
     childArgsMap.get("--main-class") should be (Some("org.SomeClass"))
     childArgsMap.get("--arg") should be (Some("arg1"))
     childArgsMap.get("--proxy-user") should be (Some("test.user"))
-    mainClass should be ("org.apache.spark.submit.ArmadaClusterSubmit")
+    mainClass should be (submitClass)
     classpath should have length (0)
     conf.get("spark.master") should be ("myclusterManager")
     conf.get("spark.executor.memory") should be ("5g")
     conf.get("spark.driver.memory") should be ("4g")
-    conf.get("spark.submit.external.class") should be(
-      "org.apache.spark.submit.ArmadaClusterSubmit")
+  }
+
+  test("SPARK-52041: handles external cluster mode with a Python application") {
+    val submitClass = classOf[ExternalClusterManagerSubmitTest].getName
+    val clArgs = Seq(
+      "--deploy-mode", "cluster",
+      "--master", "myclusterManager",
+      "--conf", s"spark.submit.externalClusterManager.submitClass=$submitClass",
+      "/home/thescript.py",
+      "arg1")
+    val appArgs = new SparkSubmitArguments(clArgs)
+    val (childArgs, _, _, mainClass) = submit.prepareSubmitEnvironment(appArgs)
+
+    val childArgsMap = childArgs.grouped(2).map(a => a(0) -> a(1)).toMap
+    childArgsMap.get("--primary-py-file").get should endWith ("/home/thescript.py")
+    childArgsMap.get("--main-class") should be (Some("org.apache.spark.deploy.PythonRunner"))
+    childArgsMap.get("--arg") should be (Some("arg1"))
+    mainClass should be (submitClass)
+  }
+
+  test("SPARK-52041: external cluster mode needs a submit class that loads") {
+    val clArgs = Seq(
+      "--deploy-mode", "cluster",
+      "--master", "myclusterManager",
+      "--class", "org.SomeClass",
+      "/home/thejar.jar")
+    def childMainClass(confs: (String, String)*): String = {
+      val confArgs = confs.flatMap { case (k, v) => Seq("--conf", s"$k=$v") }
+      submit.prepareSubmitEnvironment(new SparkSubmitArguments(confArgs ++ clArgs))._4
+    }
+
+    val e1 = intercept[SparkException](childMainClass())
+    assert(e1.getMessage.contains(s"${EXTERNAL_CLUSTER_SUBMIT_CLASS.key} must be set"))
+
+    val e2 = intercept[SparkException] {
+      childMainClass(EXTERNAL_CLUSTER_SUBMIT_CLASS.key -> "ExternalSubmitClass")
+    }
+    assert(e2.getMessage.contains("Could not load the external cluster submit class"))
+
+    // prepareSubmitEnvironment sets a class loader with the JARs on this thread.
+    val submitJar = TestUtils.createJarWithClasses(Seq("ExternalSubmitClass"))
+    val contextClassLoader = Thread.currentThread().getContextClassLoader
+    try {
+      childMainClass(
+        EXTERNAL_CLUSTER_SUBMIT_CLASS.key -> "ExternalSubmitClass",
+        EXTERNAL_CLUSTER_MANAGER_JARS.key -> submitJar.toString) should be ("ExternalSubmitClass")
+    } finally {
+      Thread.currentThread().setContextClassLoader(contextClassLoader)
+    }
+  }
+
+  test("SPARK-52041: rejects a master URL that no cluster manager supports") {
+    val clArgs = Seq(
+      "--master", "unknown://host:port",
+      "--class", "org.SomeClass",
+      "/home/thejar.jar")
+    val e = intercept[SparkException] {
+      submit.prepareSubmitEnvironment(new SparkSubmitArguments(clArgs))
+    }
+    assert(e.getMessage.contains("Master must either be yarn"))
+    assert(e.getMessage.contains("unknown://host:port"))
   }
 
   test("SPARK-35084: include jars of the --packages" +
@@ -876,24 +936,31 @@ class SparkSubmitSuite
     }
   }
 
-  test("launch simple application with spark-submit and external master in client mode") {
+  test("SPARK-52041: launch simple application with spark-submit and external cluster manager " +
+    "in client mode") {
     val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
-    val jar1 = TestUtils.createJarWithClasses(Seq("ExternalClusterSubmit"))
-    val jar2 = TestUtils.createJarWithClasses(Seq("SparkSubmitClassA"))
-    val jarsString = Seq(jar1, jar2).map(j => j.toString).mkString(",")
     val args = Seq(
+      "--class", ExternalClusterManagerDriverTest.getClass.getName.stripSuffix("$"),
       "--name", "testApp",
       "--master", "myclusterManager",
-      "--deploy-mode", "client",
-      "--jars", jarsString,
-      "--executor-memory", "5g",
-      "--class", JarCreationTest.getClass.getName.stripSuffix("$"),
-      "--driver-memory", "4g",
-      "--conf", "spark.submit.external.class=ExternalClusterSubmit",
       "--conf", "spark.ui.enabled=false",
       "--conf", "spark.master.rest.enabled=false",
-      unusedJar.toString, "SparkSubmitClassA"
-    )
+      unusedJar.toString)
+    runSparkSubmit(args)
+  }
+
+  test("SPARK-52041: launch simple application with spark-submit and external cluster manager " +
+    "in cluster mode") {
+    val unusedJar = TestUtils.createJarWithClasses(Seq.empty)
+    val submitClass = classOf[ExternalClusterManagerSubmitTest].getName
+    val args = Seq(
+      "--class", "org.SomeClass",
+      "--name", "testApp",
+      "--master", "myclusterManager",
+      "--deploy-mode", "cluster",
+      "--conf", s"spark.submit.externalClusterManager.submitClass=$submitClass",
+      unusedJar.toString,
+      "arg1")
     runSparkSubmit(args)
   }
 
@@ -2042,6 +2109,38 @@ class SparkSubmitSuite
       "--remote", "local",
       pyFile.getAbsolutePath)
     runSparkSubmit(args)
+  }
+}
+
+object ExternalClusterManagerDriverTest {
+  def main(args: Array[String]): Unit = {
+    TestUtils.configTestLog4j2("INFO")
+    val sc = new SparkContext(new SparkConf())
+    try {
+      // DummyExternalClusterManager cannot run a task, so only check the scheduler backend.
+      val backend = sc.schedulerBackend.getClass.getName
+      if (backend != "org.apache.spark.scheduler.DummySchedulerBackend") {
+        throw new SparkException(s"Master ${sc.master} selected the scheduler backend $backend")
+      }
+    } finally {
+      sc.stop()
+    }
+  }
+}
+
+/** The submit class of DummyExternalClusterManager. It checks what spark-submit gives it. */
+class ExternalClusterManagerSubmitTest extends SparkApplication {
+  override def start(args: Array[String], conf: SparkConf): Unit = {
+    val childArgs = args.grouped(2).map(a => a(0) -> a(1)).toMap
+    if (!childArgs.get("--primary-java-resource").exists(_.endsWith(".jar")) ||
+        !childArgs.get("--main-class").contains("org.SomeClass") ||
+        !childArgs.get("--arg").contains("arg1")) {
+      throw new SparkException(s"Unexpected arguments: ${args.mkString(" ")}")
+    }
+    if (conf.get("spark.master") != "myclusterManager" ||
+        conf.get("spark.submit.deployMode") != "cluster") {
+      throw new SparkException(s"Unexpected configuration: ${conf.toDebugString}")
+    }
   }
 }
 

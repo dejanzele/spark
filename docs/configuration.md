@@ -1039,6 +1039,28 @@ Apart from these, the following properties are also available, and may be useful
   <td>4.1.0</td>
 </tr>
 <tr>
+  <td><code>spark.submit.externalClusterManager.submitClass</code></td>
+  <td>(none)</td>
+  <td>
+    The class that <code>spark-submit</code> starts in cluster deploy mode when the master URL
+    belongs to an
+    <a href="cluster-overview.html#external-cluster-managers">external cluster manager</a>.
+    The class must start the driver in the cluster.
+  </td>
+  <td>5.0.0</td>
+</tr>
+<tr>
+  <td><code>spark.submit.externalClusterManager.jars</code></td>
+  <td>(none)</td>
+  <td>
+    Comma-separated list of JARs that contain the
+    <a href="cluster-overview.html#external-cluster-managers">external cluster manager</a>
+    and its submit class. <code>spark-submit</code> adds them to its classpath before it
+    checks the master URL.
+  </td>
+  <td>5.0.0</td>
+</tr>
+<tr>
   <td><code>spark.jars</code></td>
   <td></td>
   <td>

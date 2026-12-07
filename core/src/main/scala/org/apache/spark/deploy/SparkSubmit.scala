@@ -328,6 +328,7 @@ private[spark] class SparkSubmit extends Logging {
     val isYarnCluster = clusterManager == YARN && deployMode == CLUSTER
     val isStandAloneCluster = clusterManager == STANDALONE && deployMode == CLUSTER
     val isKubernetesCluster = clusterManager == KUBERNETES && deployMode == CLUSTER
+    val isExternalCluster = clusterManager == EXTERNAL && deployMode == CLUSTER
     val isKubernetesClient = clusterManager == KUBERNETES && deployMode == CLIENT
     val isKubernetesClusterModeDriver = isKubernetesClient &&
       sparkConf.getBoolean("spark.kubernetes.submitInDriver", false)
@@ -335,7 +336,6 @@ private[spark] class SparkSubmit extends Logging {
       !sparkConf.get(ALLOW_CUSTOM_CLASSPATH_BY_PROXY_USER_IN_CLUSTER_MODE) &&
       args.proxyUser != null &&
       (isYarnCluster || isStandAloneCluster || isKubernetesCluster)
-    val isExternalCluster = clusterManager == EXTERNAL && deployMode == CLUSTER
 
     if (!isStandAloneCluster) {
       // Resolve maven dependencies if there are any and add classpath to jars. Add them to py-files
@@ -377,34 +377,29 @@ private[spark] class SparkSubmit extends Logging {
     val targetDir = Utils.createTempDir()
 
     if (clusterManager == EXTERNAL) {
-      val loader = getSubmitClassLoader(sparkConf)
-      sparkConf
-        .get(EXTERNAL_CLUSTER_MANAGER_JARS)
-        .foreach(_
-          .split(",")
+      // The JARs of an external cluster manager are usually not on the classpath of Spark.
+      // Add them before the checks of the master URL and the submit class.
+      sparkConf.get(EXTERNAL_CLUSTER_MANAGER_JARS).foreach { jars =>
+        val loader = getSubmitClassLoader(sparkConf)
+        Utils.stringToSeq(jars)
           .map(downloadFile(_, targetDir, sparkConf, hadoopConf))
           .foreach(addJarToClasspath(_, loader))
-        )
-
-      val maybeSubmitClass = sparkConf.get(EXTERNAL_CLUSTER_SUBMIT_CLASS)
-      if (maybeSubmitClass.isEmpty) {
-        error(
-          "External cluster submit class must be specified when running in external cluster mode."
-        )
       }
-      maybeSubmitClass.foreach { submitClass =>
-        if (!Utils.classIsLoadable(submitClass) && !Utils.isTesting) {
-          error(
-            s"Could not load external cluster submit class: $submitClass. " +
-              "Make sure the classes are included in the classpath")
+      if (SparkContext.getClusterManager(args.master).isEmpty) {
+        error("Master must either be yarn, start with spark, k8s, or local, or be supported by " +
+          s"an external cluster manager on the classpath: ${args.master}")
+      }
+      // Client mode starts the application in this JVM. Only cluster mode needs the submit class.
+      if (deployMode == CLUSTER) {
+        sparkConf.get(EXTERNAL_CLUSTER_SUBMIT_CLASS) match {
+          case None =>
+            error(s"${EXTERNAL_CLUSTER_SUBMIT_CLASS.key} must be set to use cluster deploy mode " +
+              s"with master ${args.master}")
+          case Some(submitClass) if !Utils.classIsLoadable(submitClass) =>
+            error(s"Could not load the external cluster submit class $submitClass. " +
+              "Make sure that it is on the classpath.")
+          case _ =>
         }
-      }
-      args.maybeMaster match {
-        case Some(url) if SparkContext.getClusterManager(url).isEmpty =>
-          error(s"Master URL is not recognized: $url")
-        case Some(_) =>
-        case None =>
-          error("Master URL must be specified when running in external cluster mode.")
       }
     }
 
@@ -810,12 +805,7 @@ private[spark] class SparkSubmit extends Logging {
     if (isKubernetesCluster || isExternalCluster) {
       childMainClass =
         if (isKubernetesCluster) KUBERNETES_CLUSTER_SUBMIT_CLASS
-        else sparkConf
-          .get(EXTERNAL_CLUSTER_SUBMIT_CLASS)
-          .getOrElse(
-            throw new SparkException(
-              s"Config option ${EXTERNAL_CLUSTER_SUBMIT_CLASS} must be set when " +
-                s"using an external cluster manager like ${args.maybeMaster.get}"))
+        else sparkConf.get(EXTERNAL_CLUSTER_SUBMIT_CLASS).get
       if (args.primaryResource != SparkLauncher.NO_RESOURCE) {
         if (args.isPython) {
           childArgs ++= Array("--primary-py-file", args.primaryResource)
@@ -832,7 +822,7 @@ private[spark] class SparkSubmit extends Logging {
           childArgs += "--arg" += arg
         }
       }
-      // Pass the proxyUser to the k8s app so it is possible to add it to the driver args
+      // Pass the proxyUser to the submit class so it is possible to add it to the driver args
       if (args.proxyUser != null) {
         childArgs += "--proxy-user" += args.proxyUser
       }

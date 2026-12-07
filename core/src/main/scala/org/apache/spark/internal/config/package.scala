@@ -2652,6 +2652,25 @@ package object config {
       .booleanConf
       .createWithDefault(false)
 
+  private[spark] val EXTERNAL_CLUSTER_SUBMIT_CLASS =
+    ConfigBuilder("spark.submit.externalClusterManager.submitClass")
+      .doc("The class that spark-submit starts in cluster deploy mode when the master URL " +
+        "belongs to an external cluster manager. The class must start the driver in the " +
+        "cluster. It gets the same arguments as the Kubernetes submit class.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .stringConf
+      .createOptional
+
+  private[spark] val EXTERNAL_CLUSTER_MANAGER_JARS =
+    ConfigBuilder("spark.submit.externalClusterManager.jars")
+      .doc("Comma-separated list of JARs that contain the external cluster manager and its " +
+        "submit class. spark-submit adds them to its classpath before it checks the master URL.")
+      .version("5.0.0")
+      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
+      .stringConf
+      .createOptional
+
   private[spark] val SCHEDULER_ALLOCATION_FILE =
     ConfigBuilder("spark.scheduler.allocation.file")
       .version("0.8.1")
@@ -3406,28 +3425,4 @@ package object config {
       .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
       .booleanConf
       .createWithDefault(false)
-
-  private[spark] val EXTERNAL_CLUSTER_SUBMIT_CLASS =
-    ConfigBuilder("spark.submit.external.class")
-      .doc(
-        """
-          |The class to use for submitting applications to the cluster.
-          |This is used in external cluster mode to submit the application to the cluster.
-          |""".stripMargin)
-      .version("5.0.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .stringConf
-      .createOptional
-
-  private[spark] val EXTERNAL_CLUSTER_MANAGER_JARS =
-    ConfigBuilder("spark.submit.external.jars")
-      .doc(
-        """
-          |The JAR which contains the external cluster manager implementation.
-          |This is used in external cluster mode to submit the application to the cluster.
-          |""".stripMargin)
-      .version("5.0.0")
-      .withBindingPolicy(ConfigBindingPolicy.NOT_APPLICABLE)
-      .stringConf
-      .createOptional
 }
