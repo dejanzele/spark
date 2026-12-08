@@ -31,11 +31,10 @@ import java.util.stream.Collectors;
 import static java.nio.charset.StandardCharsets.UTF_8;
 
 import com.google.common.annotations.VisibleForTesting;
-import com.google.common.base.Preconditions;
-import com.google.common.base.Throwables;
 import org.rocksdb.*;
 
 import org.apache.spark.annotation.Private;
+import org.apache.spark.network.util.JavaUtils;
 
 /**
  * Implementation of KVStore that uses RocksDB as the underlying data store.
@@ -75,14 +74,18 @@ public class RocksDB implements KVStore {
     .setFormatVersion(5);
 
   /**
-   * - Use ZSTD at the bottom most level to reduce the disk space
-   * - Use LZ4 at the other levels because it's better than Snappy in general.
+   * - Use LZ4 everywhere, including the bottom most level.
+   *
+   * ZSTD at the bottom level trades CPU for disk space, which fits an archival store (e.g.
+   * the History Server) but not this one: the live UI store's data is short-lived by eviction,
+   * disk space isn't the bottleneck, and profiling showed RocksDB compaction consuming ~29% of
+   * driver CPU, much of it ZSTD's own compression work. Use the cheaper LZ4 uniformly instead.
    *
    * https://github.com/facebook/rocksdb/wiki/Compression#configuration
    */
   private static final Options dbOptions = new Options()
     .setCreateIfMissing(true)
-    .setBottommostCompressionType(CompressionType.ZSTD_COMPRESSION)
+    .setBottommostCompressionType(CompressionType.LZ4_COMPRESSION)
     .setCompressionType(CompressionType.LZ4_COMPRESSION)
     .setTableFormatConfig(tableFormatConfig);
 
@@ -132,12 +135,8 @@ public class RocksDB implements KVStore {
       db().put(STORE_VERSION_KEY, serializer.serialize(STORE_VERSION));
     }
 
-    Map<String, byte[]> aliases;
-    try {
-      aliases = get(TYPE_ALIASES_KEY, TypeAliases.class).aliases;
-    } catch (NoSuchElementException e) {
-      aliases = new HashMap<>();
-    }
+    TypeAliases aliasesValue = getOrNull(TYPE_ALIASES_KEY, TypeAliases.class);
+    Map<String, byte[]> aliases = aliasesValue != null ? aliasesValue.aliases : new HashMap<>();
     typeAliases = new ConcurrentHashMap<>(aliases);
 
     iteratorTracker = new ConcurrentLinkedQueue<>();
@@ -145,11 +144,7 @@ public class RocksDB implements KVStore {
 
   @Override
   public <T> T getMetadata(Class<T> klass) throws Exception {
-    try {
-      return get(METADATA_KEY, klass);
-    } catch (NoSuchElementException nsee) {
-      return null;
-    }
+    return getOrNull(METADATA_KEY, klass);
   }
 
   @Override
@@ -162,28 +157,38 @@ public class RocksDB implements KVStore {
   }
 
   <T> T get(byte[] key, Class<T> klass) throws Exception {
-    byte[] data = db().get(key);
-    if (data == null) {
+    T value = getOrNull(key, klass);
+    if (value == null) {
       throw new NoSuchElementException(new String(key, UTF_8));
     }
-    return serializer.deserialize(data, klass);
+    return value;
+  }
+
+  /**
+   * Returns the value for the given key, or {@code null} if the key is not present, so that
+   * callers where a missing key is expected do not pay the cost of throwing and filling in an
+   * exception stack trace.
+   */
+  <T> T getOrNull(byte[] key, Class<T> klass) throws Exception {
+    byte[] data = db().get(key);
+    return data != null ? serializer.deserialize(data, klass) : null;
   }
 
   private void put(byte[] key, Object value) throws Exception {
-    Preconditions.checkArgument(value != null, "Null values are not allowed.");
+    JavaUtils.checkArgument(value != null, "Null values are not allowed.");
     db().put(key, serializer.serialize(value));
   }
 
   @Override
   public <T> T read(Class<T> klass, Object naturalKey) throws Exception {
-    Preconditions.checkArgument(naturalKey != null, "Null keys are not allowed.");
+    JavaUtils.checkArgument(naturalKey != null, "Null keys are not allowed.");
     byte[] key = getTypeInfo(klass).naturalIndex().start(null, naturalKey);
     return get(key, klass);
   }
 
   @Override
   public void write(Object value) throws Exception {
-    Preconditions.checkArgument(value != null, "Null values are not allowed.");
+    JavaUtils.checkArgument(value != null, "Null values are not allowed.");
     RocksDBTypeInfo ti = getTypeInfo(value.getClass());
     byte[] data = serializer.serialize(value);
     synchronized (ti) {
@@ -195,7 +200,7 @@ public class RocksDB implements KVStore {
   }
 
   public void writeAll(List<?> values) throws Exception {
-    Preconditions.checkArgument(values != null && !values.isEmpty(),
+    JavaUtils.checkArgument(values != null && !values.isEmpty(),
       "Non-empty values required.");
 
     // Group by class, in case there are values from different classes in the values
@@ -240,12 +245,7 @@ public class RocksDB implements KVStore {
       Class<?> klass,
       RocksDBTypeInfo.Index naturalIndex,
       Collection<RocksDBTypeInfo.Index> indices) throws Exception {
-    Object existing;
-    try {
-      existing = get(naturalIndex.entityKey(null, value), klass);
-    } catch (NoSuchElementException e) {
-      existing = null;
-    }
+    Object existing = getOrNull(naturalIndex.entityKey(null, value), klass);
 
     PrefixCache cache = new PrefixCache(value);
     byte[] naturalKey = naturalIndex.toKey(naturalIndex.getValue(value));
@@ -257,14 +257,13 @@ public class RocksDB implements KVStore {
 
   @Override
   public void delete(Class<?> type, Object naturalKey) throws Exception {
-    Preconditions.checkArgument(naturalKey != null, "Null keys are not allowed.");
+    JavaUtils.checkArgument(naturalKey != null, "Null keys are not allowed.");
     try (WriteBatch writeBatch = new WriteBatch()) {
       RocksDBTypeInfo ti = getTypeInfo(type);
       byte[] key = ti.naturalIndex().start(null, naturalKey);
       synchronized (ti) {
-        byte[] data = db().get(key);
-        if (data != null) {
-          Object existing = serializer.deserialize(data, type);
+        Object existing = getOrNull(key, type);
+        if (existing != null) {
           PrefixCache cache = new PrefixCache(existing);
           byte[] keyBytes = ti.naturalIndex().toKey(ti.naturalIndex().getValue(existing));
           for (RocksDBTypeInfo.Index idx : ti.indices()) {
@@ -273,8 +272,6 @@ public class RocksDB implements KVStore {
           db().write(writeOptions, writeBatch);
         }
       }
-    } catch (NoSuchElementException nse) {
-      // Ignore.
     }
   }
 
@@ -288,7 +285,7 @@ public class RocksDB implements KVStore {
           iteratorTracker.add(new WeakReference<>(it));
           return it;
         } catch (Exception e) {
-          Throwables.throwIfUnchecked(e);
+          if (e instanceof RuntimeException re) throw re;
           throw new RuntimeException(e);
         }
       }

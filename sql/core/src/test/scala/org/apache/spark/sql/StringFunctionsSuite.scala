@@ -17,15 +17,16 @@
 
 package org.apache.spark.sql
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkIllegalArgumentException, SparkRuntimeException}
+import org.apache.spark.{SparkIllegalArgumentException, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.expressions.Cast._
 import org.apache.spark.sql.catalyst.expressions.IsNotNull
-import org.apache.spark.sql.execution.{FilterExec, FormattedMode, WholeStageCodegenExec}
+import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.{FileSourceScanExec, FilterExec, FormattedMode, WholeStageCodegenExec}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 
-class StringFunctionsSuite extends QueryTest with SharedSparkSession {
+class StringFunctionsSuite extends SharedSparkSession {
   import testImplicits._
 
   test("string concat") {
@@ -145,6 +146,19 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(df.selectExpr("levenshtein(l, null, 0)"), Seq(Row(null), Row(null)))
   }
 
+  test("string jaro_winkler_similarity") {
+    val df = Seq(("MARTHA", "MARHTA"), ("ABC", "XYZ")).toDF("l", "r")
+    checkAnswer(
+      df.select(jaro_winkler_similarity($"l", $"r")),
+      Seq(Row(0.9611111111111111), Row(0.0)))
+    checkAnswer(
+      df.selectExpr("jaro_winkler_similarity(l, r)"),
+      Seq(Row(0.9611111111111111), Row(0.0)))
+    checkAnswer(
+      df.select(jaro_winkler_similarity($"l", lit(null))),
+      Seq(Row(null), Row(null)))
+  }
+
   test("string rlike / regexp / regexp_like") {
     val df = Seq(
       ("1a 2b 14m", "\\d+b"),
@@ -188,9 +202,12 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
       df.select(
         regexp_replace($"a", "(\\d+)", "num"),
         regexp_replace($"a", $"b", $"c"),
+        regexp_replace($"a", "(\\d+)", "num", 5),
+        regexp_replace($"a", $"b", $"c", lit(5)),
         regexp_extract($"a", "(\\d+)-(\\d+)", 1)),
-      Row("num-num", "300", "100") :: Row("num-num", "400", "100") ::
-        Row("num-num", "400-400", "100") :: Nil)
+      Row("num-num", "300", "100-num", "100-200", "100") ::
+        Row("num-num", "400", "100-num", "100-200", "100") ::
+        Row("num-num", "400-400", "100-num", "100-400", "100") :: Nil)
 
     // for testing the mutable state of the expression in code gen.
     // This is a hack way to enable the codegen, thus the codegen is enable by default,
@@ -292,6 +309,18 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
       Row("AQIDBA==", bytes))
   }
 
+  test("string to_base32/from_base32 function") {
+    val bytes = "foobar".getBytes("UTF-8")
+    val df = Seq((bytes, "MZXW6YTBOI======")).toDF("a", "b")
+    checkAnswer(
+      df.select(to_base32($"a"), from_base32($"b")),
+      Row("MZXW6YTBOI======", bytes))
+
+    checkAnswer(
+      df.selectExpr("to_base32(a)", "from_base32(b)"),
+      Row("MZXW6YTBOI======", bytes))
+  }
+
   test("string overlay function") {
     // scalastyle:off
     // non ascii characters are not allowed in the code, so we disable the scalastyle here.
@@ -391,6 +420,16 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
     // scalastyle:on
   }
 
+  test("string normalize") {
+    // scalastyle:off
+    val df = Seq("\uFB01").toDF("s")
+    checkAnswer(df.select(normalize($"s")), Row("\uFB01"))
+    checkAnswer(df.select(normalize($"s", lit("NFKC"))), Row("fi"))
+    checkAnswer(df.selectExpr("normalize(s, 'NFKC')"), Row("fi"))
+    checkAnswer(df.select(normalize(lit(null), lit("NFC"))), Row(null))
+    // scalastyle:on
+  }
+
   test("string translate") {
     val df = Seq(("translate", "")).toDF("a", "b")
     checkAnswer(df.select(translate($"a", "rnlt", "123")), Row("1a2s3ae"))
@@ -452,6 +491,47 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(
       df.selectExpr("instr(a, b)"),
       Row(1))
+
+    checkAnswer(
+      df.selectExpr("instr(a, b, 2)"),
+      Row(2))
+
+    checkAnswer(
+      df.select(instr($"a", $"b", -1)),
+      Row(2))
+
+    checkAnswer(
+      df.selectExpr("instr(a, '', -1)"),
+      Row(1))
+
+    checkAnswer(
+      df.selectExpr("instr(a, b, 1, 2)"),
+      Row(2))
+
+    checkAnswer(
+      df.select(instr($"a", $"b", -1, 2)),
+      Row(1))
+
+    checkAnswer(
+      df.selectExpr("instr(a, '', -1, 2)"),
+      Row(1))
+
+    checkAnswer(
+      df.selectExpr("instr('abcde', 'cd', -3, 1)"),
+      Row(3))
+
+    // Test throw exception when occurrence <= 0
+    checkError(
+      exception = intercept[SparkRuntimeException] {
+        spark.sql("SELECT instr('abc', 'b', 1, 0)").collect()
+      },
+      condition = "INVALID_PARAMETER_VALUE.OCCURRENCE",
+      parameters = Map(
+        "functionName" -> toSQLId("instr"),
+        "parameter" -> toSQLId("occurrence"),
+        "actual" -> "0"
+      )
+    )
   }
 
   test("string substring_index function") {
@@ -464,7 +544,7 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
       Row("www.apache")
     )
 
-    // TODO SPARK-48779 Move E2E SQL tests with column input to collations.sql golden file.
+    // TODO SPARK-48779 Move E2E SQL tests with column input to collations-basic.sql golden file.
     val testTable = "test_substring_index"
     withTable(testTable) {
       sql(s"CREATE TABLE $testTable (num int) USING parquet")
@@ -793,11 +873,12 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
         df.selectExpr("sentences()")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> toSQLId("sentences"),
         "expectedNum" -> "[1, 2, 3]",
         "actualNum" -> "0",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext(
         fragment = "sentences()",
@@ -1010,11 +1091,12 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
           sql(s"select $funcName('a', 'b', 'c')")
         },
         condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+        sqlState = "42605",
         parameters = Map(
           "functionName" -> s"`$funcName`",
           "expectedNum" -> "2",
           "actualNum" -> "3",
-          "docroot" -> SPARK_DOC_ROOT),
+          "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot),
         context = ExpectedContext("", "", 7, 21 + funcName.length, s"$funcName('a', 'b', 'c')"))
       checkError(
         exception = intercept[AnalysisException] {
@@ -1030,6 +1112,21 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
           7,
           51 + funcName.length,
           s"$funcName(x'537061726b2053514c', CAST(NULL AS STRING))"))
+    }
+  }
+
+  test("to_char: cached results are not reused for a different formatZeroAsBlank value") {
+    val query = "SELECT to_char(id, '999') AS s FROM range(1)"
+    withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "false") {
+      val cached = spark.sql(query).cache()
+      try {
+        checkAnswer(cached, Row("  0"))
+        withSQLConf(SQLConf.LEGACY_TO_CHAR_FORMAT_ZERO_AS_BLANK.key -> "true") {
+          checkAnswer(spark.sql(query), Row("   "))
+        }
+      } finally {
+        cached.unpersist(blocking = true)
+      }
     }
   }
 
@@ -1177,6 +1274,46 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
 
     checkAnswer(df.selectExpr("right(a, b)"), Seq(Row("SQL")))
     checkAnswer(df.select(right(col("a"), col("b"))), Seq(Row("SQL")))
+  }
+
+  test("SPARK-62547: right reads a nondeterministic argument once") {
+    // `right` read each argument twice, and two reads of a seeded generator draw two values: the
+    // string could pass the null check and then be null, and the length could pass the sign check
+    // with one value and be negated with another. A single partition makes the reference query
+    // draw the same values, and `id` is selected because `checkAnswer` compares rows as a bag.
+    val df = spark.range(0, 20, 1, 1)
+    val str = "IF(rand(0) < 0.5, NULL, 'abcdef')"
+    val len = "CAST(rand(1) * 3 AS INT) - 1"
+    val expected = df.selectExpr("id", str, len).collect().map { r =>
+      Row(r.getLong(0), if (r.isNullAt(1)) null else "ef", if (r.getInt(2) <= 0) "" else "f")
+    }.toSeq
+    Seq("NO_CODEGEN", "CODEGEN_ONLY").foreach { codegenMode =>
+      withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> codegenMode) {
+        checkAnswer(df.selectExpr("id", s"right($str, 2)", s"right('abcdef', $len)"), expected)
+      }
+    }
+    // Nullable as before, though neither argument is.
+    assert(df.selectExpr("right(uuid(), 1)").schema.head.nullable)
+  }
+
+  test("SPARK-62547: right on a nondeterministic argument keeps the other filters pushed down") {
+    // A nondeterministic argument is read where `right` is evaluated. Evaluating it in a
+    // projection under the filter instead would make that projection nondeterministic, and `p = 1`
+    // would no longer reach the scan as a partition filter.
+    withTable("t") {
+      sql("CREATE TABLE t (v INT, p INT) USING parquet PARTITIONED BY (p)")
+      val df = sql(
+        "SELECT v FROM t WHERE p = 1 AND right('abcdef', CAST(rand(0) * 3 AS INT) - 1) = 'f'")
+      val scan = df.queryExecution.sparkPlan.collectFirst { case s: FileSourceScanExec => s }.get
+      assert(scan.partitionFilters.nonEmpty, s"no partition filter in ${df.queryExecution}")
+    }
+  }
+
+  test("SPARK-62547: right on a nondeterministic string with a negative length literal") {
+    // The generated code negates the length, which must still compile for a negative literal.
+    withSQLConf(SQLConf.CODEGEN_FACTORY_MODE.key -> "CODEGEN_ONLY") {
+      checkAnswer(spark.range(0, 2, 1, 1).selectExpr("right(uuid(), -1)"), Seq(Row(""), Row("")))
+    }
   }
 
   test("replace") {
@@ -1342,6 +1479,26 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(df.select(try_to_number($"value", lit("$99.99"))), Seq(Row(null)))
   }
 
+  test("try_to_number with whitespace-only input should return NULL") {
+    // Empty string
+    checkAnswer(sql("select try_to_number('', '99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number('', '999')"), Seq(Row(null)))
+
+    // Spaces only
+    checkAnswer(sql("select try_to_number('   ', '99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number(' ', '9')"), Seq(Row(null)))
+
+    // Different whitespace characters (tabs, newlines)
+    checkAnswer(sql("select try_to_number('\t\t', '99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number('\n\n', '99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number(' \t\n ', '99')"), Seq(Row(null)))
+
+    // With format strings containing decimal points, dollar signs, etc.
+    checkAnswer(sql("select try_to_number('   ', '$99.99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number('', '999.99')"), Seq(Row(null)))
+    checkAnswer(sql("select try_to_number('\t', '9,999')"), Seq(Row(null)))
+  }
+
   test("SPARK-44905: stateful lastRegex causes NullPointerException on eval for regexp_replace") {
     val df = sql("select regexp_replace('', '[a\\\\d]{0, 2}', 'x')")
     intercept[SparkRuntimeException](df.queryExecution.optimizedPlan)
@@ -1448,6 +1605,78 @@ class StringFunctionsSuite extends QueryTest with SharedSparkSession {
       check(
         sql("SELECT * FROM test_table WHERE try_validate_utf8(b) = 'def'"),
         Seq(Row("abc", "def")))
+    }
+  }
+
+  test("SPARK-55747: GetArrayItem NPE on null array from split() with ANSI enabled") {
+    // GetArrayItem.nullable was incorrectly computed as false when the array type has
+    // containsNull=false (e.g., from StringSplit) but the array itself can be null.
+    // This caused codegen to skip null checks, leading to NPE when calling
+    // array.numElements() on a null array during bounds checking.
+    withTable("t") {
+      sql("CREATE TABLE t (s STRING) USING parquet")
+      sql("INSERT INTO t VALUES ('a-b'), (null)")
+      checkAnswer(
+        sql("SELECT split(s, '-')[size(split(s, '-')) - 1] FROM t"),
+        Seq(Row("b"), Row(null))
+      )
+    }
+  }
+
+  test("SPARK-59043: SimplifyCaseConversionExpressions preserves Unicode semantics") {
+    val excludedConf = "org.apache.spark.sql.catalyst.optimizer.SimplifyCaseConversionExpressions"
+    Seq(true, false).foreach { optimizerEnabled =>
+      val confModifier = if (optimizerEnabled) {
+        Map.empty[String, String]
+      } else {
+        Map(SQLConf.OPTIMIZER_EXCLUDED_RULES.key -> excludedConf)
+      }
+
+      withSQLConf(confModifier.toSeq: _*) {
+        // scalastyle:off
+        // non ascii characters are not allowed in the code, so we disable the scalastyle here.
+        // 1. Turkish dotless i (U+0131 LATIN SMALL LETTER DOTLESS I)
+        checkAnswer(
+          sql("SELECT lower(upper('ı')) AS result"),
+          Row("i") :: Nil
+        )
+        checkAnswer(
+          sql("SELECT lower(upper(s)) FROM (VALUES ('ı')) AS t(s)"),
+          Row("i") :: Nil
+        )
+        checkAnswer(
+          sql(
+            """SELECT lower(upper(s2)) AS result
+              |FROM (VALUES ('ı')) AS t(s)
+              |LATERAL VIEW explode(array(s)) e AS s2""".stripMargin),
+          Row("i") :: Nil
+        )
+
+        // 2. Micro sign (U+00B5 MICRO SIGN)
+        checkAnswer(
+          sql("SELECT lower(upper('µ')) AS result"),
+          Row("μ") :: Nil
+        )
+
+        // 3. German Sharp S (U+00DF LATIN SMALL LETTER SHARP S)
+        checkAnswer(
+          sql("SELECT lower(upper('ß')) AS result"),
+          Row("ss") :: Nil
+        )
+
+        // 4. Kelvin Sign (U+212A KELVIN SIGN)
+        checkAnswer(
+          sql("SELECT upper(lower('K')) AS result"),
+          Row("K") :: Nil
+        )
+        // scalastyle:on
+
+        // 5. Verify same-case idempotent operations still simplify
+        checkAnswer(
+          sql("SELECT upper(upper('abc')), lower(lower('XYZ'))"),
+          Row("ABC", "xyz") :: Nil
+        )
+      }
     }
   }
 }

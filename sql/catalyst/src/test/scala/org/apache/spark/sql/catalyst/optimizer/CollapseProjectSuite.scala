@@ -17,10 +17,11 @@
 
 package org.apache.spark.sql.catalyst.optimizer
 
+import org.apache.spark.api.python.PythonEvalType
 import org.apache.spark.sql.catalyst.analysis.EliminateSubqueryAliases
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
-import org.apache.spark.sql.catalyst.expressions.{Alias, CreateArray, Expression, GetArrayItem, PythonUDF, Rand, UpdateFields}
+import org.apache.spark.sql.catalyst.expressions.{Alias, Collate, CreateArray, Expression, GetArrayItem, Literal, PythonUDF, Rand, ResolvedCollation, Substring, UpdateFields}
 import org.apache.spark.sql.catalyst.plans.PlanTest
 import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.rules.RuleExecutor
@@ -297,5 +298,83 @@ class CollapseProjectSuite extends PlanTest {
         .analyze
       comparePlans(optimized, expected)
     }
+  }
+
+  test("SPARK-53399: Merge Python UDFs with same evalType") {
+    val pythonUdf = (e: Expression) => {
+      PythonUDF("udf", null, IntegerType, Seq(e), PythonEvalType.SQL_BATCHED_UDF, true)
+    }
+
+    val query = testRelation
+      .select(
+        pythonUdf($"a") as "udf_a", // Always inline
+        $"b",
+        $"b" + 1 as "b_plus_1", // Never inline
+        $"b" + 2 as "b_plus_2") // Maybe inline
+      .select(
+        $"udf_a",
+        pythonUdf($"b") as "udf_b",
+        $"b_plus_1" + $"b_plus_1" as "2b_plus_2",
+        $"b_plus_2")
+      .analyze
+
+    val optimized = Optimize.execute(query)
+
+    val expected = testRelation
+      .select(
+        $"a", // New passthrough attribute is added due to always inline
+        $"b",
+        $"b" + 1 as "b_plus_1", // Never inline is kept in lower
+        $"b" + 2 as "b_plus_2") // Maybe inline is kept in lower for now
+      .select(
+        pythonUdf($"a") as "udf_a", // Always inline is moved to upper
+        pythonUdf($"b") as "udf_b",
+        $"b_plus_1" + $"b_plus_1" as "2b_plus_2",
+        $"b_plus_2")
+      .analyze
+
+    comparePlans(optimized, expected)
+  }
+
+  test("SPARK-53399: Don't merge Python UDFs with different evalType") {
+    val pythonUdfA = (e: Expression) => {
+      PythonUDF("udf", null, IntegerType, Seq(e), PythonEvalType.SQL_BATCHED_UDF, true)
+    }
+
+    val pythonUdfB = (e: Expression) => {
+      PythonUDF("udf", null, IntegerType, Seq(e), PythonEvalType.SQL_ARROW_BATCHED_UDF, true)
+    }
+
+    val query = testRelation
+      .select(
+        pythonUdfA($"a") as "udf_a", // Maybe inline because `evalType` doesn't match to `udf_b`'s
+        $"b",
+        $"b" + 1 as "b_plus_1", // Never inline
+        $"b" + 2 as "b_plus_2") // Maybe inline
+      .select(
+        $"udf_a",
+        pythonUdfB($"b") as "udf_b",
+        $"b_plus_1" + $"b_plus_1" as "2b_plus_2",
+        "b_plus_2")
+      .analyze
+
+    val optimized = Optimize.execute(query)
+
+    val expected = query // No always inlines so keep both nodes intact
+
+    comparePlans(optimized, expected)
+  }
+
+  test("SPARK-59413: Collate is cheap when its value child is cheap") {
+    // `Collate` is a pure passthrough: `eval` delegates to the child and the collation argument
+    // is never evaluated, so `isCheap` mirrors the value child's cheapness.
+    val col = $"s".string
+    assert(CollapseProject.isCheap(col))
+    assert(CollapseProject.isCheap(Collate(col, ResolvedCollation("UTF8_LCASE"))))
+
+    // A non-cheap value child stays non-cheap through `Collate` (the SPARK-40228 guard is intact).
+    val nonCheap = Substring(col, Literal(1), Literal(5))
+    assert(!CollapseProject.isCheap(nonCheap))
+    assert(!CollapseProject.isCheap(Collate(nonCheap, ResolvedCollation("UTF8_LCASE"))))
   }
 }

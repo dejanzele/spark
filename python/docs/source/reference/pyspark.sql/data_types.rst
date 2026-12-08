@@ -31,9 +31,14 @@ Data Types
     ByteType
     DataType
     DateType
+    TimeType
     DecimalType
     DoubleType
+    FileType
+    FileTypeMode
     FloatType
+    GeographyType
+    GeometryType
     IntegerType
     LongType
     MapType
@@ -47,6 +52,8 @@ Data Types
     VariantType
     TimestampType
     TimestampNTZType
+    TimestampNTZNanosType
+    TimestampLTZNanosType
     DayTimeIntervalType
     YearMonthIntervalType
     CalendarIntervalType

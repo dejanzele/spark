@@ -82,14 +82,12 @@ trait RelationMetadataProvider extends LookupCatalog {
           multipartIdentifier =
             Seq(catalog.name()) ++ ident.namespace().toImmutableArraySeq ++ Seq(ident.name()),
           options = unresolvedRelation.options,
-          isStreaming = unresolvedRelation.isStreaming
+          isStreaming = unresolvedRelation.isStreaming,
+          timeTravelSpec = None
         )
       case _ =>
-        RelationId(
-          multipartIdentifier = unresolvedRelation.multipartIdentifier,
-          options = unresolvedRelation.options,
-          isStreaming = unresolvedRelation.isStreaming
-        )
+        val searchPath = relationResolution.resolutionSearchPathForError
+        unresolvedRelation.tableNotFound(unresolvedRelation.multipartIdentifier, searchPath)
     }
   }
 }

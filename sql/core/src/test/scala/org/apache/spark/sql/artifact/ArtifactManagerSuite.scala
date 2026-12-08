@@ -19,18 +19,20 @@ package org.apache.spark.sql.artifact
 import java.io.File
 import java.nio.charset.StandardCharsets
 import java.nio.file.{Files, Path, Paths}
+import java.util.zip.{ZipEntry, ZipOutputStream}
 
-import org.apache.commons.io.FileUtils
+import scala.collection.mutable.ArrayBuffer
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkRuntimeException}
 import org.apache.spark.metrics.source.CodegenMetrics
+import org.apache.spark.sql.{AnalysisException, Artifact}
 import org.apache.spark.sql.classic.SparkSession
 import org.apache.spark.sql.functions.col
-import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.DataTypes
 import org.apache.spark.storage.CacheId
-import org.apache.spark.util.Utils
+import org.apache.spark.util.{SparkTestUtils, Utils}
 
 class ArtifactManagerSuite extends SharedSparkSession {
 
@@ -41,7 +43,62 @@ class ArtifactManagerSuite extends SharedSparkSession {
     conf.set(SQLConf.ARTIFACTS_SESSION_ISOLATION_ALWAYS_APPLY_CLASSLOADER, true)
   }
 
-  private val artifactPath = new File("src/test/resources/artifact-tests").toPath
+  private lazy val artifactPath: Path = {
+    val dir = Utils.createTempDir().toPath.resolve("artifact-tests")
+    Files.createDirectories(dir)
+    val cp = System.getProperty("java.class.path")
+      .split(File.pathSeparator).map(p => new File(p).toURI.toURL).toSeq
+    // Hello.class -- Scala class implementing Function1, used by classloader and UDF tests
+    val helloScala = File.createTempFile("Hello", ".scala")
+    helloScala.deleteOnExit()
+    Files.writeString(helloScala.toPath,
+      """class Hello(val name: String) extends (String => String) with Serializable {
+        |  def this() = this("World")
+        |  def msg(): String = "Hello " + name + "! Nice to meet you!"
+        |  def apply(s: String): String = msg()
+        |}""".stripMargin)
+    val helloJar = new File(Utils.createTempDir(), "Hello.jar")
+    SparkTestUtils.createJarWithScalaSources(Seq(helloScala), helloJar, cp)
+    extractClassFromJar(helloJar, "Hello.class", dir)
+    // HelloWithPackage.class -- Java class with package
+    val helloSrc = new File("src/test/resources/artifact-tests/HelloWithPackage.java")
+    SparkTestUtils.createCompiledClass("HelloWithPackage", dir.toFile,
+      new SparkTestUtils.JavaSourceFromString("my.custom.pkg.HelloWithPackage",
+        new String(Files.readAllBytes(helloSrc.toPath))), Seq.empty)
+    val pkgDir = dir.resolve("my/custom/pkg")
+    if (pkgDir.resolve("HelloWithPackage.class").toFile.exists) {
+      Files.move(pkgDir.resolve("HelloWithPackage.class"), dir.resolve("HelloWithPackage.class"))
+    }
+    // smallClassFile.class -- dummy class for transfer tests
+    SparkTestUtils.createCompiledClass("smallClassFile", dir.toFile,
+      new SparkTestUtils.JavaSourceFromString("smallClassFile",
+        "public class smallClassFile {}"), Seq.empty)
+    // IntSumUdf.class -- Scala UDF
+    val intSumSrc = new File("src/test/resources/artifact-tests/IntSumUdf.scala")
+    val intSumJar = new File(Utils.createTempDir(), "IntSumUdf.jar")
+    SparkTestUtils.createJarWithScalaSources(Seq(intSumSrc), intSumJar, cp)
+    extractClassFromJar(intSumJar, "IntSumUdf.class", dir)
+    dir
+  }
+
+  private def extractClassFromJar(jar: File, className: String, destDir: Path): Unit = {
+    val jarFile = new java.util.jar.JarFile(jar)
+    try {
+      val entry = jarFile.getEntry(className)
+      val in = jarFile.getInputStream(entry)
+      try { Files.copy(in, destDir.resolve(className)) } finally { in.close() }
+    } finally { jarFile.close() }
+  }
+
+  private lazy val udfNoAJar: Path = {
+    val srcFile = new File("../connect/client/jvm/src/test/resources/StubClassDummyUdf.scala")
+    val jarFile = new File(Utils.createTempDir(), "udf_noA.jar")
+    val cp = System.getProperty("java.class.path")
+      .split(File.pathSeparator).map(p => new File(p).toURI.toURL).toSeq
+    SparkTestUtils.createJarWithScalaSources(
+      Seq(srcFile), jarFile, cp, excludeClassPrefixes = Seq("A"))
+    jarFile.toPath
+  }
 
   private lazy val artifactManager = spark.artifactManager
 
@@ -52,11 +109,22 @@ class ArtifactManagerSuite extends SharedSparkSession {
     super.afterEach()
   }
 
+  private def isBlockRegistered(id: CacheId): Boolean = {
+    sparkContext.env.blockManager.getStatus(id).isDefined
+  }
+
+  private def addCachedArtifact(session: SparkSession, name: String, data: String): CacheId = {
+    val bytes = new Artifact.InMemory(data.getBytes(StandardCharsets.UTF_8))
+    session.artifactManager.addLocalArtifacts(Artifact.newCacheArtifact(name, bytes) :: Nil)
+    val id = CacheId(session.sessionUUID, name)
+    assert(isBlockRegistered(id))
+    id
+  }
+
   test("Class artifacts are added to the correct directory.") {
-    assume(artifactPath.resolve("smallClassFile.class").toFile.exists)
 
     val copyDir = Utils.createTempDir().toPath
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val stagingPath = copyDir.resolve("smallClassFile.class")
     assert(stagingPath.toFile.exists())
     val remotePath = Paths.get("classes/smallClassFile.class")
@@ -69,10 +137,9 @@ class ArtifactManagerSuite extends SharedSparkSession {
   }
 
   test("Class file artifacts are added to SC classloader") {
-    assume(artifactPath.resolve("Hello.class").toFile.exists)
 
     val copyDir = Utils.createTempDir().toPath
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val stagingPath = copyDir.resolve("Hello.class")
     assert(stagingPath.toFile.exists())
     val remotePath = Paths.get("classes/Hello.class")
@@ -95,10 +162,9 @@ class ArtifactManagerSuite extends SharedSparkSession {
   }
 
   test("UDF can reference added class file") {
-    assume(artifactPath.resolve("Hello.class").toFile.exists)
 
     val copyDir = Utils.createTempDir().toPath
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val stagingPath = copyDir.resolve("Hello.class")
     assert(stagingPath.toFile.exists())
     val remotePath = Paths.get("classes/Hello.class")
@@ -176,11 +242,10 @@ class ArtifactManagerSuite extends SharedSparkSession {
   }
 
   test("SPARK-43790: Forward artifact file to cloud storage path") {
-    assume(artifactPath.resolve("smallClassFile.class").toFile.exists)
 
     val copyDir = Utils.createTempDir().toPath
     val destFSDir = Utils.createTempDir().toPath
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val stagingPath = copyDir.resolve("smallClassFile.class")
     val remotePath = Paths.get("forward_to_fs", destFSDir.toString, "smallClassFileCopied.class")
     assert(stagingPath.toFile.exists())
@@ -191,8 +256,31 @@ class ArtifactManagerSuite extends SharedSparkSession {
     assert(copiedClassFile.exists())
   }
 
+  test("SPARK-58531: allowDestLocal cannot be set from a session") {
+    // The conf gates writes to a local filesystem destination on the driver, so it must stay a
+    // static conf: a session that could turn it on would be able to write to arbitrary paths on
+    // the driver. Guard against it being made session-settable again.
+    val key = StaticSQLConf.ARTIFACT_COPY_FROM_LOCAL_TO_FS_ALLOW_DEST_LOCAL.key
+    assert(SQLConf.isStaticConfigKey(key))
+    checkError(
+      exception = intercept[AnalysisException](spark.conf.set(key, "true")),
+      condition = "CANNOT_MODIFY_STATIC_CONFIG",
+      parameters = Map("key" -> s""""$key""""))
+  }
+
+  test("SPARK-58531: StaticSQLConf can initialize before SQLConf") {
+    // Use a fresh process because both objects may already be initialized in this test JVM.
+    val sparkHome = sys.props.getOrElse("spark.test.home", fail("spark.test.home is not set!"))
+    val process = Utils.executeCommand(
+      Seq(
+        s"$sparkHome/bin/spark-class",
+        StaticSQLConfInitializationTestApp.getClass.getCanonicalName.stripSuffix("$")),
+      new File(sparkHome),
+      Map("SPARK_TESTING" -> "1", "SPARK_HOME" -> sparkHome))
+    assert(process.waitFor() === 0)
+  }
+
   test("Removal of resources") {
-    assume(artifactPath.resolve("smallClassFile.class").toFile.exists)
 
     withTempPath { path =>
       // Setup cache
@@ -203,7 +291,7 @@ class ArtifactManagerSuite extends SharedSparkSession {
       val blockId = CacheId(spark.sessionUUID, "abc")
       // Setup artifact dir
       val copyDir = Utils.createTempDir().toPath
-      FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+      Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
       try {
         artifactManager.addArtifact(remotePath, stagingPath, None)
         val stagingPathFile = copyDir.resolve("smallClassFile.class")
@@ -230,7 +318,7 @@ class ArtifactManagerSuite extends SharedSparkSession {
           case _: SparkException =>
           case throwable: Throwable => throw throwable
         } finally {
-          FileUtils.deleteDirectory(copyDir.toFile)
+          Utils.deleteRecursively(copyDir.toFile)
           blockManager.removeCache(spark.sessionUUID)
         }
       }
@@ -238,7 +326,6 @@ class ArtifactManagerSuite extends SharedSparkSession {
   }
 
   test("Classloaders for spark sessions are isolated") {
-    assume(artifactPath.resolve("Hello.class").toFile.exists)
 
     val session1 = spark.newSession()
     val session2 = spark.newSession()
@@ -246,7 +333,7 @@ class ArtifactManagerSuite extends SharedSparkSession {
 
     def addHelloClass(session: SparkSession): Unit = {
       val copyDir = Utils.createTempDir().toPath
-      FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+      Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
       val stagingPath = copyDir.resolve("Hello.class")
       val remotePath = Paths.get("classes/Hello.class")
       assert(stagingPath.toFile.exists())
@@ -296,10 +383,9 @@ class ArtifactManagerSuite extends SharedSparkSession {
   }
 
   test("SPARK-44300: Cleaning up resources only deletes session-specific resources") {
-    assume(artifactPath.resolve("Hello.class").toFile.exists)
 
     val copyDir = Utils.createTempDir().toPath
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val stagingPath = copyDir.resolve("Hello.class")
     val remotePath = Paths.get("classes/Hello.class")
 
@@ -311,6 +397,89 @@ class ArtifactManagerSuite extends SharedSparkSession {
     artifactManager.cleanUpResourcesForTesting()
     assert(!sessionDirectory.exists())
     assert(ArtifactManager.artifactRootDirectory.toFile.exists())
+  }
+
+  test("SPARK-61671: LIST FILES, JARS and ARCHIVES list the artifacts of the session and of " +
+    "the SparkContext but not those of other sessions") {
+    val session1 = spark.newSession()
+    val session2 = spark.newSession()
+    val sc = spark.sparkContext
+    val dir = Utils.createTempDir().toPath
+    // A zip file, which is also a valid jar and archive.
+    def newFile(name: String): Path = {
+      val path = dir.resolve(name)
+      Utils.tryWithResource(new ZipOutputStream(Files.newOutputStream(path))) { out =>
+        out.putNextEntry(new ZipEntry("my_file.txt"))
+        out.write("listed".getBytes(StandardCharsets.UTF_8))
+      }
+      path
+    }
+    // The paths of the artifacts of a session under the URI of the file server, which differs
+    // between runs, and the names of the other ones.
+    def normalize(uris: Seq[String]): Seq[String] = uris.map { uri =>
+      val i = uri.indexOf("/artifacts/")
+      if (i >= 0) uri.substring(i) else uri.substring(uri.lastIndexOf('/'))
+    }.sorted
+    def list(session: SparkSession, kind: String): Seq[String] =
+      normalize(session.sql(s"LIST $kind").collect().map(_.getString(0)).toSeq)
+
+    // Added to the SparkContext outside of any session, as with --jars, --files and --archives.
+    val contextFile = newFile("context.txt").toString
+    val contextJar = newFile("context.jar").toString
+    val contextArchive = newFile("context.zip").toString
+    val contextKeys = Seq(sc.addedFiles, sc.addedJars, sc.addedArchives).map { added =>
+      added.get("default").map(_.keySet.toSet).getOrElse(Set.empty)
+    }
+    sc.addFile(contextFile)
+    sc.addJar(contextJar)
+    sc.addArchive(contextArchive)
+    try {
+      Seq("files/listed.txt", "pyfiles/listed.py", "jars/listed.jar").foreach { path =>
+        session1.artifactManager.addArtifact(Paths.get(path), newFile(path.split("/")(1)), None)
+      }
+      session1.artifactManager.addArtifact(
+        Paths.get("archives/listed.zip"), newFile("listed.zip"), Some("my_files"))
+      // Added again to the session, so that each is recorded both for the session and outside of
+      // any session, and still listed once.
+      session1.sql(s"ADD FILE '$contextFile'")
+      session1.sql(s"ADD JAR '$contextJar'")
+      session1.sql(s"ADD ARCHIVE '$contextArchive'")
+      Seq(sc.addedFiles -> "/context.txt", sc.addedJars -> "/context.jar",
+          sc.addedArchives -> "/context.zip").foreach { case (added, name) =>
+        val key = added("default").keySet.find(_.endsWith(name)).get
+        assert(added(session1.sessionUUID).contains(key), name)
+      }
+
+      val root = s"/artifacts/${session1.sessionUUID}"
+      assert(list(session1, "FILES") ==
+        Seq(s"$root/files/listed.txt", s"$root/pyfiles/listed.py", "/context.txt"))
+      assert(list(session1, "JARS") == Seq(s"$root/jars/listed.jar", "/context.jar"))
+      assert(list(session1, "ARCHIVES") ==
+        Seq(s"$root/archives/listed.zip#my_files", "/context.zip"))
+      assert(list(session1, "JAR context.jar") == Seq("/context.jar"))
+      assert(list(session1, "ARCHIVE context.zip") == Seq("/context.zip"))
+      assert(list(session2, "FILES") == Seq("/context.txt"))
+      assert(list(session2, "JARS") == Seq("/context.jar"))
+      assert(list(session2, "ARCHIVES") == Seq("/context.zip"))
+      // The SparkContext lists those of every session.
+      assert(sc.listFiles().exists(_.contains(root)))
+      assert(sc.listArchives().exists(_.contains(root)))
+      // So does a session with the legacy flag, as before Spark 4.5.
+      session2.conf.set(SQLConf.LEGACY_LIST_ALL_SESSIONS_RESOURCES.key, "true")
+      assert(list(session2, "FILES") == normalize(sc.listFiles()))
+      assert(list(session2, "JARS") == normalize(sc.listJars()))
+      assert(list(session2, "ARCHIVES") == normalize(sc.listArchives()))
+      assert(list(session2, "FILES").contains(s"$root/files/listed.txt"))
+      assert(list(session2, "JARS").contains(s"$root/jars/listed.jar"))
+      assert(list(session2, "ARCHIVES").contains(s"$root/archives/listed.zip#my_files"))
+    } finally {
+      session1.artifactManager.cleanUpResourcesForTesting()
+      Seq(sc.addedFiles, sc.addedJars, sc.addedArchives).zip(contextKeys).foreach {
+        case (added, keys) =>
+          added.get("default").foreach(m => m.keySet.diff(keys).foreach(m.remove))
+      }
+      Utils.deleteRecursively(dir.toFile)
+    }
   }
 
   test("Add artifact to local session - by path") {
@@ -348,9 +517,101 @@ class ArtifactManagerSuite extends SharedSparkSession {
     }
   }
 
+  test("Add local artifacts through the public addArtifact") {
+    // A subclass that overrides addArtifact, for example to audit what a session adds, sees the
+    // local files that addLocalArtifacts adds, other than a native data source package that Spark
+    // checks, which goes through a private overload, as it sees the in-memory ones.
+    val added = ArrayBuffer.empty[Path]
+    val manager = new ArtifactManager(spark.newSession()) {
+      override def addArtifact(
+          remoteRelativePath: Path,
+          serverLocalStagingPath: Path,
+          fragment: Option[String],
+          deleteStagedFile: Boolean): Unit = {
+        added += remoteRelativePath
+        super.addArtifact(remoteRelativePath, serverLocalStagingPath, fragment, deleteStagedFile)
+      }
+    }
+    try {
+      val file = Files.writeString(Utils.createTempDir().toPath.resolve("audited.txt"), "audited")
+      manager.addLocalArtifacts(
+        Artifact.newFileArtifact(Paths.get("audited.txt"), new Artifact.LocalFile(file)) :: Nil)
+      assert(added.toSeq == Seq(Paths.get("files", "audited.txt")))
+    } finally {
+      manager.close()
+    }
+  }
+
+  test("Add multiple artifacts to local session and check if all are added despite exception") {
+    val copyDir = Utils.createTempDir().toPath
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+
+    val artifact1Path = "my/custom/pkg/artifact1.jar"
+    val artifact2Path = "my/custom/pkg/artifact2.jar"
+    val targetPath = Paths.get(artifact1Path)
+    val targetPath2 = Paths.get(artifact2Path)
+
+    val classPath1 = copyDir.resolve("Hello.class")
+    val classPath2 = udfNoAJar
+
+    val artifact1 = Artifact.newArtifactFromExtension(
+      targetPath.getFileName.toString,
+      targetPath,
+      new Artifact.LocalFile(Paths.get(classPath1.toString)))
+
+    val alreadyExistingArtifact = Artifact.newArtifactFromExtension(
+      targetPath2.getFileName.toString,
+      targetPath,
+      new Artifact.LocalFile(Paths.get(classPath2.toString)))
+
+    val artifact2 = Artifact.newArtifactFromExtension(
+      targetPath2.getFileName.toString,
+      targetPath2,
+      new Artifact.LocalFile(Paths.get(classPath2.toString)))
+
+    spark.artifactManager.addLocalArtifacts(Seq(artifact1))
+
+    val ex = intercept[SparkRuntimeException] {
+      spark.artifactManager.addLocalArtifacts(
+        Seq(alreadyExistingArtifact, artifact2, alreadyExistingArtifact))
+    }
+
+    checkError(
+      exception = ex,
+      condition = "ARTIFACT_ALREADY_EXISTS",
+      parameters = Map("normalizedRemoteRelativePath" -> s"jars/${targetPath.toString}"))
+
+    assert(ex.getSuppressed.length == 1)
+    assert(ex.getSuppressed.head.isInstanceOf[SparkRuntimeException])
+    val suppressed = ex.getSuppressed.head.asInstanceOf[SparkRuntimeException]
+
+    checkError(
+      exception = suppressed,
+      condition = "ARTIFACT_ALREADY_EXISTS",
+      parameters = Map("normalizedRemoteRelativePath" -> s"jars/${targetPath.toString}"))
+
+    // Artifact1 should have been added
+    val expectedFile1 = ArtifactManager.artifactRootDirectory
+      .resolve(s"$sessionUUID/jars/$artifact1Path")
+      .toFile
+    assert(expectedFile1.exists())
+
+    // Artifact2 should have been added despite exception
+    val expectedFile2 = ArtifactManager.artifactRootDirectory
+      .resolve(s"$sessionUUID/jars/$artifact2Path")
+      .toFile
+    assert(expectedFile2.exists())
+
+    // Cleanup
+    artifactManager.cleanUpResourcesForTesting()
+    val sessionDir = ArtifactManager.artifactRootDirectory.resolve(sessionUUID).toFile
+
+    assert(!expectedFile1.exists())
+    assert(!sessionDir.exists())
+  }
+
   test("Added artifact can be loaded by the current SparkSession") {
     val path = artifactPath.resolve("IntSumUdf.class")
-    assume(path.toFile.exists)
     val buffer = Files.readAllBytes(path)
     spark.addArtifact(buffer, "IntSumUdf.class")
 
@@ -366,9 +627,8 @@ class ArtifactManagerSuite extends SharedSparkSession {
   private def testAddArtifactToLocalSession(
       classFileToUse: String, binaryName: String)(addFunc: Path => String): Unit = {
     val copyDir = Utils.createTempDir().toPath
-    assume(artifactPath.resolve(classFileToUse).toFile.exists)
 
-    FileUtils.copyDirectory(artifactPath.toFile, copyDir.toFile)
+    Utils.copyDirectory(artifactPath.toFile, copyDir.toFile)
     val classPath = copyDir.resolve(classFileToUse)
     assert(classPath.toFile.exists())
 
@@ -407,25 +667,23 @@ class ArtifactManagerSuite extends SharedSparkSession {
     withTempPath { dir =>
       val path = dir.toPath
       // Setup artifact dir
-      FileUtils.copyDirectory(artifactPath.toFile, dir)
+      Utils.copyDirectory(artifactPath.toFile, dir)
       val randomFilePath = path.resolve("random_file")
       val testBytes = "test".getBytes(StandardCharsets.UTF_8)
       Files.write(randomFilePath, testBytes)
 
       // Register multiple kinds of artifacts
       val clsPath = path.resolve("Hello.class")
-      assume(clsPath.toFile.exists)
       artifactManager.addArtifact( // Class
         Paths.get("classes/Hello.class"), clsPath, None)
       artifactManager.addArtifact( // Python
         Paths.get("pyfiles/abc.zip"), randomFilePath, None, deleteStagedFile = false)
       val jarPath = Paths.get("jars/udf_noA.jar")
-      assume(jarPath.toFile.exists)
       artifactManager.addArtifact( // JAR
-        jarPath, path.resolve("udf_noA.jar"), None)
+        jarPath, udfNoAJar, None)
       artifactManager.addArtifact( // Cached
         Paths.get("cache/test"), randomFilePath, None)
-      assert(FileUtils.listFiles(artifactManager.artifactPath.toFile, null, true).size() === 3)
+      assert(Utils.listPaths(artifactManager.artifactPath.toFile).size() === 3)
 
       // Clone the artifact manager
       val newSession = spark.cloneSession()
@@ -434,17 +692,10 @@ class ArtifactManagerSuite extends SharedSparkSession {
       assert(newArtifactManager.artifactPath !== artifactManager.artifactPath)
 
       // Load the cached artifact
-      val blockManager = newSession.sparkContext.env.blockManager
-      for (sessionId <- Seq(spark.sessionUUID, newSession.sessionUUID)) {
-        val cacheId = CacheId(sessionId, "test")
-        try {
-          assert(blockManager.getLocalBytes(cacheId).get.toByteBuffer().array() === testBytes)
-        } finally {
-          blockManager.releaseLock(cacheId)
-        }
-      }
+      assert(spark.artifactManager.getCachedBlockId("test")
+        == newArtifactManager.getCachedBlockId("test"))
 
-      val allFiles = FileUtils.listFiles(newArtifactManager.artifactPath.toFile, null, true)
+      val allFiles = Utils.listFiles(newArtifactManager.artifactPath.toFile)
       assert(allFiles.size() === 3)
       allFiles.forEach { file =>
         assert(!file.getCanonicalPath.contains(spark.sessionUUID))
@@ -469,6 +720,79 @@ class ArtifactManagerSuite extends SharedSparkSession {
       val msg = instance.getClass.getMethod("msg").invoke(instance)
       assert(msg == "Hello Talon! Nice to meet you!")
     }
+  }
+
+  test("Share blocks between ArtifactManagers") {
+    // Create fresh session so there is no interference with other tests.
+    val session1 = spark.newSession()
+    val b1 = addCachedArtifact(session1, "b1", "b_one")
+    val b2 = addCachedArtifact(session1, "b2", "b_two")
+
+    // Clone, check that existing blocks are the same, add another block, clean-up, make sure
+    // shared blocks survive and new block is cleaned.
+    val session2 = session1.cloneSession()
+    val b3 = addCachedArtifact(session2, "b3", "b_three")
+    session2.artifactManager.cleanUpResourcesForTesting()
+    assert(isBlockRegistered(b1))
+    assert(isBlockRegistered(b2))
+    assert(!isBlockRegistered(b3))
+
+    // Clone, check that existing blocks are the same, replace existing blocks, clone parent, check
+    // that inherited blocks are removed now.
+    val session3 = session1.cloneSession()
+    session1.artifactManager.cleanUpResourcesForTesting()
+    assert(isBlockRegistered(b1))
+    assert(isBlockRegistered(b2))
+    assert(session3.artifactManager.getCachedBlockId("b1").get == b1)
+    assert(session3.artifactManager.getCachedBlockId("b2").get == b2)
+
+    val b1a = addCachedArtifact(session3, "b1", "b_one_a")
+    val b2a = addCachedArtifact(session3, "b2", "b_two_a")
+    assert(!isBlockRegistered(b1))
+    assert(!isBlockRegistered(b2))
+    assert(session3.artifactManager.getCachedBlockId("b1").get == b1a)
+    assert(session3.artifactManager.getCachedBlockId("b2").get == b2a)
+
+    // Clean-up last AM. No block should be left.
+    session3.artifactManager.cleanUpResourcesForTesting()
+    assert(!isBlockRegistered(b1a))
+    assert(!isBlockRegistered(b2a))
+  }
+
+  test("cache artifact deduplication and replacement across sessions") {
+    val session1 = spark.newSession()
+    val b1 = addCachedArtifact(session1, "b1", "data_one")
+
+    // Add the same block again to verify that it is still registered
+    addCachedArtifact(session1, "b1", "data_one")
+    assert(isBlockRegistered(b1))
+
+    val session2 = session1.cloneSession()
+    assert(session2.artifactManager.getCachedBlockId("b1").get == b1)
+
+    /*
+     * Replace the block with different data in the cloned session
+     * If we try to add the same hash in the cloned session, that is allowed
+     * and the old reference from the cloned session is removed.
+     */
+    val b1a = addCachedArtifact(session2, "b1", "data_one_replaced")
+    assert(session2.artifactManager.getCachedBlockId("b1").get == b1a)
+
+    // Verify that the original block is still registered
+    assert(isBlockRegistered(b1))
+    assert(session1.artifactManager.getCachedBlockId("b1").get == b1)
+
+    // Add the same block again to verify that it is still registered
+    addCachedArtifact(session2, "b1", "data_one_replaced")
+    assert(isBlockRegistered(b1a))
+
+    // Clean up the sessions
+    session1.artifactManager.cleanUpResourcesForTesting()
+    assert(!isBlockRegistered(b1))
+    assert(isBlockRegistered(b1a))
+
+    session2.artifactManager.cleanUpResourcesForTesting()
+    assert(!isBlockRegistered(b1a))
   }
 
   test("Codegen cache should be invalid when artifacts are added - class artifact") {
@@ -523,5 +847,12 @@ class ArtifactManagerSuite extends SharedSparkSession {
       assert(count4 == count3,
         s"$msg: codegen should not happen again as classloader is not changed")
     }
+  }
+}
+
+object StaticSQLConfInitializationTestApp {
+  def main(args: Array[String]): Unit = {
+    val key = StaticSQLConf.ARTIFACT_COPY_FROM_LOCAL_TO_FS_ALLOW_DEST_LOCAL.key
+    require(key == "spark.sql.artifact.copyFromLocalToFs.allowDestLocal")
   }
 }

@@ -21,7 +21,6 @@ import scala.jdk.CollectionConverters._
 
 import io.fabric8.kubernetes.api.model._
 
-import org.apache.spark.SparkException
 import org.apache.spark.deploy.k8s._
 import org.apache.spark.deploy.k8s.Config._
 import org.apache.spark.deploy.k8s.Constants._
@@ -37,9 +36,9 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
     .get(KUBERNETES_DRIVER_POD_NAME)
     .getOrElse(s"${conf.resourceNamePrefix}-driver")
 
-  private val driverContainerImage = conf
-    .get(DRIVER_CONTAINER_IMAGE)
-    .getOrElse(throw new SparkException("Must specify the driver container image"))
+  private val driverContainerImage = conf.image
+
+  private val allowPrivilegeEscalation = conf.get(KUBERNETES_DRIVER_ALLOW_PRIVILEGE_ESCALATION)
 
   // CPU settings
   private val driverCpuCores = conf.get(DRIVER_CORES)
@@ -99,28 +98,30 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
       conf.sparkConf.getInt(BLOCK_MANAGER_PORT.key, DEFAULT_BLOCKMANAGER_PORT)
     )
     val driverUIPort = SparkUI.getUIPort(conf.sparkConf)
+    val driverSparkConnectServerPort =
+      conf.sparkConf.getInt(CONNECT_GRPC_BINDING_PORT, DEFAULT_SPARK_CONNECT_SERVER_PORT)
+    // 0 is invalid as kubernetes containerPort request, we shall leave it unmounted.
+    val driverContainerPorts = Seq(
+      DRIVER_PORT_NAME -> driverPort,
+      BLOCK_MANAGER_PORT_NAME -> driverBlockManagerPort,
+      UI_PORT_NAME -> driverUIPort,
+      SPARK_CONNECT_SERVER_PORT_NAME -> driverSparkConnectServerPort
+    ).collect { case (name, port) if port != 0 =>
+      new ContainerPortBuilder()
+        .withName(name)
+        .withContainerPort(port)
+        .withProtocol("TCP")
+        .build()
+    }
     val driverContainer = new ContainerBuilder(pod.container)
       .withName(Option(pod.container.getName).getOrElse(DEFAULT_DRIVER_CONTAINER_NAME))
       .withImage(driverContainerImage)
       .withImagePullPolicy(conf.imagePullPolicy)
-      .addNewPort()
-        .withName(DRIVER_PORT_NAME)
-        .withContainerPort(driverPort)
-        .withProtocol("TCP")
-        .endPort()
-      .addNewPort()
-        .withName(BLOCK_MANAGER_PORT_NAME)
-        .withContainerPort(driverBlockManagerPort)
-        .withProtocol("TCP")
-        .endPort()
-      .addNewPort()
-        .withName(UI_PORT_NAME)
-        .withContainerPort(driverUIPort)
-        .withProtocol("TCP")
-        .endPort()
+      .addAllToPorts(driverContainerPorts.asJava)
       .addNewEnv()
         .withName(ENV_SPARK_USER)
-        .withValue(Utils.getCurrentUserName())
+        // Prefer --proxy-user when set so SPARK_USER reflects the effective identity.
+        .withValue(conf.proxyUser.getOrElse(Utils.getCurrentUserName()))
         .endEnv()
       .addAllToEnv(driverCustomEnvs.asJava)
       .addNewEnv()
@@ -136,6 +137,9 @@ private[spark] class BasicDriverFeatureStep(conf: KubernetesDriverConf)
         .addToLimits("memory", driverMemoryQuantity)
         .addToLimits(driverResourceQuantities.asJava)
         .endResources()
+      .editOrNewSecurityContext()
+        .withAllowPrivilegeEscalation(allowPrivilegeEscalation)
+        .endSecurityContext()
       .build()
 
     val driverPod = new PodBuilder(pod.pod)

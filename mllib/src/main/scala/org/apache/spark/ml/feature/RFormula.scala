@@ -17,6 +17,8 @@
 
 package org.apache.spark.ml.feature
 
+import java.io.{DataInputStream, DataOutputStream}
+
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 
@@ -25,13 +27,14 @@ import org.apache.hadoop.fs.Path
 import org.apache.spark.annotation.Since
 import org.apache.spark.ml.{Estimator, Model, Pipeline, PipelineModel, PipelineStage, Transformer}
 import org.apache.spark.ml.attribute.AttributeGroup
-import org.apache.spark.ml.linalg.{Vector, VectorUDT}
+import org.apache.spark.ml.linalg.{SQLDataTypes, Vector, VectorUDT}
 import org.apache.spark.ml.param.{BooleanParam, Param, ParamMap, ParamValidators}
 import org.apache.spark.ml.param.shared.{HasFeaturesCol, HasHandleInvalid, HasLabelCol}
 import org.apache.spark.ml.util._
 import org.apache.spark.sql.{DataFrame, Dataset}
 import org.apache.spark.sql.functions.col
 import org.apache.spark.sql.types._
+import org.apache.spark.util.SizeEstimator
 
 /**
  * Base trait for [[RFormula]] and [[RFormulaModel]].
@@ -311,9 +314,9 @@ class RFormula @Since("1.5.0") (@Since("1.5.0") override val uid: String)
     require(!hasLabelCol(schema) || !$(forceIndexLabel),
       "If label column already exists, forceIndexLabel can not be set with true.")
     if (hasLabelCol(schema)) {
-      StructType(schema.fields :+ StructField($(featuresCol), new VectorUDT, true))
+      StructType(schema.fields :+ StructField($(featuresCol), SQLDataTypes.VectorType, true))
     } else {
-      StructType(schema.fields :+ StructField($(featuresCol), new VectorUDT, true) :+
+      StructType(schema.fields :+ StructField($(featuresCol), SQLDataTypes.VectorType, true) :+
         StructField($(labelCol), DoubleType, true))
     }
   }
@@ -351,6 +354,15 @@ class RFormulaModel private[feature](
 
   // For ml connect only
   private[ml] def this() = this("", null, null)
+
+  private[spark] override def estimatedSize: Long = {
+    var size = estimateMatadataSize
+    // ResolvedRFormula(label: String, terms: Seq[Seq[String]], hasIntercept: Boolean)
+    size += SizeEstimator.estimate(resolvedFormula)
+    // pipelineModel: PipelineModel
+    size += pipelineModel.estimatedSize
+    size
+  }
 
   @Since("2.0.0")
   override def transform(dataset: Dataset[_]): DataFrame = {
@@ -441,7 +453,10 @@ object RFormulaModel extends MLReadable[RFormulaModel] {
       DefaultParamsWriter.saveMetadata(instance, path, sparkSession)
       // Save model data: resolvedFormula
       val dataPath = new Path(path, "data").toString
-      ReadWriteUtils.saveObject[ResolvedRFormula](dataPath, instance.resolvedFormula, sparkSession)
+      ReadWriteUtils.saveObject[ResolvedRFormula](
+        dataPath, instance.resolvedFormula, sparkSession,
+        ResolvedRFormula.serializeData
+      )
       // Save pipeline model
       val pmPath = new Path(path, "pipelineModel").toString
       instance.pipelineModel.save(pmPath)
@@ -457,7 +472,9 @@ object RFormulaModel extends MLReadable[RFormulaModel] {
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
 
       val dataPath = new Path(path, "data").toString
-      val resolvedRFormula = ReadWriteUtils.loadObject[ResolvedRFormula](dataPath, sparkSession)
+      val resolvedRFormula = ReadWriteUtils.loadObject[ResolvedRFormula](
+        dataPath, sparkSession, ResolvedRFormula.deserializeData
+      )
 
       val pmPath = new Path(path, "pipelineModel").toString
       val pipelineModel = PipelineModel.load(pmPath)
@@ -467,6 +484,16 @@ object RFormulaModel extends MLReadable[RFormulaModel] {
       metadata.getAndSetParams(model)
       model
     }
+  }
+}
+
+/** Creates minimal RFormulaModel containers for nested class-loading tests. */
+private[spark] object RFormulaModelTestHelper {
+
+  def withStage(stage: Transformer): RFormulaModel = {
+    val pipeline = new PipelineModel("pipelineFixture", Array(stage))
+    val formula = ResolvedRFormula("y", Seq(Seq("x")), hasIntercept = true)
+    new RFormulaModel("rFormulaFixture", formula, pipeline)
   }
 }
 
@@ -496,7 +523,18 @@ private class ColumnPruner(override val uid: String, val columnsToPrune: Set[Str
 }
 
 private object ColumnPruner extends MLReadable[ColumnPruner] {
-  private case class Data(columnsToPrune: Seq[String])
+  private[ml] case class Data(columnsToPrune: Seq[String])
+
+  private[ml] def serializeData(data: Data, dos: DataOutputStream): Unit = {
+    import ReadWriteUtils._
+    serializeStringArray(data.columnsToPrune.toArray, dos)
+  }
+
+  private[ml] def deserializeData(dis: DataInputStream): Data = {
+    import ReadWriteUtils._
+    val columnsToPrune = deserializeStringArray(dis).toSeq
+    Data(columnsToPrune)
+  }
 
   override def read: MLReader[ColumnPruner] = new ColumnPrunerReader
 
@@ -511,7 +549,7 @@ private object ColumnPruner extends MLReadable[ColumnPruner] {
       // Save model data: columnsToPrune
       val data = Data(instance.columnsToPrune.toSeq)
       val dataPath = new Path(path, "data").toString
-      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession)
+      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession, serializeData)
     }
   }
 
@@ -524,7 +562,7 @@ private object ColumnPruner extends MLReadable[ColumnPruner] {
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
 
       val dataPath = new Path(path, "data").toString
-      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession)
+      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession, deserializeData)
       val pruner = new ColumnPruner(metadata.uid, data.columnsToPrune.toSet)
 
       metadata.getAndSetParams(pruner)
@@ -588,7 +626,22 @@ private class VectorAttributeRewriter(
 }
 
 private object VectorAttributeRewriter extends MLReadable[VectorAttributeRewriter] {
-  private case class Data(vectorCol: String, prefixesToRewrite: Map[String, String])
+  private[ml] case class Data(vectorCol: String, prefixesToRewrite: Map[String, String])
+
+  private[ml] def serializeData(data: Data, dos: DataOutputStream): Unit = {
+    import ReadWriteUtils._
+    dos.writeUTF(data.vectorCol)
+    val kvSer = (s: String, dos: DataOutputStream) => dos.writeUTF(s)
+    serializeMap(data.prefixesToRewrite, dos, kvSer, kvSer)
+  }
+
+  private[ml] def deserializeData(dis: DataInputStream): Data = {
+    import ReadWriteUtils._
+    val vectorCol = dis.readUTF()
+    val kvDeser = (dis: DataInputStream) => dis.readUTF()
+    val prefixesToRewrite = deserializeMap(dis, kvDeser, kvDeser)
+    Data(vectorCol, prefixesToRewrite)
+  }
 
   override def read: MLReader[VectorAttributeRewriter] = new VectorAttributeRewriterReader
 
@@ -604,7 +657,7 @@ private object VectorAttributeRewriter extends MLReadable[VectorAttributeRewrite
       // Save model data: vectorCol, prefixesToRewrite
       val data = Data(instance.vectorCol, instance.prefixesToRewrite)
       val dataPath = new Path(path, "data").toString
-      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession)
+      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession, serializeData)
     }
   }
 
@@ -617,7 +670,7 @@ private object VectorAttributeRewriter extends MLReadable[VectorAttributeRewrite
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
 
       val dataPath = new Path(path, "data").toString
-      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession)
+      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession, deserializeData)
       val rewriter = new VectorAttributeRewriter(
         metadata.uid, data.vectorCol, data.prefixesToRewrite
       )

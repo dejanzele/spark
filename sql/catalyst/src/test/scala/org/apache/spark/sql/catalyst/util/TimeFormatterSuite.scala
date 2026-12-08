@@ -24,22 +24,33 @@ import scala.util.Random
 import org.apache.spark.{SPARK_DOC_ROOT, SparkDateTimeException, SparkFunSuite, SparkRuntimeException}
 import org.apache.spark.sql.catalyst.plans.SQLHelper
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils._
-import org.apache.spark.sql.catalyst.util.DateTimeUtils.microsToLocalTime
+import org.apache.spark.sql.catalyst.util.DateTimeUtils.nanosToLocalTime
 
 class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
 
   test("time parsing") {
     Seq(
-      ("12", "HH") -> 12 * 3600 * 1000000L,
-      ("01:02", "HH:mm") -> (1 * 3600 + 2 * 60) * 1000000L,
-      ("10:20", "HH:mm") -> (10 * 3600 + 20 * 60) * 1000000L,
+      ("12", "HH") -> 12 * 3600 * 1000000000L,
+      ("01:02", "HH:mm") -> (1 * 3600 + 2 * 60) * 1000000000L,
+      ("10:20", "HH:mm") -> (10 * 3600 + 20 * 60) * 1000000000L,
       ("00:00:00", "HH:mm:ss") -> 0L,
-      ("01:02:03", "HH:mm:ss") -> (1 * 3600 + 2 * 60 + 3) * 1000000L,
-      ("23:59:59", "HH:mm:ss") -> (23 * 3600 + 59 * 60 + 59) * 1000000L,
+      ("01:02:03", "HH:mm:ss") -> (1 * 3600 + 2 * 60 + 3) * 1000000000L,
+      ("23:59:59", "HH:mm:ss") -> (23 * 3600 + 59 * 60 + 59) * 1000000000L,
       ("00:00:00.000000", "HH:mm:ss.SSSSSS") -> 0L,
-      ("12:34:56.789012", "HH:mm:ss.SSSSSS") -> ((12 * 3600 + 34 * 60 + 56) * 1000000L + 789012),
-      ("23:59:59.000000", "HH:mm:ss.SSSSSS") -> (23 * 3600 + 59 * 60 + 59) * 1000000L,
-      ("23:59:59.999999", "HH:mm:ss.SSSSSS") -> ((23 * 3600 + 59 * 60 + 59) * 1000000L + 999999)
+      ("12:34:56.789012", "HH:mm:ss.SSSSSS") ->
+        ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012000),
+      ("23:59:59.000000", "HH:mm:ss.SSSSSS") -> (23 * 3600 + 59 * 60 + 59) * 1000000000L,
+      ("23:59:59.999999", "HH:mm:ss.SSSSSS") ->
+        ((23 * 3600 + 59 * 60 + 59) * 1000000000L + 999999000),
+      // Nanosecond resolution (7-9 fractional digits).
+      ("12:34:56.7890123", "HH:mm:ss.SSSSSSS") ->
+        ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012300),
+      ("12:34:56.78901234", "HH:mm:ss.SSSSSSSS") ->
+        ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012340),
+      ("12:34:56.789012345", "HH:mm:ss.SSSSSSSSS") ->
+        ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012345),
+      ("23:59:59.999999999", "HH:mm:ss.SSSSSSSSS") ->
+        ((23 * 3600 + 59 * 60 + 59) * 1000000000L + 999999999)
     ).foreach { case ((inputStr, pattern), expectedMicros) =>
       val formatter = TimeFormatter(format = pattern, isParsing = true)
       assert(formatter.parse(inputStr) === expectedMicros)
@@ -60,16 +71,23 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
 
   test("time formatting") {
     Seq(
-      (12 * 3600 * 1000000L, "HH") -> "12",
-      ((1 * 3600 + 2 * 60) * 1000000L, "HH:mm") -> "01:02",
-      ((10 * 3600 + 20 * 60) * 1000000L, "HH:mm") -> "10:20",
+      (12 * 3600 * 1000000000L, "HH") -> "12",
+      ((1 * 3600 + 2 * 60) * 1000000000L, "HH:mm") -> "01:02",
+      ((10 * 3600 + 20 * 60) * 1000000000L, "HH:mm") -> "10:20",
       (0L, "HH:mm:ss") -> "00:00:00",
-      ((1 * 3600 + 2 * 60 + 3) * 1000000L, "HH:mm:ss") -> "01:02:03",
-      ((23 * 3600 + 59 * 60 + 59) * 1000000L, "HH:mm:ss") -> "23:59:59",
+      ((1 * 3600 + 2 * 60 + 3) * 1000000000L, "HH:mm:ss") -> "01:02:03",
+      ((23 * 3600 + 59 * 60 + 59) * 1000000000L, "HH:mm:ss") -> "23:59:59",
       (0L, "HH:mm:ss.SSSSSS") -> "00:00:00.000000",
-      ((12 * 3600 + 34 * 60 + 56) * 1000000L + 789012, "HH:mm:ss.SSSSSS") -> "12:34:56.789012",
-      ((23 * 3600 + 59 * 60 + 59) * 1000000L, "HH:mm:ss.SSSSSS") -> "23:59:59.000000",
-      ((23 * 3600 + 59 * 60 + 59) * 1000000L + 999999, "HH:mm:ss.SSSSSS") -> "23:59:59.999999"
+      ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012000, "HH:mm:ss.SSSSSS") ->
+        "12:34:56.789012",
+      ((23 * 3600 + 59 * 60 + 59) * 1000000000L, "HH:mm:ss.SSSSSS") -> "23:59:59.000000",
+      ((23 * 3600 + 59 * 60 + 59) * 1000000000L + 999999000, "HH:mm:ss.SSSSSS") ->
+        "23:59:59.999999",
+      // Nanosecond resolution (7-9 fractional digits).
+      ((12 * 3600 + 34 * 60 + 56) * 1000000000L + 789012345, "HH:mm:ss.SSSSSSSSS") ->
+        "12:34:56.789012345",
+      ((23 * 3600 + 59 * 60 + 59) * 1000000000L + 999999999, "HH:mm:ss.SSSSSSSSS") ->
+        "23:59:59.999999999"
     ).foreach { case ((micros, pattern), expectedStr) =>
       val formatter = TimeFormatter(format = pattern)
       assert(formatter.format(micros) === expectedStr)
@@ -82,8 +100,8 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
       assert(e.getMessage.contains(expectedMsg))
     }
 
-    assertError(-1, "Invalid value for NanoOfDay (valid values 0 - 86399999999999): -1000")
-    assertError(25L * 3600 * 1000 * 1000,
+    assertError(-1000, "Invalid value for NanoOfDay (valid values 0 - 86399999999999): -1000")
+    assertError(25L * 3600 * 1000 * 1000 * 1000,
       "Invalid value for NanoOfDay (valid values 0 - 86399999999999): 90000000000000")
   }
 
@@ -101,14 +119,14 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
   }
 
   test("round trip with the default pattern: format -> parse") {
-    val data = Seq.tabulate(10) { _ => Random.between(0, 24 * 60 * 60 * 1000000L) }
+    val data = Seq.tabulate(10) { _ => Random.between(0, 24 * 60 * 60 * 1000000L) * 1000L }
     val pattern = "HH:mm:ss.SSSSSS"
     val (formatter, parser) =
       (TimeFormatter(pattern, isParsing = false), TimeFormatter(pattern, isParsing = true))
-    data.foreach { micros =>
-      val str = formatter.format(micros)
-      assert(parser.parse(str) === micros, s"micros = $micros")
-      assert(formatter.format(microsToLocalTime(micros)) === str)
+    data.foreach { nanos =>
+      val str = formatter.format(nanos)
+      assert(parser.parse(str) === nanos, s"nanos = $nanos")
+      assert(formatter.format(nanosToLocalTime(nanos)) === str)
     }
   }
 
@@ -120,8 +138,18 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
       1000 -> "00:00:00.001",
       900000 -> "00:00:00.9",
       1000000 -> "00:00:01").foreach { case (micros, tsStr) =>
-      assert(formatter.format(micros) === tsStr)
-      assert(formatter.format(microsToLocalTime(micros)) === tsStr)
+      val nanos = micros * 1000L
+      assert(formatter.format(nanos) === tsStr)
+      assert(formatter.format(nanosToLocalTime(nanos)) === tsStr)
+    }
+    // Sub-microsecond fractions (digits 7-9) are formatted without trailing zeros.
+    Seq(
+      100L -> "00:00:00.0000001",
+      120L -> "00:00:00.00000012",
+      123L -> "00:00:00.000000123",
+      999999999L -> "00:00:00.999999999").foreach { case (nanos, tsStr) =>
+      assert(formatter.format(nanos) === tsStr)
+      assert(formatter.format(nanosToLocalTime(nanos)) === tsStr)
     }
   }
 
@@ -158,7 +186,12 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
       "00:00:00.000001" -> localTime(micros = 1),
       "01:02:03" -> localTime(1, 2, 3),
       "1:2:3.999999" -> localTime(1, 2, 3, 999999),
-      "23:59:59.1" -> localTime(23, 59, 59, 100000)
+      "23:59:59.1" -> localTime(23, 59, 59, 100000),
+      // Nanosecond resolution (7-9 fractional digits).
+      "1:2:3.9999999" -> localTime(1, 2, 3, 999999, 900),
+      "1:2:3.99999999" -> localTime(1, 2, 3, 999999, 990),
+      "1:2:3.999999999" -> localTime(1, 2, 3, 999999, 999),
+      "23:59:59.123456789" -> localTime(23, 59, 59, 123456, 789)
     ).foreach { case (inputStr, micros) =>
       assert(formatter.parse(inputStr) === micros)
     }
@@ -173,5 +206,45 @@ class TimeFormatterSuite extends SparkFunSuite with SQLHelper {
         "sourceType" -> "\"STRING\"",
         "targetType" -> "\"TIME(6)\"",
         "ansiConfig" -> "\"spark.sql.ansi.enabled\""))
+  }
+
+  test("parseOptional returns None instead of throwing on unparseable times") {
+    // The default (pattern-less) formatter delegates to stringToTime.
+    val defaultFormatter = new DefaultTimeFormatter(
+      locale = DateFormatter.defaultLocale,
+      isParsing = true)
+    assert(defaultFormatter.parseOptional("01:02:03").contains(defaultFormatter.parse("01:02:03")))
+    assert(defaultFormatter.parseOptional("x123").isEmpty)
+
+    // The Iso8601 formatter must consume the whole input.
+    val isoFormatter = new Iso8601TimeFormatter("HH:mm:ss", DateFormatter.defaultLocale,
+      isParsing = true)
+    assert(isoFormatter.parseOptional("01:02:03").contains(isoFormatter.parse("01:02:03")))
+    assert(isoFormatter.parseOptional("abc").isEmpty)
+    // A prefix/partial match must be rejected (full-string consumption).
+    assert(isoFormatter.parseOptional("01:02:03xxx").isEmpty)
+  }
+
+  test("parseOptional has the same clock-hour and AM/PM semantics as parse") {
+    for (hour <- Seq("HH", "hh", "KK", "kk");
+        input <- Seq("11:30:01", "13:30:01", "00:30:01", "24:00:00")) {
+      val formatter = TimeFormatter(s"$hour:mm:ss", isParsing = true)
+      assert(formatter.parseOptional(input) === scala.util.Try(formatter.parse(input)).toOption,
+        s"$hour:mm:ss on $input")
+    }
+    for ((pattern, inputs) <- Seq(
+        "HH:mm:ss.SSS" -> Seq("01:02:03.456", "25:00:00.000", "01:02:03.456tail", "bad"),
+        "mm:ss a" -> Seq("02:03 AM", "02:03 PM", "61:03 AM", "02:03 AMtail", "bad"))) {
+      val formatter = TimeFormatter(pattern, isParsing = true)
+      inputs.foreach { input =>
+        assert(formatter.parseOptional(input) === scala.util.Try(formatter.parse(input)).toOption,
+          s"$pattern on $input")
+      }
+    }
+    val formatter = TimeFormatter("hh:mm:ss a", isParsing = true)
+    for (input <- Seq("03:30:00 PM", "13:30:00 PM")) {
+      assert(formatter.parseOptional(input) === scala.util.Try(formatter.parse(input)).toOption,
+        s"hh:mm:ss a on $input")
+    }
   }
 }

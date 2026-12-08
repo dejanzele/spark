@@ -24,13 +24,12 @@ import java.util
 
 import scala.util.Try
 
-import org.apache.commons.io.{FileUtils, IOUtils}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.hive.shims.ShimLoader
 
 import org.apache.spark.SparkConf
 import org.apache.spark.deploy.SparkSubmit
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{FALLBACK_VERSION, HADOOP_VERSION, PATH}
 import org.apache.spark.sql.catalyst.util.quietly
 import org.apache.spark.sql.errors.QueryExecutionErrors
@@ -58,15 +57,19 @@ private[hive] object IsolatedClientLoader extends Logging {
     val files = if (resolvedVersions.contains((resolvedVersion, hadoopVersion))) {
       resolvedVersions((resolvedVersion, hadoopVersion))
     } else {
-      val remoteRepos = sparkConf.get(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES)
+      val ivySettingsPath = sparkConf.getOption(MavenUtils.JAR_IVY_SETTING_PATH_KEY)
+      val remoteRepos = getRemoteRepos(sparkConf, ivySettingsPath)
       val (downloadedFiles, actualHadoopVersion) =
         try {
-          (downloadVersion(resolvedVersion, hadoopVersion, ivyPath, remoteRepos), hadoopVersion)
+          (downloadVersion(resolvedVersion, hadoopVersion, ivyPath, ivySettingsPath, remoteRepos),
+            hadoopVersion)
         } catch {
           case e: RuntimeException if e.getMessage.contains("hadoop") =>
             // If the error message contains hadoop, it is probably because the hadoop
             // version cannot be resolved.
-            val fallbackVersion = "3.4.1"
+            // Keep in sync with the default `hadoop.version` in the root pom.xml, which carries
+            // the reverse reminder to update this value.
+            val fallbackVersion = "3.5.0"
             logWarning(log"Failed to resolve Hadoop artifacts for the version " +
               log"${MDC(HADOOP_VERSION, hadoopVersion)}. We will change the hadoop version from " +
               log"${MDC(HADOOP_VERSION, hadoopVersion)} to " +
@@ -74,7 +77,8 @@ private[hive] object IsolatedClientLoader extends Logging {
               log"set jars used by Hive metastore client through spark.sql.hive.metastore.jars " +
               log"in the production environment.")
             (downloadVersion(
-              resolvedVersion, fallbackVersion, ivyPath, remoteRepos), fallbackVersion)
+              resolvedVersion, fallbackVersion, ivyPath, ivySettingsPath, remoteRepos),
+              fallbackVersion)
         }
       resolvedVersions.put((resolvedVersion, actualHadoopVersion), downloadedFiles)
       resolvedVersions((resolvedVersion, actualHadoopVersion))
@@ -99,6 +103,8 @@ private[hive] object IsolatedClientLoader extends Logging {
       case (3, 0, _) => Some(hive.v3_0)
       case (3, 1, _) => Some(hive.v3_1)
       case (4, 0, _) => Some(hive.v4_0)
+      case (4, 1, _) => Some(hive.v4_1)
+      case (4, 2, _) => Some(hive.v4_2)
       case _ => None
     }.getOrElse {
       throw QueryExecutionErrors.unsupportedHiveMetastoreVersionError(
@@ -116,11 +122,23 @@ private[hive] object IsolatedClientLoader extends Logging {
     }
   }
 
+  private[hive] def getRemoteRepos(
+      sparkConf: SparkConf,
+      ivySettingsPath: Option[String]): Option[String] = {
+    if (ivySettingsPath.isEmpty ||
+        sparkConf.contains(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES)) {
+      Some(sparkConf.get(SQLConf.ADDITIONAL_REMOTE_REPOSITORIES))
+    } else {
+      None
+    }
+  }
+
   private def downloadVersion(
       version: HiveVersion,
       hadoopVersion: String,
       ivyPath: Option[String],
-      remoteRepos: String): Seq[URL] = {
+      ivySettingsPath: Option[String],
+      remoteRepos: Option[String]): Seq[URL] = {
     val hadoopJarNames = if (supportsHadoopShadedClient(hadoopVersion)) {
       Seq(s"org.apache.hadoop:hadoop-client-api:$hadoopVersion",
         s"org.apache.hadoop:hadoop-client-runtime:$hadoopVersion")
@@ -132,16 +150,23 @@ private[hive] object IsolatedClientLoader extends Logging {
         .map(a => s"org.apache.hive:$a:${version.fullVersion}") ++ hadoopJarNames
 
     implicit val printStream: PrintStream = SparkSubmit.printStream
+    val ivySettings = ivySettingsPath match {
+      case Some(path) =>
+        MavenUtils.loadIvySettings(path, remoteRepos, ivyPath)
+      case None =>
+        MavenUtils.buildIvySettings(remoteRepos, ivyPath)
+    }
+    val noCacheIvySettings = ivySettingsPath match {
+      case Some(path) =>
+        Some(MavenUtils.loadIvySettings(path, remoteRepos, ivyPath))
+      case None =>
+        Some(MavenUtils.buildIvySettings(remoteRepos, ivyPath, useLocalM2AsCache = false))
+    }
     val classpaths = quietly {
       MavenUtils.resolveMavenCoordinates(
         hiveArtifacts.mkString(","),
-        MavenUtils.buildIvySettings(
-          Some(remoteRepos),
-          ivyPath),
-        Some(MavenUtils.buildIvySettings(
-          Some(remoteRepos),
-          ivyPath,
-          useLocalM2AsCache = false)),
+        ivySettings,
+        noCacheIvySettings,
         transitive = true,
         exclusions = version.exclusions)
     }
@@ -149,7 +174,7 @@ private[hive] object IsolatedClientLoader extends Logging {
 
     // TODO: Remove copy logic.
     val tempDir = Utils.createTempDir(namePrefix = s"hive-${version}")
-    allFiles.foreach(f => FileUtils.copyFileToDirectory(f, tempDir))
+    allFiles.foreach(f => Utils.copyFileToDirectory(f, tempDir))
     logInfo(log"Downloaded metastore jars to ${MDC(PATH, tempDir.getCanonicalPath)}")
     tempDir.listFiles().map(_.toURI.toURL).toImmutableArraySeq
   }
@@ -258,7 +283,7 @@ private[hive] class IsolatedClientLoader(
             if (isBarrierClass(name)) {
               // For barrier classes, we construct a new copy of the class.
               val bytes = Utils.tryWithResource(
-                baseClassLoader.getResourceAsStream(classToPath(name)))(IOUtils.toByteArray)
+                baseClassLoader.getResourceAsStream(classToPath(name)))(_.readAllBytes)
               logDebug(s"custom defining: $name - ${util.Arrays.hashCode(bytes)}")
               defineClass(name, bytes, 0, bytes.length)
             } else if (!isSharedClass(name)) {

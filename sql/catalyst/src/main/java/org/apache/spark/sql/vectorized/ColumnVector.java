@@ -16,11 +16,15 @@
  */
 package org.apache.spark.sql.vectorized;
 
+import scala.PartialFunction;
+
 import org.apache.spark.annotation.Evolving;
 import org.apache.spark.sql.types.DataType;
 import org.apache.spark.sql.types.Decimal;
 import org.apache.spark.sql.types.UserDefinedType;
+import org.apache.spark.unsafe.types.BinaryView;
 import org.apache.spark.unsafe.types.CalendarInterval;
+import org.apache.spark.unsafe.types.TimestampNanosVal;
 import org.apache.spark.unsafe.types.UTF8String;
 import org.apache.spark.unsafe.types.VariantVal;
 
@@ -287,6 +291,16 @@ public abstract class ColumnVector implements AutoCloseable {
   public abstract byte[] getBinary(int rowId);
 
   /**
+   * Returns the opaque-bytes physical value at {@code rowId} as a {@link BinaryView}. Used by
+   * logical types whose physical representation is "an opaque chunk of bytes" - currently
+   * GEOMETRY and GEOGRAPHY. Returns {@code null} if the slot is null.
+   */
+  public BinaryView getBinaryView(int rowId) {
+    byte[] bytes = getBinary(rowId);
+    return (bytes == null) ? null : BinaryView.fromBytes(bytes);
+  }
+
+  /**
    * Returns the calendar interval type value for {@code rowId}. If the slot for
    * {@code rowId} is null, it should return null.
    * <p>
@@ -313,6 +327,30 @@ public abstract class ColumnVector implements AutoCloseable {
   }
 
   /**
+   * Returns the nanosecond NTZ timestamp value for {@code rowId}, or null if the slot is null.
+   * <p>
+   * To support this type, implementations must implement {@link #getChild(int)} and define 2 child
+   * vectors: child 0 is a long vector holding {@code epochMicros}; child 1 is a short vector
+   * holding {@code nanosWithinMicro} (values in [0, 999]).
+   */
+  public TimestampNanosVal getTimestampNTZNanos(int rowId) {
+    if (isNullAt(rowId)) return null;
+    return TimestampNanosVal.fromTrustedRowBytes(
+      getChild(0).getLong(rowId), getChild(1).getShort(rowId));
+  }
+
+  /**
+   * Returns the nanosecond LTZ timestamp value for {@code rowId}, or null if the slot is null.
+   * <p>
+   * Storage layout is identical to {@link #getTimestampNTZNanos(int)}.
+   */
+  public TimestampNanosVal getTimestampLTZNanos(int rowId) {
+    if (isNullAt(rowId)) return null;
+    return TimestampNanosVal.fromTrustedRowBytes(
+      getChild(0).getLong(rowId), getChild(1).getShort(rowId));
+  }
+
+  /**
    * Returns the Variant value for {@code rowId}. Similar to {@link #getInterval(int)}, the
    * implementation must implement {@link #getChild(int)} and define 2 child vectors of binary type
    * for the Variant value and metadata.
@@ -336,10 +374,21 @@ public abstract class ColumnVector implements AutoCloseable {
    * Sets up the data type of this column vector.
    */
   protected ColumnVector(DataType type) {
-    if (type instanceof UserDefinedType) {
-      this.type = ((UserDefinedType) type).sqlType();
-    } else {
-      this.type = type;
-    }
+    this.type = type == null ? null : type.transformRecursively(
+      new PartialFunction<DataType, DataType>() {
+        @Override
+        public boolean isDefinedAt(DataType x) {
+          return x instanceof UserDefinedType<?>;
+        }
+
+        @Override
+        public DataType apply(DataType t) {
+          if (t instanceof UserDefinedType<?> udt) {
+            return udt.sqlType();
+          } else {
+            return t;
+          }
+        }
+      });
   }
 }

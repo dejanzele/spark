@@ -2,45 +2,45 @@
 Metadata Struct Benchmark
 ================================================================================================
 
-OpenJDK 64-Bit Server VM 17.0.14+7-LTS on Linux 6.8.0-1020-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Vectorized Parquet:                       Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-no metadata columns                                 634            661          21          7.9         126.9       1.0X
-_metadata.file_path                                 737            753           9          6.8         147.5       0.9X
-_metadata.file_name                                 723            741           9          6.9         144.6       0.9X
-_metadata.file_size                                 673            682           4          7.4         134.7       0.9X
-_metadata.file_block_start                          676            680           4          7.4         135.1       0.9X
-_metadata.file_block_length                         657            677           6          7.6         131.4       1.0X
-_metadata.file_modification_time                    648            670          10          7.7         129.6       1.0X
-_metadata.row_index                                 718            727           7          7.0         143.7       0.9X
-_metadata                                           981           1015          15          5.1         196.3       0.6X
+no metadata columns                                 656            690          41          7.6         131.1       1.0X
+_metadata.file_path                                 751            791          29          6.7         150.2       0.9X
+_metadata.file_name                                 744            769          32          6.7         148.8       0.9X
+_metadata.file_size                                 664            690          33          7.5         132.8       1.0X
+_metadata.file_block_start                          662            690          33          7.5         132.5       1.0X
+_metadata.file_block_length                         662            686          31          7.5         132.5       1.0X
+_metadata.file_modification_time                    658            685          34          7.6         131.6       1.0X
+_metadata.row_index                                 710            733          32          7.0         142.0       0.9X
+_metadata                                          1027           1047          18          4.9         205.4       0.6X
 
-OpenJDK 64-Bit Server VM 17.0.14+7-LTS on Linux 6.8.0-1020-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 Parquet-mr:                               Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-no metadata columns                                2005           2050          21          2.5         401.0       1.0X
-_metadata.file_path                                2828           2874          18          1.8         565.7       0.7X
-_metadata.file_name                                2745           2812          25          1.8         549.0       0.7X
-_metadata.file_size                                2527           2567          20          2.0         505.4       0.8X
-_metadata.file_block_start                         2515           2546          16          2.0         503.0       0.8X
-_metadata.file_block_length                        2531           2588          21          2.0         506.1       0.8X
-_metadata.file_modification_time                   2595           2634          34          1.9         519.1       0.8X
-_metadata.row_index                                3427           3478          24          1.5         685.4       0.6X
-_metadata                                          4669           4713          29          1.1         933.9       0.4X
+no metadata columns                                2464           2529          83          2.0         492.7       1.0X
+_metadata.file_path                                3238           3284          50          1.5         647.7       0.8X
+_metadata.file_name                                3327           3355          20          1.5         665.5       0.7X
+_metadata.file_size                                3044           3083          37          1.6         608.8       0.8X
+_metadata.file_block_start                         3016           3056          46          1.7         603.1       0.8X
+_metadata.file_block_length                        3038           3089          37          1.6         607.6       0.8X
+_metadata.file_modification_time                   3058           3094          29          1.6         611.7       0.8X
+_metadata.row_index                                3369           3404          63          1.5         673.8       0.7X
+_metadata                                          4633           4662          21          1.1         926.6       0.5X
 
-OpenJDK 64-Bit Server VM 17.0.14+7-LTS on Linux 6.8.0-1020-azure
+OpenJDK 64-Bit Server VM 21.0.13.0.3+1-LTS on Linux 7.0.0-1019-azure
 AMD EPYC 7763 64-Core Processor
 JSON:                                     Best Time(ms)   Avg Time(ms)   Stdev(ms)    Rate(M/s)   Per Row(ns)   Relative
 ------------------------------------------------------------------------------------------------------------------------
-no metadata columns                                6665           6893          88          0.8        1333.1       1.0X
-_metadata.file_path                                7367           7424          39          0.7        1473.4       0.9X
-_metadata.file_name                                7384           7445          39          0.7        1476.8       0.9X
-_metadata.file_size                                7193           7227          20          0.7        1438.6       0.9X
-_metadata.file_block_start                         7207           7250          27          0.7        1441.4       0.9X
-_metadata.file_block_length                        7183           7345         154          0.7        1436.6       0.9X
-_metadata.file_modification_time                   7236           7281          34          0.7        1447.2       0.9X
-_metadata                                          8172           8239          46          0.6        1634.5       0.8X
+no metadata columns                                7764           7802          22          0.6        1552.9       1.0X
+_metadata.file_path                                8651           8689          22          0.6        1730.2       0.9X
+_metadata.file_name                                8621           8684          35          0.6        1724.2       0.9X
+_metadata.file_size                                8442           8477          19          0.6        1688.4       0.9X
+_metadata.file_block_start                         8442           8487          22          0.6        1688.3       0.9X
+_metadata.file_block_length                        8449           8487          25          0.6        1689.8       0.9X
+_metadata.file_modification_time                   8432           8465          19          0.6        1686.4       0.9X
+_metadata                                          9270           9322          46          0.5        1854.0       0.8X
 
 

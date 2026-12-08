@@ -20,14 +20,19 @@ package org.apache.spark.sql.catalyst.analysis.resolver
 import org.apache.spark.sql.catalyst.expressions.NamedExpression
 
 /**
- * Structure used to return results of the resolved project list.
+ * Structure used to return results of the resolved project list. Aggregate-related state (base
+ * [[org.apache.spark.sql.catalyst.plans.logical.Aggregate]] and aggregate-list aliases) is written
+ * directly to the current [[QueryBlockScope]] by the helper that built the [[Aggregate]].
+ *
  *  - expressions: The resolved expressions. It is resolved using the
  *                 `resolveExpressionTreeInOperator`.
- *  - hasAggregateExpressions: True if the resolved project list contains any aggregate
- *                             expressions.
+ *  - hasAggregateExpressionsOutsideWindow: True if the resolved project list contains any aggregate
+ *                                          expressions which are not window functions.
  *  - hasLateralColumnAlias: True if the resolved project list contains any lateral column aliases.
+ *  - hasWindowExpressions: True if the resolved project list contains any window expressions.
  */
 case class ResolvedProjectList(
     expressions: Seq[NamedExpression],
-    hasAggregateExpressions: Boolean,
-    hasLateralColumnAlias: Boolean)
+    hasAggregateExpressionsOutsideWindow: Boolean,
+    hasLateralColumnAlias: Boolean,
+    hasWindowExpressions: Boolean)

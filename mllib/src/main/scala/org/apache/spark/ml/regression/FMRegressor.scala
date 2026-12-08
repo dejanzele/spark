@@ -17,6 +17,8 @@
 
 package org.apache.spark.ml.regression
 
+import java.io.{DataInputStream, DataOutputStream}
+
 import scala.util.Random
 
 import breeze.linalg.{axpy => brzAxpy, norm => brzNorm, Vector => BV}
@@ -267,7 +269,8 @@ private[ml] object FactorizationMachines {
 /**
  * Params for FMRegressor
  */
-private[regression] trait FMRegressorParams extends FactorizationMachinesParams {
+private[regression] trait FMRegressorParams extends FactorizationMachinesParams
+  with HasIntermediateStorageLevel {
 }
 
 // scalastyle:off line.size.limit
@@ -406,6 +409,10 @@ class FMRegressor @Since("3.0.0") (
   @Since("3.0.0")
   def setSeed(value: Long): this.type = set(seed, value)
 
+  /** @group expertSetParam */
+  @Since("4.4.0")
+  def setIntermediateStorageLevel(value: String): this.type = set(intermediateStorageLevel, value)
+
   override protected def train(
       dataset: Dataset[_]
     ): FMRegressionModel = instrumented { instr =>
@@ -413,7 +420,8 @@ class FMRegressor @Since("3.0.0") (
     instr.logPipelineStage(this)
     instr.logDataset(dataset)
     instr.logParams(this, factorSize, fitIntercept, fitLinear, regParam,
-      miniBatchFraction, initStd, maxIter, stepSize, tol, solver)
+      miniBatchFraction, initStd, maxIter, stepSize, tol, solver,
+      intermediateStorageLevel)
 
     val numFeatures = getNumFeatures(dataset, $(featuresCol))
     instr.logNumFeatures(numFeatures)
@@ -426,7 +434,9 @@ class FMRegressor @Since("3.0.0") (
     ).rdd.map { case Row(l: Double, v: Vector) => (l, OldVectors.fromML(v))
     }.setName("training instances")
 
-    if (handlePersistence) data.persist(StorageLevel.MEMORY_AND_DISK)
+    if (handlePersistence) {
+      data.persist(StorageLevel.fromString($(intermediateStorageLevel)))
+    }
 
     val (coefficients, _) = trainImpl(data, numFeatures, SquaredError)
 
@@ -441,7 +451,7 @@ class FMRegressor @Since("3.0.0") (
   @Since("3.0.0")
   override def copy(extra: ParamMap): FMRegressor = defaultCopy(extra)
 
-  override def estimateModelSize(dataset: Dataset[_]): Long = {
+  private[spark] override def estimateModelSize(dataset: Dataset[_]): Long = {
     val numFeatures = DatasetUtils.getNumFeatures(dataset, $(featuresCol))
 
     var size = this.estimateMatadataSize
@@ -486,7 +496,7 @@ class FMRegressionModel private[regression] (
     copyValues(new FMRegressionModel(uid, intercept, linear, factors), extra)
   }
 
-  override def estimatedSize: Long = {
+  private[spark] override def estimatedSize: Long = {
     var size = this.estimateMatadataSize
     if (this.linear != null) {
       size += this.linear.getSizeInBytes
@@ -510,10 +520,25 @@ class FMRegressionModel private[regression] (
 
 @Since("3.0.0")
 object FMRegressionModel extends MLReadable[FMRegressionModel] {
-  private case class Data(
+  private[ml] case class Data(
      intercept: Double,
      linear: Vector,
      factors: Matrix)
+
+  private[ml] def serializeData(data: Data, dos: DataOutputStream): Unit = {
+    import ReadWriteUtils._
+    dos.writeDouble(data.intercept)
+    serializeVector(data.linear, dos)
+    serializeMatrix(data.factors, dos)
+  }
+
+  private[ml] def deserializeData(dis: DataInputStream): Data = {
+    import ReadWriteUtils._
+    val intercept = dis.readDouble()
+    val linear = deserializeVector(dis)
+    val factors = deserializeMatrix(dis)
+    Data(intercept, linear, factors)
+  }
 
   @Since("3.0.0")
   override def read: MLReader[FMRegressionModel] = new FMRegressionModelReader
@@ -529,7 +554,7 @@ object FMRegressionModel extends MLReadable[FMRegressionModel] {
       DefaultParamsWriter.saveMetadata(instance, path, sparkSession)
       val data = Data(instance.intercept, instance.linear, instance.factors)
       val dataPath = new Path(path, "data").toString
-      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession)
+      ReadWriteUtils.saveObject[Data](dataPath, data, sparkSession, serializeData)
     }
   }
 
@@ -540,7 +565,7 @@ object FMRegressionModel extends MLReadable[FMRegressionModel] {
     override def load(path: String): FMRegressionModel = {
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
       val dataPath = new Path(path, "data").toString
-      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession)
+      val data = ReadWriteUtils.loadObject[Data](dataPath, sparkSession, deserializeData)
       val model = new FMRegressionModel(metadata.uid, data.intercept, data.linear, data.factors)
       metadata.getAndSetParams(model)
       model

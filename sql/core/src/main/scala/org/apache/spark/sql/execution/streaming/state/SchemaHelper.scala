@@ -25,7 +25,7 @@ import org.apache.hadoop.fs.{FSDataInputStream, FSDataOutputStream}
 import org.json4s.DefaultFormats
 import org.json4s.jackson.JsonMethods
 
-import org.apache.spark.sql.execution.streaming.MetadataVersionUtil
+import org.apache.spark.sql.execution.streaming.checkpointing.MetadataVersionUtil
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.util.Utils
 
@@ -170,7 +170,9 @@ object SchemaHelper {
       version match {
         case 1 if Utils.isTesting => new SchemaV1Writer
         case 2 => new SchemaV2Writer
-        case 3 => new SchemaV3Writer
+        case 3 | 4 => new SchemaV3Writer
+        case _ => throw new IllegalArgumentException(
+          s"Unsupported schema writer version: $version")
       }
     }
   }

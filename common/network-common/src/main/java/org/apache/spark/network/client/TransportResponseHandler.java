@@ -26,8 +26,6 @@ import java.util.concurrent.atomic.AtomicLong;
 
 import com.google.common.annotations.VisibleForTesting;
 import io.netty.channel.Channel;
-import org.apache.commons.lang3.tuple.ImmutablePair;
-import org.apache.commons.lang3.tuple.Pair;
 
 import org.apache.spark.internal.SparkLogger;
 import org.apache.spark.internal.SparkLoggerFactory;
@@ -45,6 +43,7 @@ import org.apache.spark.network.protocol.StreamResponse;
 import org.apache.spark.network.server.MessageHandler;
 import static org.apache.spark.network.util.NettyUtils.getRemoteAddress;
 import org.apache.spark.network.util.TransportFrameDecoder;
+import org.apache.spark.util.Pair;
 
 /**
  * Handler that processes server responses, in response to requests issued from a
@@ -96,7 +95,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
 
   public void addStreamCallback(String streamId, StreamCallback callback) {
     updateTimeOfLastRequest();
-    streamCallbacks.offer(ImmutablePair.of(streamId, callback));
+    streamCallbacks.offer(Pair.of(streamId, callback));
   }
 
   @VisibleForTesting
@@ -125,7 +124,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     }
     for (Pair<String, StreamCallback> entry : streamCallbacks) {
       try {
-        entry.getValue().onFailure(entry.getKey(), cause);
+        entry.getRight().onFailure(entry.getLeft(), cause);
       } catch (Exception e) {
         logger.warn("StreamCallback.onFailure throws exception", e);
       }
@@ -137,6 +136,49 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     streamCallbacks.clear();
   }
 
+  /**
+   * Fails a fetch whose success callback threw. Its request was removed from the outstanding
+   * requests before the callback ran, so neither a connection close nor the idle timeout can fail
+   * it later; without this its caller would wait forever for a response that never arrives.
+   *
+   * The caller rethrows {@code cause}, so anything {@code onFailure} throws is added to it as
+   * suppressed rather than replacing it.
+   */
+  private void failAfterSuccessCallbackError(
+      ChunkReceivedCallback listener, int chunkIndex, Throwable cause) {
+    try {
+      listener.onFailure(chunkIndex, cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /** Same as above for an RPC or merged block meta request whose success callback threw. */
+  private void failAfterSuccessCallbackError(BaseResponseCallback listener, Throwable cause) {
+    try {
+      listener.onFailure(cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /** Same as above for an empty stream whose completion callback threw. */
+  private void failAfterSuccessCallbackError(
+      StreamCallback callback, String streamId, Throwable cause) {
+    try {
+      callback.onFailure(streamId, cause);
+    } catch (Throwable t) {
+      addSuppressedIfDistinct(cause, t);
+    }
+  }
+
+  /** {@link Throwable#addSuppressed} throws if a throwable would suppress itself. */
+  private static void addSuppressedIfDistinct(Throwable cause, Throwable suppressed) {
+    if (suppressed != cause) {
+      cause.addSuppressed(suppressed);
+    }
+  }
+
   @Override
   public void channelActive() {
   }
@@ -146,8 +188,8 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     if (hasOutstandingRequests()) {
       String remoteAddress = getRemoteAddress(channel);
       logger.error("Still have {} requests outstanding when connection from {} is closed",
-        MDC.of(LogKeys.COUNT$.MODULE$, numOutstandingRequests()),
-        MDC.of(LogKeys.HOST_PORT$.MODULE$, remoteAddress));
+        MDC.of(LogKeys.COUNT, numOutstandingRequests()),
+        MDC.of(LogKeys.HOST_PORT, remoteAddress));
       failOutstandingRequests(new IOException("Connection from " + remoteAddress + " closed"));
     }
   }
@@ -157,8 +199,8 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     if (hasOutstandingRequests()) {
       String remoteAddress = getRemoteAddress(channel);
       logger.error("Still have {} requests outstanding when connection from {} is closed",
-        MDC.of(LogKeys.COUNT$.MODULE$, numOutstandingRequests()),
-        MDC.of(LogKeys.HOST_PORT$.MODULE$, remoteAddress));
+        MDC.of(LogKeys.COUNT, numOutstandingRequests()),
+        MDC.of(LogKeys.HOST_PORT, remoteAddress));
       failOutstandingRequests(cause);
     }
   }
@@ -169,21 +211,27 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       ChunkReceivedCallback listener = outstandingFetches.get(resp.streamChunkId);
       if (listener == null) {
         logger.warn("Ignoring response for block {} from {} since it is not outstanding",
-          MDC.of(LogKeys.STREAM_CHUNK_ID$.MODULE$, resp.streamChunkId),
-          MDC.of(LogKeys.HOST_PORT$.MODULE$, getRemoteAddress(channel)));
+          MDC.of(LogKeys.STREAM_CHUNK_ID, resp.streamChunkId),
+          MDC.of(LogKeys.HOST_PORT, getRemoteAddress(channel)));
         resp.body().release();
       } else {
         outstandingFetches.remove(resp.streamChunkId);
-        listener.onSuccess(resp.streamChunkId.chunkIndex(), resp.body());
-        resp.body().release();
+        try {
+          listener.onSuccess(resp.streamChunkId.chunkIndex(), resp.body());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(listener, resp.streamChunkId.chunkIndex(), t);
+          throw t;
+        } finally {
+          resp.body().release();
+        }
       }
     } else if (message instanceof ChunkFetchFailure resp) {
       ChunkReceivedCallback listener = outstandingFetches.get(resp.streamChunkId);
       if (listener == null) {
         logger.warn("Ignoring response for block {} from {} ({}) since it is not outstanding",
-          MDC.of(LogKeys.STREAM_CHUNK_ID$.MODULE$, resp.streamChunkId),
-          MDC.of(LogKeys.HOST_PORT$.MODULE$, getRemoteAddress(channel)),
-          MDC.of(LogKeys.ERROR$.MODULE$, resp.errorString));
+          MDC.of(LogKeys.STREAM_CHUNK_ID, resp.streamChunkId),
+          MDC.of(LogKeys.HOST_PORT, getRemoteAddress(channel)),
+          MDC.of(LogKeys.ERROR, resp.errorString));
       } else {
         outstandingFetches.remove(resp.streamChunkId);
         listener.onFailure(resp.streamChunkId.chunkIndex(), new ChunkFetchFailureException(
@@ -193,14 +241,17 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       RpcResponseCallback listener = (RpcResponseCallback) outstandingRpcs.get(resp.requestId);
       if (listener == null) {
         logger.warn("Ignoring response for RPC {} from {} ({} bytes) since it is not outstanding",
-          MDC.of(LogKeys.REQUEST_ID$.MODULE$, resp.requestId),
-          MDC.of(LogKeys.HOST_PORT$.MODULE$, getRemoteAddress(channel)),
-          MDC.of(LogKeys.RESPONSE_BODY_SIZE$.MODULE$, resp.body().size()));
+          MDC.of(LogKeys.REQUEST_ID, resp.requestId),
+          MDC.of(LogKeys.HOST_PORT, getRemoteAddress(channel)),
+          MDC.of(LogKeys.RESPONSE_BODY_SIZE, resp.body().size()));
         resp.body().release();
       } else {
         outstandingRpcs.remove(resp.requestId);
         try {
           listener.onSuccess(resp.body().nioByteBuffer());
+        } catch (Throwable t) {
+          failAfterSuccessCallbackError(listener, t);
+          throw t;
         } finally {
           resp.body().release();
         }
@@ -209,9 +260,9 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
       BaseResponseCallback listener = outstandingRpcs.get(resp.requestId);
       if (listener == null) {
         logger.warn("Ignoring response for RPC {} from {} ({}) since it is not outstanding",
-          MDC.of(LogKeys.REQUEST_ID$.MODULE$, resp.requestId),
-          MDC.of(LogKeys.HOST_PORT$.MODULE$, getRemoteAddress(channel)),
-          MDC.of(LogKeys.ERROR$.MODULE$, resp.errorString));
+          MDC.of(LogKeys.REQUEST_ID, resp.requestId),
+          MDC.of(LogKeys.HOST_PORT, getRemoteAddress(channel)),
+          MDC.of(LogKeys.ERROR, resp.errorString));
       } else {
         outstandingRpcs.remove(resp.requestId);
         listener.onFailure(new RuntimeException(resp.errorString));
@@ -223,12 +274,17 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
         if (listener == null) {
           logger.warn("Ignoring response for MergedBlockMetaRequest {} from {} ({} bytes) since "
             + "it is not outstanding",
-            MDC.of(LogKeys.REQUEST_ID$.MODULE$, resp.requestId),
-            MDC.of(LogKeys.HOST_PORT$.MODULE$, getRemoteAddress(channel)),
-            MDC.of(LogKeys.RESPONSE_BODY_SIZE$.MODULE$, resp.body().size()));
+            MDC.of(LogKeys.REQUEST_ID, resp.requestId),
+            MDC.of(LogKeys.HOST_PORT, getRemoteAddress(channel)),
+            MDC.of(LogKeys.RESPONSE_BODY_SIZE, resp.body().size()));
         } else {
           outstandingRpcs.remove(resp.requestId);
-          listener.onSuccess(resp.getNumChunks(), resp.body());
+          try {
+            listener.onSuccess(resp.getNumChunks(), resp.body());
+          } catch (Throwable t) {
+            failAfterSuccessCallbackError(listener, t);
+            throw t;
+          }
         }
       } finally {
         resp.body().release();
@@ -236,7 +292,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     } else if (message instanceof StreamResponse resp) {
       Pair<String, StreamCallback> entry = streamCallbacks.poll();
       if (entry != null) {
-        StreamCallback callback = entry.getValue();
+        StreamCallback callback = entry.getRight();
         if (resp.byteCount > 0) {
           StreamInterceptor<ResponseMessage> interceptor = new StreamInterceptor<>(
             this, resp.streamId, resp.byteCount, callback);
@@ -248,12 +304,21 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
           } catch (Exception e) {
             logger.error("Error installing stream handler.", e);
             deactivateStream();
+            try {
+              callback.onFailure(resp.streamId, e);
+            } catch (IOException ioe) {
+              logger.warn("Error in stream failure handler.", ioe);
+            }
+            // Installing the interceptor failed, so incoming data on this channel can no longer
+            // be decoded. Close it so the broken connection is not reused from the pool.
+            channel.close();
           }
         } else {
           try {
             callback.onComplete(resp.streamId);
-          } catch (Exception e) {
-            logger.warn("Error in stream handler onComplete().", e);
+          } catch (Throwable t) {
+            failAfterSuccessCallbackError(callback, resp.streamId, t);
+            throw t;
           }
         }
       } else {
@@ -262,7 +327,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
     } else if (message instanceof StreamFailure resp) {
       Pair<String, StreamCallback> entry = streamCallbacks.poll();
       if (entry != null) {
-        StreamCallback callback = entry.getValue();
+        StreamCallback callback = entry.getRight();
         try {
           callback.onFailure(resp.streamId, new RuntimeException(resp.error));
         } catch (IOException ioe) {
@@ -270,7 +335,7 @@ public class TransportResponseHandler extends MessageHandler<ResponseMessage> {
         }
       } else {
         logger.warn("Stream failure with unknown callback: {}",
-          MDC.of(LogKeys.ERROR$.MODULE$, resp.error));
+          MDC.of(LogKeys.ERROR, resp.error));
       }
     } else {
       throw new IllegalStateException("Unknown response type: " + message.type());

@@ -17,17 +17,25 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
-import java.util.{ArrayDeque, HashMap, LinkedHashMap}
+import java.util.{ArrayDeque, ArrayList, HashMap, HashSet, LinkedHashMap}
 
 import scala.collection.mutable
 import scala.jdk.CollectionConverters._
 
+import org.apache.spark.SparkException
+import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
 import org.apache.spark.sql.catalyst.analysis.{
+  ExpandStarParameters,
   LiteralFunctionResolution,
+  OptionalReferences,
   Resolver => NameComparator,
-  UnresolvedStar
+  Star,
+  UnresolvedAttribute,
+  UnresolvedStarBase,
+  VariableResolution
 }
+import org.apache.spark.sql.catalyst.catalog.TempVariableManager
 import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
@@ -38,9 +46,18 @@ import org.apache.spark.sql.catalyst.expressions.{
   NamedExpression,
   OuterReference
 }
+import org.apache.spark.sql.catalyst.plans.logical.{
+  Aggregate,
+  CollectMetrics,
+  LateralJoin,
+  LogicalPlan,
+  Project
+}
 import org.apache.spark.sql.catalyst.util._
+import org.apache.spark.sql.connector.catalog.CatalogManager
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
-import org.apache.spark.sql.types.Metadata
+import org.apache.spark.sql.types.{Metadata, MetadataBuilder}
 
 /**
  * The [[NameScope]] is used to control the resolution of names (table, column, alias identifiers).
@@ -48,7 +65,7 @@ import org.apache.spark.sql.types.Metadata
  * program operators.
  *
  * The [[NameScope]] output is immutable. If it's necessary to update the output,
- * [[NameScopeStack]] methods are used ([[overwriteCurrent]] or [[withNewScope]]). The
+ * [[NameScopeStack]] methods are used ([[overwriteCurrent]] or [[pushScope]]). The
  * [[NameScope]] is always used through the [[NameScopeStack]].
  *
  * The resolution of identifiers is case-insensitive.
@@ -60,8 +77,10 @@ import org.apache.spark.sql.types.Metadata
  *    - parameterless function reference
  *    - struct field or map key reference
  *  2. Resolution of lateral column aliases (if enabled).
- *  3. In the context of [[Aggregate]]: resolution of names in groping expressions list referencing
+ *  3. In the context of [[Aggregate]]: resolution of names in grouping expressions list referencing
  *     aliases in aggregate expressions.
+ *  4. Resolution of outer references.
+ *  5. Resolution of temporary and scripting variables.
  *
  *  Following examples showcase the priority of name resolution:
  *
@@ -103,17 +122,17 @@ import org.apache.spark.sql.types.Metadata
  * ->
  *
  * {{{
- * unionAttributes = withNewScope {
- *   lhsOutput = withNewScope {
- *     expandedStar = withNewScope {
+ * unionAttributes = pushScope {
+ *   lhsOutput = pushScope {
+ *     expandedStar = pushScope {
  *       scopes.overwriteCurrent(localRelation.output)
  *       scope.expandStar(star)
  *     }
  *     scopes.overwriteCurrent(expandedStar)
  *     scope.output
  *   }
- *   rhsOutput = withNewScope {
- *     subqueryAttributes = withNewScope {
+ *   rhsOutput = pushScope {
+ *     subqueryAttributes = pushScope {
  *       scopes.overwriteCurrent(t1.output)
  *       scopes.overwriteCurrent(prependQualifier(scope.output, "t2"))
  *       [scope.matchMultiPartName("t2", "col1"), scope.matchMultiPartName("t2", "col2")]
@@ -127,20 +146,73 @@ import org.apache.spark.sql.types.Metadata
  * scopes.overwriteCurrent(unionAttributes)
  * }}}
  *
+ * @param planLogger [[PlanLogger]] used to log name resolution events.
  * @param output These are the attributes visible for lookups in the current scope.
  *   These may be:
  *   - Transformed outputs of lower scopes (e.g. type-coerced outputs of [[Union]]'s children).
  *   - Output of a current operator that is being resolved (leaf nodes like [[Relations]]).
  * @param hiddenOutput Attributes that are not directly visible in the scope, but available for
  *   lookup in case the resolved attribute is not found in `output`.
- * @param isSubqueryRoot Indicates that the current scope is a root of a subquery. This is used by
- *   [[NameScopeStack.resolveMultipartName]] to detect the nearest outer scope.
+ * @param scopeType Indicates the type of this scope. See [[NameScopeType]] for details.
+ * @param availableAliases User specified aliases that are present in this [[NameScope]].
+ * @param unaggregatedAccessOnlyIds ExprIds of Expand-output grouping attributes. When
+ *   `canReferenceAggregatedAccessOnlyAttributes` is true (inside aggregate expressions),
+ *   these IDs are excluded from candidates so the pre-Expand original is resolved instead.
+ *   Outside aggregate expressions these attributes remain accessible normally.
+ * @param qualifiedAccessOnlyOutputIds ExprIds of qualified access only attributes from
+ *   `hiddenOutput` that the operator outputs, even though `output` omits them. For example, a
+ *   NATURAL or USING join that is not the top-level operator appends its hidden keys to its
+ *   [[Project]]. A [[Project]] or an [[Aggregate]] above that join keeps these keys only in
+ *   `hiddenOutput`, so they are not in its set. This set must never be mutated, because
+ *   [[overwrite]] shares it between scopes.
+ * @param queryBlockScope [[QueryBlockScope]] of the enclosing query block. Holds the resolved
+ *  [[Aggregate]] context (including aggregate-list aliases) that HAVING and ORDER BY of the same
+ *  query block consume. Multiple [[NameScope]]s within a single query block
+ *  share the same [[QueryBlockScope]].
+ * @param planIdTargetRegistry Resolved DataFrame plan-id targets visible from this scope.
+ * @param lcaRegistryOverride When set, the new scope reuses this
+ *  [[LateralColumnAliasRegistry]] instead of building a fresh one. `overwrite` passes the
+ *  current registry so lateral-column-alias state survives within a query block; `None` (the
+ *  default) builds a fresh registry from conf.
+ * @param topAggregateExpressionsByAliasNameOverride When set, the new scope reuses this map of
+ *  aggregate-list aliases instead of building a fresh one. `overwrite` passes the current map so
+ *  group-by-alias resolution survives an output overwrite within a query block; `None` (the
+ *  default) builds a fresh map.
  */
 class NameScope(
+    val queryBlockScope: QueryBlockScope,
     val output: Seq[Attribute] = Seq.empty,
     val hiddenOutput: Seq[Attribute] = Seq.empty,
-    val isSubqueryRoot: Boolean = false)
-    extends SQLConfHelper {
+    val scopeType: NameScopeType = NameScopeType.Intermediate,
+    val availableAliases: HashMap[ExprId, Alias] = new HashMap[ExprId, Alias],
+    val unaggregatedAccessOnlyIds: HashSet[ExprId] = new HashSet[ExprId],
+    val qualifiedAccessOnlyOutputIds: HashSet[ExprId] = new HashSet[ExprId],
+    val planIdTargetRegistry: PlanIdTargetRegistry = new PlanIdTargetRegistry,
+    planLogger: PlanLogger = new PlanLogger,
+    lcaRegistryOverride: Option[LateralColumnAliasRegistry] = None,
+    topAggregateExpressionsByAliasNameOverride: Option[IdentifierMap[ArrayList[Alias]]] = None
+) extends SQLConfHelper {
+
+  /**
+   * Whether hidden output can be used for name resolution in this scope. When `false`, only main
+   * output and metadata columns from hidden output are considered during resolution.
+   */
+  private var canResolveNameByHiddenOutput: Boolean = false
+
+  /**
+   * Whether hidden output should be preferred over main output during name resolution.
+   * When `true`, hidden output candidates are tried before main output candidates; when `false`,
+   * main output is tried first.
+   */
+  private var shouldPreferHiddenOutput: Boolean = false
+
+  /**
+   * Case-insensitive map of alias names to aliases present in this [[NameScope]].
+   */
+  private val availableAliasesNameLookup = new IdentifierMap[Alias]
+  availableAliases.values.asScala.foreach { alias =>
+    availableAliasesNameLookup.put(alias.name, alias)
+  }
 
   /**
    * This is an internal class used to store resolved multipart name, with correct precedence as
@@ -159,28 +231,24 @@ class NameScope(
   private val nameComparator: NameComparator = conf.resolver
 
   /**
-   * [[attributesForResolution]] is an [[AttributeSeq]] that is used for resolution of multipart
-   * attribute names, by output. It's created from the `output` when
-   * [[NameScope]] is updated.
+   * Returns a map of [[ExprId]] to [[Attribute]] from `output`. See [[getAttributeById]] for
+   * more details.
    */
-  private val attributesForResolution: AttributeSeq =
-    AttributeSeq.fromNormalOutput(output)
+  private val outputById: HashMap[ExprId, Attribute] = createAttributeIds(output)
 
   /**
-   * [[hiddenAttributesForResolution]] is an [[AttributeSeq]] that is used for resolution of
-   * multipart attribute names, by hidden output. It's created from the `hiddenOutput` when
-   * [[NameScope]] is updated.
+   * Create [[AttributeSeq]] for name resolution in `resolveMultipartName` and `expandStar`.
+   * This sequence contains all the available attributes from `output` and `hiddenOutput` and is
+   * used to match multipart names. Main output attributes can be unconditionally referenced, and
+   * that's why we strip all access qualifiers. Hidden output attributes can be referenced based on
+   * the access qualifiers set in the code that created that [[NameScope]] - for example, join
+   * condition keys from the right side of NATURAL and USING joins are accessed using subquery or
+   * table qualifiers.
    */
-  private lazy val hiddenAttributesForResolution: AttributeSeq =
-    AttributeSeq.fromNormalOutput(hiddenOutput)
-
-  /**
-   * [[metadataAttributesForResolution]] is an [[AttributeSeq]] that is used for resolution of
-   * multipart attribute names, by qualified access only columns from hidden output. It's created
-   * from the `hiddenOutput` when [[NameScope]] is updated.
-   */
-  private lazy val metadataAttributesForResolution: AttributeSeq =
-    AttributeSeq.fromNormalOutput(hiddenOutput.filter(_.qualifiedAccessOnly))
+  private val attributesForResolution = new AttributeSeq(
+    output.map(_.markAsAllowAnyAccess()) ++
+    hiddenOutput.filter(attribute => !outputById.containsKey(attribute.exprId))
+  )
 
   /**
    * [[attributesByName]] is used to look up attributes by one-part name from the operator's output.
@@ -190,22 +258,18 @@ class NameScope(
   private lazy val attributesByName = createAttributesByName(output)
 
   /**
-   * Returns a map of [[ExprId]] to [[Attribute]] from `output`. See [[getAttributeById]] for
-   * more details.
-   */
-  private lazy val attributesById: HashMap[ExprId, Attribute] = createAttributeIds(output)
-
-  /**
    * Returns a map of [[ExprId]] to [[Attribute]] from `hiddenOutput`.
    */
   private lazy val hiddenAttributesById: HashMap[ExprId, Attribute] =
     createAttributeIds(hiddenOutput)
 
   lazy val lcaRegistry: LateralColumnAliasRegistry =
-    if (conf.getConf(SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED)) {
-      new LateralColumnAliasRegistryImpl(output)
-    } else {
-      new LateralColumnAliasProhibitedRegistry
+    lcaRegistryOverride.getOrElse {
+      if (conf.getConf(SQLConf.LATERAL_COLUMN_ALIAS_IMPLICIT_ENABLED)) {
+        new LateralColumnAliasRegistryImpl
+      } else {
+        new LateralColumnAliasProhibitedRegistry
+      }
     }
 
   /**
@@ -213,27 +277,103 @@ class NameScope(
    * Used in [[resolveMultipartName]] to resolve names in grouping expressions list referencing
    * aggregate expressions.
    */
-  private lazy val topAggregateExpressionsByAliasName: IdentifierMap[Alias] =
-    new IdentifierMap[Alias]
+  private lazy val topAggregateExpressionsByAliasName: IdentifierMap[ArrayList[Alias]] =
+    topAggregateExpressionsByAliasNameOverride.getOrElse(new IdentifierMap[ArrayList[Alias]])
+
+  /**
+   * Mark this scope for HAVING clause resolution.
+   *
+   * Sets `canResolveNameByHiddenOutput` to `true` and `shouldPreferHiddenOutput` to `true`,
+   * allowing resolution to use hidden output attributes and preferring them over main output.
+   */
+  def markScopeForHaving(): Unit = {
+    canResolveNameByHiddenOutput = true
+    shouldPreferHiddenOutput = true
+  }
+
+  /**
+   * Mark this scope for ORDER BY (Sort) clause resolution.
+   *
+   * Sets `canResolveNameByHiddenOutput` to `true` and `shouldPreferHiddenOutput` to `false`,
+   * allowing resolution to use hidden output attributes but preferring main output (SELECT list
+   * aliases) over hidden output (table columns). This also resets any prior [[markScopeForHaving]]
+   * marking when Sort sits above a HAVING clause.
+   */
+  def markScopeForSort(): Unit = {
+    canResolveNameByHiddenOutput = true
+    shouldPreferHiddenOutput = false
+  }
+
+  /**
+   * Mark this scope for hidden output resolution without preferring hidden output over main
+   * output. Used by [[Filter]] and [[RepartitionByExpression]] where attributes from hidden output
+   * need to be resolvable but main output (SELECT list aliases) takes precedence.
+   *
+   * For example in the following case `col1` from the `filter` clause should be resolvable:
+   *
+   * {{{
+   *   sql("SELECT col1, col2 FROM VALUES(1, 2)").select("col2").filter($"col1" > 1)
+   * }}}
+   *
+   * In this case, even though `col1` is not in the main output, we should resolve it from the
+   * hidden one.
+   *
+   * Also resets [[shouldPreferHiddenOutput]]: [[overwrite]] copies the marks forward, so a
+   * [[Filter]] or [[RepartitionByExpression]] above a HAVING clause would otherwise inherit its
+   * preference for hidden output over the SELECT list aliases.
+   */
+  def markScopeForHiddenOutputResolution(): Unit = {
+    canResolveNameByHiddenOutput = true
+    shouldPreferHiddenOutput = false
+  }
 
   /**
    * Returns new [[NameScope]] which preserves all the immutable [[NameScope]] properties but
-   * overwrites `output` and `hiddenOutput` if provided. Mutable state like `lcaRegistry` is not
-   * preserved.
+   * overwrites `output`, `hiddenOutput`, `availableAliases`, `unaggregatedAccessOnlyIds` and
+   * `qualifiedAccessOnlyOutputIds` if provided. The
+   * [[QueryBlockScope]] is preserved so that query-block-scoped state ([[Aggregate]]
+   * context, aggregate-list aliases) is shared across [[NameScope]]s of the same query block. The
+   * `lcaRegistry` is carried over for the same reason: an overwrite produces a new scope for the
+   * same query block with updated outputs, so the lateral-column-alias state collected during
+   * expression resolution must survive it (e.g. grouping analytics inserts an [[Expand]] below the
+   * [[Aggregate]] and overwrites the output before the lateral aliases are resolved).
+   * `topAggregateExpressionsByAliasName` is carried over for the same reason: it is populated
+   * while resolving the aggregate expressions and read while resolving the grouping expressions,
+   * and an overwrite can happen in between, so dropping it would make SELECT-list aliases
+   * invisible to group-by-alias resolution. The `canResolveNameByHiddenOutput` and
+   * `shouldPreferHiddenOutput` flags are propagated from the current scope.
    */
-  def overwriteOutput(
+  def overwrite(
       output: Option[Seq[Attribute]] = None,
-      hiddenOutput: Option[Seq[Attribute]] = None): NameScope = {
-    new NameScope(
+      hiddenOutput: Option[Seq[Attribute]] = None,
+      availableAliases: Option[HashMap[ExprId, Alias]] = None,
+      unaggregatedAccessOnlyIds: Option[HashSet[ExprId]] = None,
+      qualifiedAccessOnlyOutputIds: Option[HashSet[ExprId]] = None,
+      planIdTargetRegistry: Option[PlanIdTargetRegistry] = None): NameScope = {
+    val newScope = new NameScope(
       output = output.getOrElse(this.output),
       hiddenOutput = hiddenOutput.getOrElse(this.hiddenOutput),
-      isSubqueryRoot = isSubqueryRoot
+      scopeType = scopeType,
+      availableAliases = availableAliases.getOrElse(this.availableAliases),
+      queryBlockScope = queryBlockScope,
+      unaggregatedAccessOnlyIds =
+        unaggregatedAccessOnlyIds.getOrElse(this.unaggregatedAccessOnlyIds),
+      qualifiedAccessOnlyOutputIds =
+        qualifiedAccessOnlyOutputIds.getOrElse(this.qualifiedAccessOnlyOutputIds),
+      planIdTargetRegistry = planIdTargetRegistry.getOrElse(this.planIdTargetRegistry),
+      planLogger = planLogger,
+      lcaRegistryOverride = Some(lcaRegistry),
+      topAggregateExpressionsByAliasNameOverride = Some(topAggregateExpressionsByAliasName)
     )
+    newScope.canResolveNameByHiddenOutput = this.canResolveNameByHiddenOutput
+    newScope.shouldPreferHiddenOutput = this.shouldPreferHiddenOutput
+    newScope
   }
 
   /**
    * Given referenced attributes, returns all attributes that are referenced and missing from
-   * current output, but can be found in hidden output.
+   * current output, but can be found in hidden output. Non-qualified-access-only metadata columns
+   * are excluded - they are handled separately by [[InsertsMetadataColumns]].
    */
   def resolveMissingAttributesByHiddenOutput(
       referencedAttributes: HashMap[ExprId, Attribute]): Seq[Attribute] = {
@@ -241,8 +381,9 @@ class NameScope(
     hiddenOutput.foreach(
       attribute =>
         if (referencedAttributes.containsKey(attribute.exprId) &&
-          !attributesById.containsKey(attribute.exprId) &&
-          !distinctMissingAttributes.containsKey(attribute.exprId)) {
+          !outputById.containsKey(attribute.exprId) &&
+          !distinctMissingAttributes.containsKey(attribute.exprId) &&
+          !(attribute.isMetadataCol && !attribute.qualifiedAccessOnly)) {
           distinctMissingAttributes.put(attribute.exprId, attribute)
         }
     )
@@ -250,17 +391,119 @@ class NameScope(
   }
 
   /**
-   * Add a top level alias to the map so it can be used when resolving a grouping expression.
+   * Returns hidden attributes that a project list may legitimately restore. Project expressions
+   * may access qualified hidden columns, but cannot resurrect regular attributes removed by an
+   * earlier projection. The qualified `r.col1` reference below should resolve even though the
+   * `USING` join hides the right key:
+   *
+   * {{{
+   * SELECT r.col1
+   * FROM t AS l JOIN t AS r USING (col1);
+   * }}}
+   *
+   * However, `projected.select(df("col2"))` below should not resolve because the earlier project
+   * removed `col2` from its output:
+   *
+   * {{{
+   * val df = sql("SELECT 1 AS col1, 2 AS col2")
+   * val projected = df.select("col1")
+   * projected.select(df("col2"))
+   * }}}
    */
-  def addTopAggregateExpression(aliasedAggregateExpression: Alias): Unit = {
-    topAggregateExpressionsByAliasName.put(
-      aliasedAggregateExpression.name,
-      aliasedAggregateExpression
-    )
+  def resolveMissingAttributesByHiddenOutputForProjectList(
+      referencedAttributes: HashMap[ExprId, Attribute]): Seq[Attribute] = {
+    resolveMissingAttributesByHiddenOutput(referencedAttributes).filter(_.qualifiedAccessOnly)
   }
 
   /**
-   * Expand the [[UnresolvedStar]]. The expected use case for this method is star expansion inside
+   * Add a top level alias to the map so it can be used when resolving a grouping expression. We
+   * store [[Alias]]es with a same name in a list related to it as the order of the definition of
+   * the aliases in the aggregate expressions list is important (first one should be used for
+   * resolution in group by alias case). Example:
+   *
+   * {{{ SELECT col1 as a, col2 AS a FROM values('a', 'b') GROUP BY col2, a; }}}
+   *
+   * `a` from the grouping expressions should be resolved as `col1` (as it comes before `col2 AS a`
+   * in the aggregate expressions list). Plan looks like:
+   *
+   * Aggregate [col2#2, col1#1], [col1#1 AS a#3, col2#2 AS a#4]
+   * +- LocalRelation [col1#1, col2#2]
+   */
+  def addTopAggregateExpression(aliasedAggregateExpression: Alias): Unit = {
+    topAggregateExpressionsByAliasName
+      .computeIfAbsent(aliasedAggregateExpression.name, _ => new ArrayList[Alias])
+      .add(aliasedAggregateExpression)
+  }
+
+  /**
+   * Returns all the top-level aliases from [[Aggregate]] corresponding to this [[NameScope]]
+   * collected while resolving aggregate expressions. Used to resolve group by alias.
+   */
+  def getTopAggregateExpressionAliases: Seq[Alias] =
+    topAggregateExpressionsByAliasName.values.asScala.toSeq.flatMap(_.asScala)
+
+  /**
+   * Returns attribute with `expressionId` if `output` contains it. This is used to preserve
+   * nullability for resolved [[AttributeReference]].
+   */
+  def getAttributeById(expressionId: ExprId): Option[Attribute] =
+    Option(outputById.get(expressionId))
+
+  /**
+   * Returns attribute with `expressionId` if `hiddenOutput` contains it.
+   */
+  def getHiddenAttributeById(expressionId: ExprId): Option[Attribute] =
+    Option(hiddenAttributesById.get(expressionId))
+
+  /**
+   * Returns whether the operator outputs the attribute with `expressionId`, either in `output` or
+   * in `qualifiedAccessOnlyOutputIds`.
+   */
+  def isOperatorOutput(expressionId: ExprId): Boolean =
+    outputById.containsKey(expressionId) || qualifiedAccessOnlyOutputIds.contains(expressionId)
+
+  /**
+   * Returns the attributes from `hiddenOutput` whose ids are in `qualifiedAccessOnlyOutputIds`, in
+   * `hiddenOutput` order.
+   */
+  def qualifiedAccessOnlyOutput: Seq[Attribute] =
+    if (qualifiedAccessOnlyOutputIds.isEmpty) {
+      Seq.empty
+    } else {
+      hiddenOutput.filter(attribute => qualifiedAccessOnlyOutputIds.contains(attribute.exprId))
+    }
+
+  /**
+   * Return all the explicitly outputted expression IDs. Hidden or metadata output are not included.
+   */
+  def getOutputIds: Set[ExprId] = {
+    output.map(_.exprId).toSet
+  }
+
+  /**
+   * Registers an [[Alias]] that is present in this [[NameScope]].
+   */
+  def registerAlias(alias: Alias): Unit = {
+    availableAliases.put(alias.exprId, alias)
+    availableAliasesNameLookup.put(alias.name, alias)
+  }
+
+  /**
+   * Clears the set of available aliases.
+   */
+  def clearAvailableAliases(): Unit = {
+    availableAliases.clear()
+    availableAliasesNameLookup.clear()
+  }
+
+  /**
+   * Returns true if an [[Alias]] with given name exists in current [[NameScope]].
+   */
+  def hasAvailableAliasWithName(aliasName: String): Boolean =
+    availableAliasesNameLookup.contains(aliasName)
+
+  /**
+   * Expand the [[Star]]. The expected use case for this method is star expansion inside
    * [[Project]].
    *
    * Star without a target:
@@ -297,18 +540,70 @@ class NameScope(
    * SELECT concat_ws('', *) AS result FROM VALUES (1, 2, 3);
    * }}}
    *
-   * Also, see [[UnresolvedStarBase.expandStar]] for more details.
+   * Also, see [[Star.expandStar]] for more details.
    */
-  def expandStar(unresolvedStar: UnresolvedStar): Seq[NamedExpression] = {
+  def expandStar(unresolvedStar: Star): Seq[NamedExpression] = {
     unresolvedStar.expandStar(
-      childOperatorOutput = output,
-      childOperatorMetadataOutput = hiddenOutput,
-      resolve =
-        (nameParts, nameComparator) => attributesForResolution.resolve(nameParts, nameComparator),
-      suggestedAttributes = output,
-      resolver = nameComparator,
-      cleanupNestedAliasesDuringStructExpansion = true
+      ExpandStarParameters(
+        childOperatorOutput = output,
+        childOperatorMetadataOutput = hiddenOutput,
+        resolve = (nameParts, comparator) => resolveNameInStarExpansion(nameParts, comparator),
+        suggestedAttributes = output,
+        resolver = nameComparator,
+        cleanupNestedAliasesDuringStructExpansion = true
+      )
     )
+  }
+
+  /**
+   * Checks whether the given [[Star]] can be resolved in this scope without performing the actual
+   * expansion. This is used to decide whether to attempt outer scope expansion: if the star can
+   * be resolved in the current scope, there is no need to probe outer scopes.
+   *
+   * For targeted stars (e.g. `t1.*`), this checks whether the target is resolvable as either a
+   * table qualifier or a struct name. Untargeted stars and other [[Star]] subtypes always resolve
+   * in the current scope (untargeted stars expand to the full output, and other subtypes like
+   * [[UnresolvedRegex]] are handled directly by [[expandStar]]).
+   */
+  def canExpandStarFromCurrentScope(star: Star): Boolean = {
+    star match {
+      case starBase: UnresolvedStarBase if starBase.target.isDefined =>
+        isStarQualifiedByTable(starBase) ||
+          resolveNameInStarExpansion(starBase.target.get, nameComparator).isDefined
+      case _ => true
+    }
+  }
+
+  /**
+   * Returns true if star has target and it's a table (not struct). E.g. `path.to.table.*`
+   */
+  def isStarQualifiedByTable(unresolvedStar: UnresolvedStarBase): Boolean = {
+    unresolvedStar.isQualifiedByTable(
+      childOperatorOutput = output,
+      resolver = nameComparator
+    )
+  }
+
+  /**
+   * Find attributes in this [[NameScope]] that match a provided one-part `name`.
+   *
+   * This method is simpler and more lightweight than [[resolveMultipartName]], because here we
+   * just return all the attributes matched by the one-part `name`. This is only suitable
+   * for situations where name _resolution_ is not required (e.g. accessing struct fields
+   * from the lower operator's output).
+   *
+   * For example, this method is used to look up attributes to match a specific [[View]] schema.
+   * See [[ExpressionResolver.resolveGetViewColumnByNameAndOrdinal]] for more info on view column
+   * lookup.
+   *
+   * We are relying on a simple [[IdentifierMap]] to perform that work, since we just need to match
+   * one-part name from the lower operator's output here.
+   */
+  def findAttributesByName(name: String): Seq[Attribute] = {
+    attributesByName.get(name) match {
+      case Some(attributes) => attributes.toSeq
+      case None => Seq.empty
+    }
   }
 
   /**
@@ -387,8 +682,9 @@ class NameScope(
    * }}}
    *
    * Name resolution can be done using the hidden output for certain operators (e.g [[Sort]],
-   * [[Filter]]). This is indicated by `canResolveNameByHiddenOutput` which is passed from
-   * [[ExpressionResolver.resolveAttribute]] based on the parent operator.
+   * [[Filter]], [[RepartitionByExpression]]). This is indicated by the scope-level
+   * [[canResolveNameByHiddenOutput]] flag, set via [[markScopeForHaving]], [[markScopeForSort]],
+   * or directly by the corresponding operator resolver.
    * Example:
    *
    * {{{
@@ -396,55 +692,99 @@ class NameScope(
    * SELECT col1 FROM VALUES(1, 2) ORDER BY col2;
    * }}}
    *
+   * When resolving [[Sort]], [[SortOrder]] expressions should first be attempted to be resolved
+   * by table columns in project list and only then by aliases from the project list.
+   * For example, in the following query:
+   *
+   * {{{ SELECT 1 AS col1, col1 FROM VALUES(1) ORDER BY col1 }}}
+   *
+   * Even though there is ambiguity with the name `col1`, the [[SortOrder]] expression should be
+   * resolved as a table column from the project list and not throw [[AMBIGUOUS_REFERENCE]].
+   *
    * The names in [[Aggregate.groupingExpressions]] can reference
-   * [[Aggregate.aggregateExpressions]] aliases. `canReferenceAggregateExpressionAliases` will be
-   * true when we are resolving the grouping expressions.
+   * [[Aggregate.aggregateExpressions]] aliases. `parameters.canReferenceAggregateExpressionAliases`
+   * will be true when we are resolving the grouping expressions. This is called "GROUP BY alias".
    * Example:
    *
-   * {{ SELECT col1 + col2 AS a FROM VALUES (1, 2) GROUP BY a; }}}
+   * {{{ SELECT col1 + col2 AS a FROM VALUES (1, 2) GROUP BY a; }}}
    *
-   * We are relying on the [[AttributeSeq]] to perform that work, since it requires complex
-   * resolution logic involving nested field extraction and multipart name matching.
+   * GROUP BY alias can only resolve one-part names. Nested field extraction is not supported in
+   * that case:
    *
-   * Also, see [[AttributeSeq.resolve]] for more details.
+   * {{{
+   * -- `a.f1` won't be resolved here
+   * SELECT col1 AS a FROM VALUES (NAMED_STRUCT('f1', 1)) GROUP BY a.f1;
+   * }}}
+   *
+   * In case we are resolving names in expression trees from HAVING or ORDER BY on top of
+   * [[Aggregate]], we are able to resolve hidden attributes only if those are present in grouping
+   * expressions, or if the reference itself is under an [[AggregateExpression]]. In the latter
+   * case `canReferenceAggregatedAccessOnlyAttributes` will be true, and all the attributes from
+   * `hiddenOutput` will be used instead of the former case where we don't use attributes marked as
+   * `aggregatedAccessOnly`. Consider the following example:
+   *
+   * {{{
+   * -- This succeeds, because `col2` is in the grouping expressions.
+   * SELECT COUNT(col1) FROM t1 GROUP BY col1, col2 ORDER BY col2;
+   *
+   * -- This fails, because `col2` is not in the grouping expressions.
+   * SELECT COUNT(col1) FROM t1 GROUP BY col1 ORDER BY col2;
+   *
+   * -- This succeeds, despite the fact that `col2` is not in the grouping expressions.
+   * -- Such references are allowed under an aggregate expression (MAX).
+   * SELECT COUNT(col1) FROM t1 GROUP BY col1 ORDER BY MAX(col2);
+   * }}}
+   *
+   * Spark is being smart about name resolution and prioritizes candidates from output levels that
+   * can actually be resolved, even though that output level might not be the first choice.
+   * For example, ORDER BY clause prefers attributes from SELECT list (namely, aliases) over table
+   * columns from below. However, if attributes on the SELECT level have name ambiguity or other
+   * issues, Spark will try to resolve the name using the table columns from below. Examples:
+   *
+   * {{{
+   * CREATE TABLE t1 (col1 INT);
+   * CREATE TABLE t2 (col1 STRUCT<field: INT>);
+   *
+   * -- Main output is ambiguous, so col1 from t1 is used for sorting.
+   * SELECT 1 AS col1, 2 AS col1 FROM t1 ORDER BY col1;
+   *
+   * -- col1 from main output does not have `field`, so struct field of col1 from t2 is used for
+   * -- sorting.
+   * SELECT 1 AS col1 FROM t2 ORDER BY col1.field;
+   * }}}
+   *
+   * This is achieved using candidate prioritization mechanism in [[pickSuitableCandidates]].
+   *
+   * We are relying on the [[AttributeSeq]] to perform name resolution, since it requires complex
+   * resolution logic involving nested field extraction and multipart name matching. See
+   * [[AttributeSeq.resolve]] for more details.
    */
   def resolveMultipartName(
       multipartName: Seq[String],
-      canLaterallyReferenceColumn: Boolean = true,
-      canReferenceAggregateExpressionAliases: Boolean = false,
-      canResolveNameByHiddenOutput: Boolean = false): NameTarget = {
-
+      parameters: NameResolutionParameters = NameResolutionParameters()): NameTarget = {
     val resolvedMultipartName: ResolvedMultipartName =
       tryResolveMultipartNameByOutput(
-        multipartName,
-        nameComparator,
-        attributesForResolution,
-        canResolveByProposedAttributes = true
-      ).orElse(
-          tryResolveMultipartNameByOutput(
-            multipartName,
-            nameComparator,
-            metadataAttributesForResolution,
-            canResolveByProposedAttributes = true
-          )
-        )
-        .orElse(
-          tryResolveMultipartNameByOutput(
-            multipartName,
-            nameComparator,
-            hiddenAttributesForResolution,
-            canResolveByProposedAttributes = canResolveNameByHiddenOutput
-          )
-        )
+        multipartName = multipartName,
+        nameComparator = nameComparator,
+        canResolveNameByHiddenOutput = canResolveNameByHiddenOutput,
+        shouldPreferHiddenOutput = shouldPreferHiddenOutput,
+        canReferenceAggregatedAccessOnlyAttributes =
+          parameters.canReferenceAggregatedAccessOnlyAttributes,
+        extractValueExtractionKey = parameters.extractValueExtractionKey
+      ).orElse(tryResolveMissingOptionalFieldByOutput(multipartName, parameters))
         .orElse(tryResolveMultipartNameAsLiteralFunction(multipartName))
         .orElse(
           tryResolveMultipartNameAsLateralColumnReference(
             multipartName,
-            canLaterallyReferenceColumn
+            parameters.canLaterallyReferenceColumn,
+            parameters.optionalNamePartIndices
           )
         )
         .orElse(
-          tryResolveAttributeAsGroupByAlias(multipartName, canReferenceAggregateExpressionAliases)
+          tryResolveAttributeAsGroupByAlias(
+            multipartName,
+            parameters.canReferenceAggregateExpressionAliases
+          )
         )
         .getOrElse(ResolvedMultipartName(candidates = Seq.empty, referencedAttribute = None))
 
@@ -467,68 +807,292 @@ class NameScope(
   }
 
   /**
-   * Find attributes in this [[NameScope]] that match a provided one-part `name`.
-   *
-   * This method is simpler and more lightweight than [[resolveMultipartName]], because here we
-   * just return all the attributes matched by the one-part `name`. This is only suitable
-   * for situations where name _resolution_ is not required (e.g. accessing struct fields
-   * from the lower operator's output).
-   *
-   * For example, this method is used to look up attributes to match a specific [[View]] schema.
-   * See [[ExpressionResolver.resolveGetViewColumnByNameAndOrdinal]] for more info on view column
-   * lookup.
-   *
-   * We are relying on a simple [[IdentifierMap]] to perform that work, since we just need to match
-   * one-part name from the lower operator's output here.
+   * Returns the attributes that [[resolveMultipartName]] matches multipart names against,
+   * regardless of whether they can be referenced in the current clause, in the groups that
+   * [[tryResolveMultipartNameByOutput]] tries one after the other: the main output, the metadata
+   * columns, and the hidden output if this scope is marked for hidden output resolution (like in
+   * [[resolveMultipartName]], see [[canResolveNameByHiddenOutput]]). For example, used to find the
+   * first name part of an optional reference such as `t.col?` that does not resolve, see
+   * `OptionalReferences.firstUnmatchedNamePartIndex`.
    */
-  def findAttributesByName(name: String): Seq[Attribute] = {
-    attributesByName.get(name) match {
-      case Some(attributes) => attributes.toSeq
-      case None => Seq.empty
+  def attributeGroupsForNameMatching(): Seq[Seq[Attribute]] = {
+    val attributes = attributesForResolution.attrs
+    val hiddenAttributes = if (canResolveNameByHiddenOutput) {
+      getHiddenOutputCandidates(attributes, canReferenceAggregatedAccessOnlyAttributes = true)
+    } else {
+      Seq.empty
+    }
+    Seq(getMainOutputCandidates(attributes), getMetadataOutputCandidates(attributes),
+      hiddenAttributes)
+  }
+
+  /**
+   * Try resolve [[multipartName]] using attributes from a relevant operator output. This algorithm
+   * splits candidates from [[attributesForResolution]] into several groups and picks the best match
+   * ensuring that there's no choice ambiguity.
+   *
+   * Detailed flow:
+   * 1. Match the given [[multipartName]] using
+   *   [[attributesForResolution.getCandidatesForResolution]] and get a subset of candidates for
+   *   that name.
+   * 2. If nested fields were inferred during the name matching process, we are dealing with
+   *   struct/map/array field/element extraction. Further narrow down those attributes that are
+   *   suitable for field extraction using [[ExtractValue.isExtractable]]. For grouping analytics,
+   *   Expand-output grouping attributes in [[unaggregatedAccessOnlyIds]] are also excluded inside
+   *   aggregate expressions so the pre-Expand originals resolve instead. We can safely do both
+   *   right away, because nested fields cannot be applied to non-recursive data types and
+   *   unaggregated-access-only attributes never appear in metadata output.
+   * 3. Triage the candidates into several groups: main output, metadata output and hidden output.
+   *   Main output is the topmost output of a relevant operator (actual SELECT list).
+   *   Metadata output is a special qualified-access only output which originates from
+   *   [[NaturalJoin]] or [[UsingJoin]] and can only be accessed by a qualified multipart name. If
+   *   we have it, it means that [[attributesForResolution.getCandidatesForResolution]] inferred a
+   *   qualified attribute name. Hidden output is only used if [[canResolveNameByHiddenOutput]] is
+   *   specified (in ORDER BY and HAVING clauses). These attributes can sometimes be accessed from
+   *   below in relation to the relevant operator - the attributes are not explicitly mentioned in
+   *   a SELECT clause, but SQL language rules still allow referencing them. Not all hidden
+   *   attributes can be referenced if we are dealing with an [[Aggregate]] - only those that are
+   *   part of grouping expressions, or if we are resolving a name under an aggregate function (if
+   *   [[canReferenceAggregatedAccessOnlyAttributes]] is specified).
+   * 4. Infer the right resolution priority depending on [[canResolveNameByHiddenOutput]] and
+   *   [[shouldPreferHiddenOutput]] flag values. These flags are set depending on the operator
+   *   in which context we are currently resolving the [[multipartName]]. For example, ORDER BY
+   *   clause prefers attributes from SELECT list over lower attributes from the table, but HAVING
+   *   clause has the opposite rules.
+   * 5. Pick the best suitable candidates using [[pickSuitableCandidates]]. We prioritize candidates
+   *   that have exactly 1 match for the [[multipartName]], because other options would fail.
+   *   If there was a single match, we return [[ResolvedMultipartName]] with that attribute, and
+   *   multipart name resolution process succeeds. If none of the options are suitable, we fall
+   *   back to the main output and either return [[ResolvedMultipartName]] with multiple candidates
+   *   from that main output to throw a descriptive [[AMBIGUOUS_REFERENCE]] error later or return
+   *   [[None]] to continue the name resolution process using other sources.
+   *
+   * This algorithm is incomplete and completely covers just the SQL scenarios. DataFrame
+   * programs can prioritize several layers of [[Project]] outputs if several nested
+   * `.select(...)` calls have conflicting attributes.
+   */
+  private def tryResolveMultipartNameByOutput(
+      multipartName: Seq[String],
+      nameComparator: NameComparator,
+      canResolveNameByHiddenOutput: Boolean,
+      shouldPreferHiddenOutput: Boolean,
+      canReferenceAggregatedAccessOnlyAttributes: Boolean,
+      extractValueExtractionKey: Option[Expression]): Option[ResolvedMultipartName] = {
+    val (candidates, nestedFields) =
+      getCandidatesForResolution(multipartName, canReferenceAggregatedAccessOnlyAttributes)
+
+    val mainOutputCandidates = getMainOutputCandidates(candidates)
+    val metadataOutputCandidates = getMetadataOutputCandidates(candidates)
+
+    val resolutionOrder = if (canResolveNameByHiddenOutput) {
+      val hiddenOutputCandidates =
+        getHiddenOutputCandidates(candidates, canReferenceAggregatedAccessOnlyAttributes)
+
+      if (shouldPreferHiddenOutput) {
+        Seq(
+          CandidatesForResolution(hiddenOutputCandidates, OutputType.Hidden),
+          CandidatesForResolution(mainOutputCandidates, OutputType.Main),
+          CandidatesForResolution(metadataOutputCandidates, OutputType.Metadata)
+        )
+      } else {
+        Seq(
+          CandidatesForResolution(mainOutputCandidates, OutputType.Main),
+          CandidatesForResolution(metadataOutputCandidates, OutputType.Metadata),
+          CandidatesForResolution(hiddenOutputCandidates, OutputType.Hidden)
+        )
+      }
+    } else {
+      Seq(
+        CandidatesForResolution(mainOutputCandidates, OutputType.Main),
+        CandidatesForResolution(metadataOutputCandidates, OutputType.Metadata)
+      )
+    }
+
+    val suitableCandidates = pickSuitableCandidates(
+      resolutionOrder = resolutionOrder,
+      fallbackCandidates = CandidatesForResolution(mainOutputCandidates, OutputType.Main),
+      nestedFields = nestedFields,
+      extractValueExtractionKey = extractValueExtractionKey
+    )
+
+    val resolvedCandidates = attributesForResolution.resolveCandidates(
+      multipartName,
+      nameComparator,
+      suitableCandidates.attributes,
+      nestedFields
+    )
+
+    if (resolvedCandidates.nonEmpty) {
+      planLogger.logNameResolutionEvent(
+        multipartName,
+        resolvedCandidates,
+        s"From ${suitableCandidates.outputType} output"
+      )
+
+      Some(
+        ResolvedMultipartName(
+          candidates = resolvedCandidates,
+          referencedAttribute = None
+        )
+      )
+    } else {
+      None
     }
   }
 
   /**
-   * Returns attribute with `expressionId` if `output` contains it. This is used to preserve
-   * nullability for resolved [[AttributeReference]].
+   * Resolves the optional name `multipartName` that [[tryResolveMultipartNameByOutput]] could not
+   * resolve, if it matches columns of the output and none of them has the nested fields of the
+   * name, outside of ORDER BY. The result is NULL if the field that the only matching column does
+   * not have is optional, and all the matching columns, for the ambiguity error, if there are
+   * several. This mirrors the fixed-point analyzer, for which the error of the same name without
+   * `?` is final in that case. In ORDER BY, which falls back from the SELECT list to the columns
+   * of the FROM clause, the method returns None.
+   *
+   * {{{
+   *   -- `t.addr` has no field `zip`, so `addr.zip?` is NULL instead of the field of the alias.
+   *   SELECT named_struct('zip', '1') AS addr, addr.zip? FROM t;
+   * }}}
    */
-  def getAttributeById(expressionId: ExprId): Option[Attribute] =
-    Option(attributesById.get(expressionId))
-
-  /**
-   * Returns attribute with `expressionId` if `hiddenOutput` contains it.
-   */
-  def getHiddenAttributeById(expressionId: ExprId): Option[Attribute] =
-    Option(hiddenAttributesById.get(expressionId))
-
-  private def tryResolveMultipartNameByOutput(
+  private def tryResolveMissingOptionalFieldByOutput(
       multipartName: Seq[String],
-      nameComparator: NameComparator,
-      attributesForResolution: AttributeSeq,
-      canResolveByProposedAttributes: Boolean): Option[ResolvedMultipartName] = {
-    if (canResolveByProposedAttributes) {
+      parameters: NameResolutionParameters): Option[ResolvedMultipartName] = {
+    if (parameters.optionalNamePartIndices.isEmpty || parameters.resolvingSortOrder) {
+      None
+    } else {
       val (candidates, nestedFields) =
         attributesForResolution.getCandidatesForResolution(multipartName, nameComparator)
-      val resolvedCandidates = attributesForResolution.resolveCandidates(
-        multipartName,
-        nameComparator,
-        candidates,
-        nestedFields
-      )
+      val outputCandidates = Seq(
+        getMainOutputCandidates(candidates),
+        getMetadataOutputCandidates(candidates)
+      ).find(_.nonEmpty).getOrElse(Seq.empty)
+      val resolvedCandidates = if (nestedFields.isEmpty || outputCandidates.isEmpty) {
+        Seq.empty
+      } else {
+        try {
+          attributesForResolution.resolveCandidates(
+            multipartName,
+            nameComparator,
+            outputCandidates,
+            nestedFields,
+            parameters.optionalNamePartIndices
+          )
+        } catch {
+          // The name does not resolve to a field of these columns, e.g. because a field that a
+          // column does not have is not optional. Like for a name without `?`, the other ways to
+          // resolve the name are tried next.
+          case _: AnalysisException => Seq.empty
+        }
+      }
       if (resolvedCandidates.nonEmpty) {
         Some(ResolvedMultipartName(candidates = resolvedCandidates, referencedAttribute = None))
       } else {
         None
       }
-    } else {
-      None
     }
+  }
+
+  private def getCandidatesForResolution(
+      multipartName: Seq[String],
+      canReferenceAggregatedAccessOnlyAttributes: Boolean): (Seq[Attribute], Seq[String]) = {
+    val (candidates, nestedFields) =
+      attributesForResolution.getCandidatesForResolution(multipartName, nameComparator)
+
+    val extractableCandidates = if (nestedFields.nonEmpty) {
+      candidates.filter { attribute =>
+        ExtractValue.isExtractable(
+          attribute = attribute,
+          nestedFields = nestedFields,
+          resolver = nameComparator
+        )
+      }
+    } else {
+      candidates
+    }
+
+    val filteredCandidates = if (canReferenceAggregatedAccessOnlyAttributes) {
+      extractableCandidates.filter { attribute =>
+        !unaggregatedAccessOnlyIds.contains(attribute.exprId)
+      }
+    } else {
+      extractableCandidates
+    }
+
+    (filteredCandidates, nestedFields)
+  }
+
+  private def getMainOutputCandidates(candidates: Seq[Attribute]): Seq[Attribute] = {
+    candidates.filter { attribute =>
+      outputById.containsKey(attribute.exprId)
+    }
+  }
+
+  private def getMetadataOutputCandidates(candidates: Seq[Attribute]): Seq[Attribute] = {
+    candidates.filter { element =>
+      !outputById.containsKey(element.exprId) &&
+      (element.qualifiedAccessOnly || element.isMetadataCol)
+    }
+  }
+
+  private def getHiddenOutputCandidates(
+      candidates: Seq[Attribute],
+      canReferenceAggregatedAccessOnlyAttributes: Boolean): Seq[Attribute] = {
+    candidates.filter { attribute =>
+      !availableAliases.containsKey(attribute.exprId) &&
+      (canReferenceAggregatedAccessOnlyAttributes || !attribute.aggregatedAccessOnly)
+    }
+  }
+
+  private def pickSuitableCandidates(
+      resolutionOrder: Seq[CandidatesForResolution],
+      fallbackCandidates: CandidatesForResolution,
+      nestedFields: Seq[String],
+      extractValueExtractionKey: Option[Expression]): CandidatesForResolution = {
+    resolutionOrder
+      .collectFirst {
+        case candidates
+            if canPickFromAttributes(
+              attributes = candidates.attributes,
+              extractValueExtractionKey = extractValueExtractionKey,
+              nestedFields = nestedFields
+            ) =>
+          candidates
+      }
+      .getOrElse(fallbackCandidates)
+  }
+
+  /**
+   * Returns true if an attribute can be picked from the given `attributes` sequence. An attribute
+   * can be picked if both these conditions are met:
+   *  - there's exactly one candidate attribute in the sequence;
+   *  - if we are currently resolving `UnresolvedExtractValue`, the candidate attribute must be of
+   *    extractable type;
+   */
+  private def canPickFromAttributes(
+      attributes: Seq[Attribute],
+      extractValueExtractionKey: Option[Expression],
+      nestedFields: Seq[String]): Boolean = {
+    attributes.size == 1 && (
+      extractValueExtractionKey.isEmpty ||
+      ExtractValue.isExtractable(
+        attribute = attributes.head,
+        nestedFields = nestedFields,
+        extractorKey = extractValueExtractionKey,
+        resolver = nameComparator
+      )
+    )
   }
 
   private def tryResolveMultipartNameAsLiteralFunction(
       multipartName: Seq[String]): Option[ResolvedMultipartName] = {
     val literalFunction = LiteralFunctionResolution.resolve(multipartName).toSeq
     if (literalFunction.nonEmpty) {
+      planLogger.logNameResolutionEvent(
+        multipartName,
+        literalFunction,
+        "As literal function"
+      )
+
       Some(ResolvedMultipartName(candidates = literalFunction, referencedAttribute = None))
     } else {
       None
@@ -537,7 +1101,8 @@ class NameScope(
 
   private def tryResolveMultipartNameAsLateralColumnReference(
       multipartName: Seq[String],
-      canLaterallyReferenceColumn: Boolean): Option[ResolvedMultipartName] = {
+      canLaterallyReferenceColumn: Boolean,
+      optionalNamePartIndices: Set[Int]): Option[ResolvedMultipartName] = {
     val (candidatesForLca, nestedFields, referencedAttribute) =
       if (canLaterallyReferenceColumn) {
         getLcaCandidates(multipartName)
@@ -549,9 +1114,16 @@ class NameScope(
       multipartName,
       nameComparator,
       candidatesForLca,
-      nestedFields
+      nestedFields,
+      optionalNamePartIndices
     )
     if (resolvedCandidatesForLca.nonEmpty) {
+      planLogger.logNameResolutionEvent(
+        multipartName,
+        resolvedCandidatesForLca,
+        "As LCA"
+      )
+
       Some(
         ResolvedMultipartName(
           candidates = resolvedCandidatesForLca,
@@ -566,14 +1138,23 @@ class NameScope(
   private def tryResolveAttributeAsGroupByAlias(
       multipartName: Seq[String],
       canReferenceAggregateExpressionAliases: Boolean): Option[ResolvedMultipartName] = {
-    if (canReferenceAggregateExpressionAliases) {
+    if (canReferenceAggregateExpressionAliases && multipartName.size == 1) {
       topAggregateExpressionsByAliasName.get(multipartName.head) match {
         case None =>
           None
-        case Some(alias) =>
+        case Some(aliasList) =>
+          val alias = aliasList.get(0)
+          val candidates = Seq(alias.child)
+
+          planLogger.logNameResolutionEvent(
+            multipartName,
+            candidates,
+            "As grouping expression alias"
+          )
+
           Some(
             ResolvedMultipartName(
-              candidates = Seq(alias.child),
+              candidates = candidates,
               referencedAttribute = None,
               aliasMetadata = Some(alias.metadata)
             )
@@ -628,19 +1209,42 @@ class NameScope(
 
     result
   }
+
+  /**
+   * Resolves a struct star target against visible output first, then eligible metadata output.
+   * This prevents metadata from making a visible struct with the same name ambiguous.
+   */
+  private def resolveNameInStarExpansion(
+      nameParts: Seq[String],
+      nameComparator: NameComparator): Option[NamedExpression] = {
+    val attributesForResolution = AttributeSeq.fromNormalOutput(output)
+    attributesForResolution.resolve(nameParts, nameComparator).orElse {
+      val metadataAttributesForResolution =
+        new AttributeSeq(getMetadataOutputCandidates(hiddenOutput))
+      metadataAttributesForResolution.resolve(nameParts, nameComparator)
+    }
+  }
 }
 
 /**
  * The [[NameScopeStack]] is a stack of [[NameScope]]s managed by the [[Resolver]]. Usually the
  * current scope is used for name resolution, but in case of correlated subqueries we can lookup
  * names in the parent scopes. Low-level scope creation is managed internally, and only high-level
- * api like [[withNewScope]] is available to the resolvers. Freshly-created [[NameScopeStack]]
- * contains an empty root [[NameScope]], which in the context of [[Resolver]] corresponds to the
- * query output.
+ * api like [[pushScope]] and [[popScope]] is available to the resolvers. Freshly-created
+ * [[NameScopeStack]] contains an empty root [[NameScope]], which in the context of [[Resolver]]
+ * corresponds to the query output.
  */
-class NameScopeStack extends SQLConfHelper {
+class NameScopeStack(
+    tempVariableManager: TempVariableManager,
+    catalogManager: CatalogManager,
+    subqueryRegistry: SubqueryRegistry,
+    queryBlockScopes: QueryBlockScopeStack,
+    planLogger: PlanLogger = new PlanLogger)
+    extends SQLConfHelper {
   private val stack = new ArrayDeque[NameScope]
-  stack.push(new NameScope)
+  stack.push(new NameScope(queryBlockScope = queryBlockScopes.current, planLogger = planLogger))
+
+  private val variableResolution = new VariableResolution(tempVariableManager, catalogManager)
 
   /**
    * Get the current scope, which is a default choice for name resolution.
@@ -650,11 +1254,15 @@ class NameScopeStack extends SQLConfHelper {
   }
 
   /**
-   * Completely overwrite the current scope state with operator `output` and `hiddenOutput`. If
-   * `hiddenOutput` is not provided, preserve the previous `hiddenOutput`. Additionally, update
-   * nullabilities of attributes in hidden output from new output, so that if attribute was
-   * nullable in either old hidden output or new output, it must stay nullable in new hidden
-   * output as well.
+   * Completely overwrite the current scope state with operator `output`, `hiddenOutput`,
+   * `availableAliases` and `qualifiedAccessOnlyOutputIds`. If `hiddenOutput`, `availableAliases`
+   * or `qualifiedAccessOnlyOutputIds` are not provided, preserve the previous values.
+   * Additionally, update nullabilities of attributes in hidden output from new output, so that if
+   * attribute was nullable in either old hidden output or new output, it must stay nullable in new
+   * hidden output as well.
+   *
+   * Query-block-scoped state ([[Aggregate]] context, aggregate-list aliases) is held
+   * separately by [[QueryBlockScope]] and is not affected by this call.
    *
    * This method is called by the [[Resolver]] when we've calculated the output of an operator that
    * is being resolved. The new output is calculated based on the outputs of operator's children.
@@ -671,25 +1279,37 @@ class NameScopeStack extends SQLConfHelper {
    * however some operators just propagate the output of their children without any changes, so
    * we can omit this call for them (e.g. [[Filter]]).
    *
-   * This method should be preferred over [[withNewScope]].
+   * This method should be preferred over [[pushScope]].
    */
   def overwriteCurrent(
       output: Option[Seq[Attribute]] = None,
-      hiddenOutput: Option[Seq[Attribute]] = None): Unit = {
-    val hiddenOutputWithUpdatedNullabilities = updateNullabilitiesInHiddenOutput(
+      hiddenOutput: Option[Seq[Attribute]] = None,
+      availableAliases: Option[HashMap[ExprId, Alias]] = None,
+      planIdTargetRegistry: Option[PlanIdTargetRegistry] = None,
+      qualifiedAccessOnlyOutputIds: Option[HashSet[ExprId]] = None): Unit = {
+    val hiddenOutputWithUpdatedNullabilities = updateHiddenOutputProperties(
       output.getOrElse(stack.peek().output),
       hiddenOutput.getOrElse(stack.peek().hiddenOutput)
     )
-    val newScope = stack.pop.overwriteOutput(output, Some(hiddenOutputWithUpdatedNullabilities))
+
+    val newScope = stack.pop.overwrite(
+      output = output,
+      hiddenOutput = Some(hiddenOutputWithUpdatedNullabilities),
+      availableAliases = availableAliases,
+      qualifiedAccessOnlyOutputIds = qualifiedAccessOnlyOutputIds,
+      planIdTargetRegistry = planIdTargetRegistry
+    )
 
     stack.push(newScope)
   }
 
   /**
-   * Overwrites output of the current [[NameScope]] entry and:
-   *  1. extends hidden output with the provided output (only attributes that are not in the hidden
-   *  output are added). This is done because resolution of arguments can be done through certain
-   *  operators by hidden output. This use case is specific to Dataframe programs. Example:
+   * Overwrites `output` of the current [[NameScope]] entry and:
+   *  1. Extends hidden output with the provided output. For attributes that appear in both hidden
+   *  output and the provided output, the output version takes precedence. This ensures that the
+   *  hidden output carries the most up-to-date attribute properties from the current operator.
+   *  This is done because resolution of arguments can be done through certain operators by hidden
+   *  output. This use case is specific to Dataframe programs. Example:
    *
    *  {{{
    *  val df = (1 to 100).map { i => (i, i % 10, i % 2 == 0) }.toDF("a", "b", "c")
@@ -708,27 +1328,98 @@ class NameScopeStack extends SQLConfHelper {
    *  output we have to have both hidden output from the previous scope and the provided output.
    *  This is done for [[Project]] and [[Aggregate]] operators.
    *
-   *  2. updates nullabilities of attributes in hidden output from new output, so that if attribute
-   *  was nullable in either old hidden output or new output, it must stay nullable in new hidden
-   *  output as well.
+   *  2. updates properties of attributes in hidden output. This includes nullabilities and access
+   *  modes. See [[updateHiddenOutputProperties]] for more details.
+   *
+   *  When `stripMetadataFromHiddenOutput` is `true`, non-qualified-access-only metadata columns
+   *  (`isMetadataCol && !qualifiedAccessOnly`) are removed from hidden output before extending.
+   *  A regular `GROUP BY` retains its metadata grouping attributes so a query such as
+   *  `SELECT _metadata.*, COUNT(*) FROM t GROUP BY ALL ORDER BY _metadata.file_name` can resolve
+   *  the sort above the [[Aggregate]]. Grouping analytics instead use grouping attributes produced
+   *  by [[Expand]] with different expression IDs, so their original metadata attributes are not
+   *  retained here. This is used by operators that redefine their output schema (e.g.
+   *  [[Aggregate]], [[Pivot]]) where propagating raw metadata columns would be incorrect.
+   *
+   *  `qualifiedAccessOnlyOutputIds` is cleared, because the previous output stays only in hidden
+   *  output, unless `retainQualifiedAccessOnlyOutput` is `true`. Operators that output all
+   *  attributes of their child (e.g. [[BinBy]]) set it.
+   *
+   *  Query-block-scoped state ([[Aggregate]] context, aggregate-list aliases) is held
+   *  separately by [[QueryBlockScope]] and is not affected by this call.
+   *
+   * @param output The new output attributes for the current scope.
+   * @param groupingModifier Controls how hidden output attributes are tagged for access control
+   *   above an [[Aggregate]]. See [[GroupingModifier]] for details.
    */
-  def overwriteOutputAndExtendHiddenOutput(output: Seq[Attribute]): Unit = {
+  def overwriteOutputAndExtendHiddenOutput(
+      output: Seq[Attribute],
+      groupingModifier: GroupingModifier = GroupingModifier.NoGrouping,
+      stripMetadataFromHiddenOutput: Boolean = false,
+      retainQualifiedAccessOnlyOutput: Boolean = false): Unit = {
     val prevScope = stack.pop
-    val hiddenOutputWithUpdatedNullabilities =
-      updateNullabilitiesInHiddenOutput(output, prevScope.hiddenOutput)
-    val hiddenOutput = hiddenOutputWithUpdatedNullabilities ++ output.filter { attribute =>
-      prevScope.getHiddenAttributeById(attribute.exprId).isEmpty
+
+    val outputLookup = new HashMap[ExprId, Attribute](output.size)
+    output.foreach { attribute =>
+      outputLookup.put(attribute.exprId, attribute)
     }
-    val newScope = prevScope.overwriteOutput(
+
+    val regularGroupingAttributeIds = groupingModifier match {
+      case GroupingModifier.GroupBy(attributeIds) => Some(attributeIds)
+      case _ => None
+    }
+
+    val hiddenOutputWithStrippedMetadata = if (stripMetadataFromHiddenOutput) {
+      prevScope.hiddenOutput.filter(attribute =>
+        !attribute.isMetadataCol ||
+        attribute.qualifiedAccessOnly ||
+        regularGroupingAttributeIds.exists(_.contains(attribute.exprId))
+      )
+    } else {
+      prevScope.hiddenOutput
+    }
+
+    val refreshedHiddenOutput = hiddenOutputWithStrippedMetadata.map { attribute =>
+      outputLookup.get(attribute.exprId) match {
+        case null => attribute
+        case outputAttribute => outputAttribute
+      }
+    }
+
+    val hiddenOutputWithUpdatedProperties: Seq[Attribute] = updateHiddenOutputProperties(
+      output = output,
+      hiddenOutput = refreshedHiddenOutput,
+      groupingModifier = groupingModifier
+    )
+
+    val resultHiddenOutput = hiddenOutputWithUpdatedProperties ++ output.filter { attribute =>
+        prevScope.getHiddenAttributeById(attribute.exprId).isEmpty
+      }
+
+    val newUnaggregatedAccessOnlyIds = groupingModifier match {
+      case GroupingModifier.GroupingAnalytics(attributeIds) =>
+        val result = new HashSet[ExprId](attributeIds.size)
+        result.addAll(attributeIds)
+        Some(result)
+      case _ =>
+        None
+    }
+
+    val newScope = prevScope.overwrite(
       output = Some(output),
-      hiddenOutput = Some(hiddenOutput)
+      hiddenOutput = Some(resultHiddenOutput),
+      unaggregatedAccessOnlyIds = newUnaggregatedAccessOnlyIds,
+      qualifiedAccessOnlyOutputIds = if (retainQualifiedAccessOnlyOutput) {
+        None
+      } else {
+        Some(new HashSet[ExprId])
+      }
     )
 
     stack.push(newScope)
   }
 
   /**
-   * Execute `body` in a context of a fresh scope.
+   * Push a fresh scope to the stack.
    *
    * This method is called by the [[Resolver]] before recursing into the operator's child
    * resolution _only_ in cases where a fresh scope is required.
@@ -751,44 +1442,98 @@ class NameScopeStack extends SQLConfHelper {
    * all kinds of undefined behavior:
    *
    * {{{
-   * val resolvedLeftChild = withNewScope {
+   * pushScope()
+   * val resolvedLeftChild = try {
    *    resolve(unresolvedExcept.left)
+   * } finally {
+   *    popScope()
    * }
    *
    * // Right child should not see the left child's resolution data to avoid subtle bugs, so we
    * // create a fresh scope here.
    *
-   * val resolvedRightChild = withNewScope {
+   * pushScope()
+   * val resolvedRightChild = try {
    *    resolve(unresolvedExcept.right)
+   * } finally {
+   *    popScope()
    * }
    * }}}
    *
-   * After finishing execution of the body within the `withNewScope`, pops the stack. It also
-   * propagates `hiddenOutput` upwards because of name resolution by overwriting the current
-   * [[NameScope.hiddenOutput]] with the popped one. This is not done in case `withNewScope` was
-   * called in the context of subquery resolution (which is indicated by `isSubqueryRoot` flag),
-   * because we don't want to overwrite the existing `hiddenOutput` of the main plan.
-   *
-   * @param isSubqueryRoot Indicates that the current scope is a root of a subquery. This is used by
-   *   [[NameScopeStack.resolveMultipartName]] to detect the nearest outer scope.
+   * @param scopeType Indicates the type of this scope. See [[NameScopeType]] for details.
    */
-  def withNewScope[R](isSubqueryRoot: Boolean = false)(body: => R): R = {
-    stack.push(new NameScope(isSubqueryRoot = isSubqueryRoot))
-    try {
-      body
-    } finally {
-      val childScope = stack.pop()
-      if (stack.size() > 0 && !childScope.isSubqueryRoot) {
-        val currentScope = stack.pop()
-        stack.push(currentScope.overwriteOutput(hiddenOutput = Some(childScope.hiddenOutput)))
+  def pushScope(scopeType: NameScopeType = NameScopeType.Intermediate): Unit = {
+    stack.push(
+      new NameScope(
+        scopeType = scopeType,
+        queryBlockScope = queryBlockScopes.current,
+        planLogger = planLogger
+      )
+    )
+  }
+
+  /**
+   * After finishing the resolution after [[pushScope]], the caller needs to call [[popScope]] to
+   * clear the stack. We propagate `hiddenOutput`, `availableAliases` upwards because of name
+   * resolution by overwriting their current values with the popped ones, together with
+   * `qualifiedAccessOnlyOutputIds` that describe `hiddenOutput`. This is only done for
+   * [[NameScopeType.Intermediate]] scopes, which represent operators within the same query block
+   * (e.g., nested [[Project]] inside [[Filter]]) whose accumulated resolution state must be
+   * visible to subsequent sibling operators. [[NameScopeType.SubqueryRoot]] and
+   * [[NameScopeType.Opaque]] scopes do not propagate any state to the parent because they
+   * represent independent query blocks whose internal state should not leak out.
+   */
+  def popScope(): Unit = {
+    val childScope = stack.pop()
+    if (!stack.isEmpty && childScope.scopeType == NameScopeType.Intermediate) {
+      val currentScope = stack.pop()
+      stack.push(
+        currentScope.overwrite(
+          hiddenOutput = Some(childScope.hiddenOutput),
+          availableAliases = Some(childScope.availableAliases),
+          qualifiedAccessOnlyOutputIds = Some(childScope.qualifiedAccessOnlyOutputIds),
+          planIdTargetRegistry = Some(childScope.planIdTargetRegistry)
+        )
+      )
+    }
+  }
+
+  /**
+   * Move existing plan-id targets through the current operator and register the operator's tag.
+   *
+   * The plan id is read from `unresolvedOperator` because it is the authoritative carrier of
+   * [[LogicalPlan.PLAN_ID_TAG]]. Some operators (e.g. NATURAL/USING joins) resolve into a new node
+   * that already carries its own tag, and `copyTagsFrom` will not overwrite it, so the resolved
+   * node may not have the plan id even though the unresolved one does.
+   */
+  def updatePlanIdTargetsForCurrentOperator(unresolvedOperator: LogicalPlan): Unit = {
+    val registry = current.planIdTargetRegistry
+    val planId = unresolvedOperator.getTagValue(LogicalPlan.PLAN_ID_TAG)
+    if (!registry.isEmpty || planId.isDefined) {
+      val planIdHiddenOutput = sideChannelHiddenColumns(
+        output = current.output,
+        hiddenOutput = current.hiddenOutput
+      )
+      registry.advanceThroughOperator(
+        output = current.output,
+        hiddenOutput = planIdHiddenOutput
+      )
+      planId.foreach { id =>
+        registry.register(
+          planId = id,
+          output = current.output,
+          hiddenOutput = planIdHiddenOutput
+        )
       }
     }
   }
 
   /**
-   * Resolve multipart name into a [[NameTarget]] from current or outer scopes. Currently we only
-   * support one level of correlation, so we look up `multipartName` in current scope, and if the
-   * name was not found, we look it up in the nearest outer scope:
+   * Resolve multipart name into a [[NameTarget]]. The order is as follows:
+   * - Try current scope. See [[NameScope.resolveMultipartName]] for more details.
+   * - Try the closest outer scope. Only one level of correlation is supported.
+   * - Try to resolve `multipartName` as a session (temporary or scripting) variable. See
+   *   [[VariableResolution.resolveMultipartName]] for more details.
    *
    * {{{
    * -- 'a' is a simple lookup from the current scope.
@@ -831,7 +1576,7 @@ class NameScopeStack extends SQLConfHelper {
    * -- These examples fail with `UNRESOLVED_COLUMN`.
    * -- LCA in outer scope.
    * SELECT col1 AS a, (SELECT a + 1) AS b FROM VALUES (1);
-   * -- Aliased aggerate expression in outer scope.
+   * -- Aliased aggregate expression in outer scope.
    * SELECT col1 AS a FROM VALUES (1) GROUP BY a, (SELECT a + 1);
    * }}}
    *
@@ -843,95 +1588,495 @@ class NameScopeStack extends SQLConfHelper {
    * FROM
    *   VALUES (named_struct('f1', named_struct('f2', 1)));
    * }}}
+   *
+   * Examples of session variable resolution:
+   * {{{
+   * DECLARE a = 1;
+   *
+   * -- Resolves to variable `a`, returns 2.
+   * SELECT a + 1;
+   *
+   * -- Variables are looked up the last in the resolution order.
+   * -- Returns 10, because `a` is resolved as a column from the current scope.
+   * SELECT a FROM VALUES (10) t(a);
+   * -- Returns 1 row, because `a` is resolved as a column from the outer scope.
+   * SELECT * FROM VALUES (10, 10) t(a, b) WHERE b IN (SELECT a);
+   * }}}
    */
   def resolveMultipartName(
       multipartName: Seq[String],
-      canLaterallyReferenceColumn: Boolean = true,
-      canReferenceAggregateExpressionAliases: Boolean = false,
-      canResolveNameByHiddenOutput: Boolean = false): NameTarget = {
-    val nameTargetFromCurrentScope = current.resolveMultipartName(
-      multipartName,
-      canLaterallyReferenceColumn = canLaterallyReferenceColumn,
-      canReferenceAggregateExpressionAliases = canReferenceAggregateExpressionAliases,
-      canResolveNameByHiddenOutput = canResolveNameByHiddenOutput
-    )
+      parameters: NameResolutionParameters = NameResolutionParameters()): NameTarget = {
+    tryResolvePlanIdTaggedName(parameters).getOrElse {
+      val nameTargetFromCurrentScope = current.resolveMultipartName(multipartName, parameters)
 
-    if (nameTargetFromCurrentScope.candidates.nonEmpty) {
-      nameTargetFromCurrentScope
-    } else {
-      outer match {
-        case Some(outer) =>
-          val nameTarget = outer.resolveMultipartName(
-            multipartName,
-            canLaterallyReferenceColumn = false,
-            canReferenceAggregateExpressionAliases = false
+      if (nameTargetFromCurrentScope.candidates.nonEmpty) {
+        nameTargetFromCurrentScope
+      } else {
+        val nameTargetFromOuterScope = resolveMultipartNameFromOuterScope(
+          multipartName = multipartName,
+          parameters = NameResolutionParameters(
+            canResolveNameByHiddenOutput = parameters.canResolveNameByHiddenOutputInSubquery,
+            canReferenceAggregatedAccessOnlyAttributes =
+              parameters.canReferenceAggregatedAccessOnlyAttributes
+          )
+        )
+
+        if (nameTargetFromOuterScope.candidates.nonEmpty) {
+          nameTargetFromOuterScope
+        } else {
+          val nameTargetFromVariableResolution = resolveMultipartNameAsVariable(
+            multipartName = multipartName,
+            parameters = NameResolutionParameters(
+              restrictTempVariableResolutionToReferredNames =
+                parameters.restrictTempVariableResolutionToReferredNames,
+              resolvingExecuteImmediate = parameters.resolvingExecuteImmediate,
+              referredTempVariableNames = parameters.referredTempVariableNames,
+              optionalNamePartIndices = parameters.optionalNamePartIndices
+            )
           )
 
-          if (nameTarget.candidates.nonEmpty) {
-            nameTarget.copy(
-              isOuterReference = true,
-              candidates = nameTarget.candidates.map(wrapCandidateInOuterReference)
-            )
+          if (nameTargetFromVariableResolution.candidates.nonEmpty) {
+            nameTargetFromVariableResolution
           } else {
-            nameTargetFromCurrentScope
+            tryResolveOptionalReferenceAsNull(multipartName, parameters)
+              .getOrElse(nameTargetFromCurrentScope)
           }
-
-        case None =>
-          nameTargetFromCurrentScope
+        }
       }
     }
   }
 
   /**
-   * Find the nearest outer scope and return it if we are in a subquery.
+   * Expand a [[Star]] expression. The resolution strategy is:
+   *   1. If the current scope can resolve the star ([[NameScope.canExpandStarFromCurrentScope]]),
+   *      expand it there.
+   *   2. Otherwise, try to expand from the nearest outer scope ([[expandStarFromOuterScope]]),
+   *      wrapping results in [[OuterReference]].
+   *   3. If neither succeeds, fall back to [[NameScope.expandStar]] on the current scope solely
+   *      to throw the appropriate error with the correct context (e.g. available column names).
    */
-  private def outer: Option[NameScope] = {
-    var outerScope: Option[NameScope] = None
-
-    val iter = stack.iterator
-    while (iter.hasNext && !outerScope.isDefined) {
-      val scope = iter.next
-
-      if (scope.isSubqueryRoot && iter.hasNext) {
-        outerScope = Some(iter.next)
+  def expandStar(star: Star): Seq[NamedExpression] = {
+    if (current.canExpandStarFromCurrentScope(star)) {
+      current.expandStar(star)
+    } else {
+      val fromOuterScope = expandStarFromOuterScope(star)
+      if (fromOuterScope.nonEmpty) {
+        fromOuterScope
+      } else {
+        current.expandStar(star)
       }
     }
+  }
 
-    outerScope
+  /**
+   * Resolve a DataFrame plan-id-tagged [[UnresolvedAttribute]] against the current scope's
+   * [[PlanIdTargetRegistry]].
+   *
+   * Returns `None` -- falling through to the normal name-resolution path -- when there is no
+   * plan-id-tagged attribute to resolve, or when the plan id matched a target but the column did
+   * not resolve there (`MatchedWithoutCandidate`). The fall-through lets a `Sort`/`Filter` above
+   * recover the reference from the hidden output, while a bare projection still fails it. Throws
+   * `CANNOT_RESOLVE_DATAFRAME_COLUMN` when no target matches the plan id.
+   */
+  private def tryResolvePlanIdTaggedName(
+      parameters: NameResolutionParameters): Option[NameTarget] = {
+    parameters.planIdTaggedAttribute match {
+      case Some(unresolvedAttribute) =>
+        unresolvedAttribute.getTagValue(LogicalPlan.PLAN_ID_TAG) match {
+          case Some(planId) =>
+            resolveAgainstPlanIdRegistry(unresolvedAttribute, planId)
+          case None =>
+            None
+        }
+      case None =>
+        None
+    }
+  }
+
+  /**
+   * Resolve `unresolvedAttribute` against the scope's [[PlanIdTargetRegistry]] for `planId`.
+   *
+   * A `MatchedWithoutCandidate` -- the plan id matched a target but the column was dropped or
+   * shadowed above the tagged node -- returns `None` so the reference falls through to normal name
+   * resolution (which lets a `Sort`/`Filter` recover it from the hidden output, while a bare
+   * projection still fails it).
+   */
+  private def resolveAgainstPlanIdRegistry(
+      unresolvedAttribute: UnresolvedAttribute,
+      planId: Long): Option[NameTarget] = {
+    current.planIdTargetRegistry.resolve(unresolvedAttribute, planId, conf.resolver) match {
+      case PlanIdResolutionResult.Resolved(nameTarget) =>
+        Some(nameTarget)
+      case PlanIdResolutionResult.NoTarget =>
+        throw QueryCompilationErrors.cannotResolveDataFrameColumn(unresolvedAttribute)
+      case PlanIdResolutionResult.MatchedWithoutCandidate =>
+        None
+    }
+  }
+
+  /**
+   * Returns the `hiddenOutput` columns that a plan-id-tagged reference can resolve against: the
+   * metadata and qualified-access-only side-channel columns (e.g. a natural/USING join key).
+   * Columns already in `output`, and regular columns kept in `hiddenOutput` only for `Sort`/
+   * `Filter` missing-attribute recovery, are excluded.
+   *
+   * {{{
+   * val df1 = spark.range(2).withColumn("x", $"id" + 1)
+   * val df2 = df1.select($"id")
+   * df2.sort(df1("x"))   // resolves: `x` dropped from df2's output, but the Sort recovers it
+   * df2.select(df1("x")) // fails: a bare projection cannot recover the dropped `x`
+   * }}}
+   */
+  private def sideChannelHiddenColumns(
+      output: Seq[Attribute],
+      hiddenOutput: Seq[Attribute]): Seq[Attribute] = {
+    val outputExprIds = new HashSet[ExprId](output.size)
+    output.foreach(attribute => outputExprIds.add(attribute.exprId))
+    hiddenOutput.filter { attribute =>
+      !outputExprIds.contains(attribute.exprId) &&
+      (attribute.isMetadataCol || attribute.qualifiedAccessOnly)
+    }
+  }
+
+  /**
+   * Try to resolve `multipartName` from the outer scope in case we are in a subquery. See
+   * [[resolveMultipartName]] for more details.
+   */
+  private def resolveMultipartNameFromOuterScope(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters
+  ): NameTarget = {
+    var nameTargetFromOuterScope: Option[NameTarget] = None
+    var outerScopeLevel = 0
+
+    outerScopes.foreach { outer =>
+      if (nameTargetFromOuterScope.isEmpty) {
+        outerScopeLevel += 1
+        val nameTarget = outer.resolveMultipartName(multipartName, parameters)
+
+        if (nameTarget.candidates.nonEmpty) {
+          val candidatesWrappedInOuterReferences = nameTarget.candidates.map { candidate =>
+            wrapCandidateInOuterReference(
+              candidate = candidate,
+              outerScope = outer,
+              subqueryScope = subqueryRegistry.currentScope,
+              outerScopeLevel = outerScopeLevel
+            )
+          }
+          nameTargetFromOuterScope = Some(
+            nameTarget
+              .copy(isOuterReference = true, candidates = candidatesWrappedInOuterReferences)
+          )
+        }
+      }
+    }
+    nameTargetFromOuterScope.getOrElse(NameTarget(candidates = Seq.empty))
+  }
+
+  /**
+   * Resolves the optional reference `multipartName` that no resolution source could resolve to a
+   * static NULL of type VOID, aliased with its last name part, if its first name part that matches
+   * no attribute of the current and outer scopes is optional. See
+   * [[OptionalReferences.firstUnmatchedNamePartIndex]].
+   *
+   * {{{
+   *   -- `t` has no column `name`:
+   *   SELECT t.name? FROM t;
+   *   -- Project [null AS name#1]
+   * }}}
+   */
+  private def tryResolveOptionalReferenceAsNull(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters): Option[NameTarget] = {
+    if (parameters.optionalNamePartIndices.isEmpty) {
+      None
+    } else {
+      val attributeGroups = current.attributeGroupsForNameMatching() ++
+        outerScopes.flatMap(_.attributeGroupsForNameMatching())
+      if (OptionalReferences.resolvesToNull(
+          nameParts = multipartName,
+          optionalNamePartIndices = parameters.optionalNamePartIndices,
+          attributeGroups = attributeGroups,
+          resolver = conf.resolver,
+          isVariableQualifier = variableResolution.isVariableQualifier(
+            _,
+            includeScopeLabels = !parameters.restrictTempVariableResolutionToReferredNames)
+        )) {
+        Some(
+          NameTarget(
+            candidates = Seq(OptionalReferences.nullReference()),
+            aliasName = Some(multipartName.last),
+            output = current.output
+          )
+        )
+      } else {
+        None
+      }
+    }
+  }
+
+  /**
+   * Try to resolve `multipartName` as a session (temporary or scripting) variable. See
+   * [[VariableResolution.resolveMultipartName]] for more details.
+   *
+   * The variable gets aliased to the last part of the `multipartName`:
+   * - One-part name is referenced as is
+   * - A variable with a catalog and/or database prefix gets aliased to the actual variable name
+   * - A variable with a field extractor gets aliased to the rightmost field
+   */
+  private def resolveMultipartNameAsVariable(
+      multipartName: Seq[String],
+      parameters: NameResolutionParameters
+  ): NameTarget = {
+    variableResolution.resolveMultipartName(
+      nameParts = multipartName,
+      resolvingView = parameters.restrictTempVariableResolutionToReferredNames,
+      referredTempVariableNames = parameters.referredTempVariableNames,
+      optionalNamePartIndices = parameters.optionalNamePartIndices
+    ) match {
+      case Some(variable) =>
+        NameTarget(candidates = Seq(variable), aliasName = Some(multipartName.last))
+      case None =>
+        NameTarget(candidates = Seq.empty)
+    }
+  }
+
+  /**
+   * Expand a [[Star]] expression from the outer scope of a subquery. This is needed for queries
+   * like:
+   *
+   * {{{
+   * SELECT (SELECT t1.* FROM VALUES(2) AS t2(col1) LIMIT 1) FROM VALUES(1) AS t1(col1)
+   * }}}
+   *
+   * Where `t1.*` inside the scalar subquery references the outer query's relation `t1`.
+   *
+   * The method checks the nearest outer scope and, if it can resolve the star, wraps the
+   * resulting attributes in [[OuterReference]]. To match the fixed-point analyzer's behavior,
+   * only the nearest outer scope is checked, and star expansion is only attempted when the
+   * outer operator hosting the subquery is [[Project]], [[Aggregate]], [[CollectMetrics]], or
+   * [[LateralJoin]] (see [[SubqueryScope.parentOperator]]).
+   *
+   * The expanded [[OuterReference]]s are returned bare. Aliasing (to give each a fresh ExprId in
+   * the subquery's scope) is owned by the result slot, where `aliasOuterReferenceIfNeeded` only
+   * aliases stars that are top-level project/aggregate outputs; stars nested inside an expression
+   * (e.g. `COALESCE(t1.*)`) keep bare [[OuterReference]]s.
+   *
+   * @return expanded attributes wrapped in [[OuterReference]] (or [[Alias]] for struct field
+   *         expansion), or empty sequence if the nearest outer scope cannot resolve the star.
+   */
+  private def expandStarFromOuterScope(star: Star): Seq[NamedExpression] = {
+    (star, subqueryRegistry.currentScope.parentOperator) match {
+      case (
+            starBase: UnresolvedStarBase,
+            Some(_: Project | _: Aggregate | _: CollectMetrics | _: LateralJoin)
+          ) if starBase.target.isDefined =>
+        outerScopes.headOption match {
+          case Some(outerScope) if outerScope.canExpandStarFromCurrentScope(star) =>
+            outerScope.expandStar(star).map { namedExpression =>
+              wrapCandidateInOuterReference(
+                candidate = namedExpression,
+                outerScope = outerScope,
+                subqueryScope = subqueryRegistry.currentScope,
+                outerScopeLevel = 1
+              ) match {
+                case named: NamedExpression =>
+                  named
+                case other =>
+                  throw SparkException.internalError(
+                    s"Expected NamedExpression from outer star expansion, got " +
+                    s"${other.getClass.getSimpleName}"
+                  )
+              }
+            }
+          case _ => Seq.empty
+        }
+      case _ => Seq.empty
+    }
+  }
+
+  /**
+   * Find the nearest outer scope and return it if we are in a subquery. Only one level of
+   * correlation is supported, so at most one scope is returned.
+   *
+   * [[NameScopeType.Opaque]] scopes act as opaque boundaries - the traversal stops when hitting
+   * one because the scope body (e.g., a view, UDF, or procedure) should be resolved in isolation
+   * from the enclosing query context. This prevents outer references from leaking in.
+   */
+  private def outerScopes: mutable.ArrayBuffer[NameScope] = {
+    val buffer = mutable.ArrayBuffer.empty[NameScope]
+    val iter = stack.iterator
+    var hitOpaqueScope = false
+    while (iter.hasNext && !hitOpaqueScope && buffer.isEmpty) {
+      val scope = iter.next
+      scope.scopeType match {
+        case NameScopeType.Opaque =>
+          hitOpaqueScope = true
+        case NameScopeType.SubqueryRoot if iter.hasNext =>
+          buffer += iter.next
+        case _ =>
+      }
+    }
+    buffer
   }
 
   /**
    * Wrap candidate in [[OuterReference]]. If the root is not an [[Attribute]], but an
-   * [[ExtractValue]] (struct/map/array field reference) we find the actual [[Attribute]] and wrap
-   * it in [[OuterReference]].
+   * [[ExtractValue]] (struct/map/array field reference) or an [[Alias]] (from struct star
+   * expansion) we find the actual [[Attribute]] and wrap it in [[OuterReference]]. In case
+   * found [[Attribute]] is aliased in the outer scope, we replace it with an [[Attribute]]
+   * created from the [[Alias]]. Record the `outerScopeLevel` within the current
+   * [[SubqueryScope]] for the [[OuterReference]].
    */
-  private def wrapCandidateInOuterReference(candidate: Expression): Expression = candidate match {
-    case candidate: Attribute =>
-      OuterReference(candidate)
-    case extractValue: ExtractValue =>
-      extractValue.transformUp {
-        case attribute: Attribute => OuterReference(attribute)
-        case other => other
-      }
-    case _ =>
-      candidate
+  private def wrapCandidateInOuterReference(
+      candidate: Expression,
+      outerScope: NameScope,
+      subqueryScope: SubqueryScope,
+      outerScopeLevel: Int
+  ): Expression = {
+    candidate match {
+      case extractValue: ExtractValue =>
+        extractValue.transformUp {
+          case attribute: Attribute =>
+            val outerReference =
+              tryReplaceOuterReferenceAttributeWithAlias(attribute, outerScope)
+            subqueryScope.addOuterReferenceScopeLevel(outerReference.exprId, outerScopeLevel)
+            outerReference
+          case other => other
+        }
+      case alias: Alias =>
+        val wrappedChild = wrapCandidateInOuterReference(
+          candidate = alias.child,
+          outerScope = outerScope,
+          subqueryScope = subqueryScope,
+          outerScopeLevel = outerScopeLevel
+        )
+        alias.withNewChildren(Seq(wrappedChild))
+      case attribute: Attribute =>
+        val outerReference =
+          tryReplaceOuterReferenceAttributeWithAlias(attribute, outerScope)
+        subqueryScope.addOuterReferenceScopeLevel(outerReference.exprId, outerScopeLevel)
+        outerReference
+      case other => other
+    }
   }
 
   /**
-   * When the scope gets the new output, we need to refresh nullabilities in its `hiddenOutput`. If
-   * an attribute is nullable in either old hidden output or new output, it must remain nullable in
-   * new hidden output as well.
+   * Try to replace an [[Attribute]] with an [[Attribute]] created out of the [[Alias]] from the
+   * outer scope. For example:
+   *
+   * {{{ SELECT col1 AS alias FROM VALUES('a') GROUP BY col1 HAVING (SELECT col1 = 'a'); }}}
+   *
+   * Plan should be:
+   *
+   * {{{
+   * Filter cast(scalar-subquery#2 [alias#1] as boolean)
+   *    +- Project [(outer(alias#1) = a) AS (outer(col1) = a)#3]
+   *       +- OneRowRelation
+   * +- Aggregate [col1#0], [col1#0 AS alias#1]
+   *    +- LocalRelation [col1#0]
+   * }}}
+   *
+   * As it can be seen, we replace `outer(col1)` with `outer(alias)` but keep the original
+   * [[Attribute]] in the name (to be compatible with the fixed-point implementation).
+   *
+   * When the attribute is replaced, we also store the original attribute's name in
+   * [[OuterReference.SINGLE_PASS_OUTER_AGGREGATE_ALIAS_NAME_OVERRIDE]]. If this [[OuterReference]]
+   * surfaces as a top-level subquery output and gets aliased (see
+   * `ExpressionResolver.aliasOuterReferenceIfNeeded`), the alias takes the original attribute's
+   * name rather than the replacement's. Fixed-point names that alias before
+   * [[UpdateOuterReferences]] rewrites the reference, so it sees the original name; this keeps
+   * both analyzers in sync. For example,
+   * `SELECT col1 AS a FROM v GROUP BY col1 HAVING col1 IN (SELECT v.col1 ...)` yields
+   * `outer(a#x) AS col1#x` in both analyzers.
    */
-  private def updateNullabilitiesInHiddenOutput(
+  private def tryReplaceOuterReferenceAttributeWithAlias(
+      attribute: Attribute,
+      outerScope: NameScope): OuterReference = {
+    val aggregateListAlias = outerScope.queryBlockScope.getAggregateListAliases
+      .collectFirst {
+        case alias if alias.child.semanticEquals(attribute) => alias
+      }
+
+    val outerReference =
+      OuterReference(aggregateListAlias.map(_.toAttribute).getOrElse(attribute))
+    outerReference.setTagValue(
+      OuterReference.SINGLE_PASS_SQL_STRING_OVERRIDE,
+      toPrettySQL(OuterReference(attribute))
+    )
+    if (aggregateListAlias.isDefined) {
+      outerReference.setTagValue(
+        OuterReference.SINGLE_PASS_OUTER_AGGREGATE_ALIAS_NAME_OVERRIDE,
+        toPrettySQL(attribute)
+      )
+    }
+
+    outerReference
+  }
+
+  /**
+   * Update attribute properties when overwriting the current outputs.
+   *
+   * 1. When the scope gets the new output, we need to refresh nullabilities in its `hiddenOutput`.
+   * If an attribute is nullable in either old hidden output or new output, it must remain nullable
+   * in new hidden output as well.
+   *
+   * 2. If we are updating the hidden output on top of an [[Aggregate]], HAVING and ORDER BY clauses
+   * may later reference either attributes from grouping expressions, or any other attributes
+   * under the condition that they are referenced under [[AggregateExpression]]. We mark those
+   * attributes as [[AGGREGATED_ACCESS_ONLY]] to reference them in [[resolveMultipartName]] only
+   * if `canReferenceAggregatedAccessOnlyAttributes` is set to `true`.
+   * Attributes from grouping expressions lose their access metadata (e.g.
+   * [[QUALIFIED_ACCESS_ONLY]]) - grouping expression attributes can be simply referenced given
+   * that the relevant expression tree is canonically equal to the grouping expression tree.
+   */
+  private def updateHiddenOutputProperties(
       output: Seq[Attribute],
-      hiddenOutput: Seq[Attribute]) = {
+      hiddenOutput: Seq[Attribute],
+      groupingModifier: GroupingModifier = GroupingModifier.NoGrouping): Seq[Attribute] = {
     val outputLookup = new HashMap[ExprId, Attribute](output.size)
     output.foreach(attribute => outputLookup.put(attribute.exprId, attribute))
 
-    hiddenOutput.map {
-      case attribute if outputLookup.containsKey(attribute.exprId) =>
+    hiddenOutput.map { attribute =>
+      val attributeWithUpdatedNullability = if (outputLookup.containsKey(attribute.exprId)) {
         attribute.withNullability(attribute.nullable || outputLookup.get(attribute.exprId).nullable)
-      case attribute => attribute
+      } else {
+        attribute
+      }
+
+      groupingModifier match {
+        case GroupingModifier.GroupBy(attributeIds) =>
+          if (attributeIds.contains(attribute.exprId)) {
+            attributeWithUpdatedNullability.markAsAllowAnyAccess()
+          } else {
+            attributeWithUpdatedNullability.markAsAggregatedAccessOnly()
+          }
+        case GroupingModifier.GroupingAnalytics(attributeIds) =>
+          if (attributeIds.contains(attribute.exprId)) {
+            attributeWithUpdatedNullability.markAsAllowAnyAccess()
+          } else {
+            stripIsDuplicateMetadata(attributeWithUpdatedNullability.markAsAggregatedAccessOnly())
+          }
+        case GroupingModifier.NoGrouping =>
+          attributeWithUpdatedNullability
+      }
+    }
+  }
+
+  /**
+   * Strips `__is_duplicate` metadata so the attribute survives `AttributeSeq` candidate pruning
+   * when it is the sole pre-Expand representative for a grouping column.
+   */
+  private def stripIsDuplicateMetadata(attribute: Attribute): Attribute = {
+    if (attribute.metadata.contains("__is_duplicate")) {
+      attribute.withMetadata(
+        new MetadataBuilder()
+          .withMetadata(attribute.metadata)
+          .remove("__is_duplicate")
+          .build()
+      )
+    } else {
+      attribute
     }
   }
 }

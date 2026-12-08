@@ -20,7 +20,7 @@ package org.apache.spark.sql.streaming
 import java.sql.Timestamp
 import java.time.Duration
 
-import org.apache.spark.sql.execution.streaming.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.execution.streaming.state.{AlsoTestWithEncodingTypes, AlsoTestWithRocksDBFeatures, RocksDBStateStoreProvider}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
@@ -42,7 +42,8 @@ case class OutputEvent(
  */
 abstract class TransformWithStateTTLTest
   extends StreamTest with AlsoTestWithEncodingTypes
-  with AlsoTestWithRocksDBFeatures {
+  with AlsoTestWithRocksDBFeatures
+  with StateStoreMetricsTest {
   import testImplicits._
 
   def getProcessor(ttlConfig: TTLConfig): StatefulProcessor[String, InputEvent, OutputEvent]
@@ -114,12 +115,12 @@ abstract class TransformWithStateTTLTest
           Execute { q =>
             // Filter for idle progress events and then verify the custom metrics
             // for stateful operator
-            val progData = q.recentProgress.filter(prog => prog.stateOperators.size > 0)
+            val progData = q.recentProgress.filter(prog => prog.stateOperators.nonEmpty)
             assert(progData.filter(prog =>
-              prog.stateOperators(0).customMetrics.get(getStateTTLMetricName) > 0).size > 0)
+              prog.stateOperators(0).customMetrics.get(getStateTTLMetricName) > 0).nonEmpty)
             assert(progData.filter(prog =>
               prog.stateOperators(0).customMetrics
-                .get("numValuesRemovedDueToTTLExpiry") > 0).size > 0)
+                .get("numValuesRemovedDueToTTLExpiry") > 0).nonEmpty)
           }
         )
       }

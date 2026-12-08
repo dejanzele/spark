@@ -39,18 +39,18 @@ import org.apache.spark.sql._
 import org.apache.spark.sql.catalyst.util._
 import org.apache.spark.sql.connector.read.streaming.ReadLimit
 import org.apache.spark.sql.execution.streaming._
-import org.apache.spark.sql.execution.streaming.FileStreamSource.{FileEntry, SeenFilesMap, SourceFileArchiver}
+import org.apache.spark.sql.execution.streaming.runtime.{CleanSourceMode, FileStreamOptions, FileStreamSource, FileStreamSourceLog, FileStreamSourceOffset, MemoryStream, SerializedOffset, StreamExecution, StreamingExecutionRelation, StreamingQueryWrapper, StreamingRelation}
+import org.apache.spark.sql.execution.streaming.runtime.FileStreamSource.{FileEntry, SeenFilesMap, SourceFileArchiver}
+import org.apache.spark.sql.execution.streaming.sinks.{FileStreamSink, FileStreamSinkLog, SinkFileStatus}
 import org.apache.spark.sql.execution.streaming.sources.MemorySink
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
-import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.tags.SlowSQLTest
 import org.apache.spark.util.ArrayImplicits._
 import org.apache.spark.util.Utils
 
-abstract class FileStreamSourceTest
-  extends StreamTest with SharedSparkSession with PrivateMethodTester {
+abstract class FileStreamSourceTest extends StreamTest with PrivateMethodTester {
 
   import testImplicits._
 
@@ -106,7 +106,7 @@ abstract class FileStreamSourceTest
     override def addData(source: FileStreamSource): Unit = {
       val tempFile = Utils.tempFileWith(new File(tmp, tmpFilePrefix))
       val finalFile = new File(src, tempFile.getName)
-      src.mkdirs()
+      Utils.createDirectory(src)
       require(stringToFile(tempFile, content).renameTo(finalFile))
       logInfo(s"Written text '$content' to file $finalFile")
     }
@@ -127,7 +127,7 @@ abstract class FileStreamSourceTest
     def writeToFile(df: DataFrame, src: File, tmp: File): Unit = {
       val tmpDir = Utils.tempFileWith(new File(tmp, "orc"))
       df.write.orc(tmpDir.getCanonicalPath)
-      src.mkdirs()
+      Utils.createDirectory(src)
       tmpDir.listFiles().foreach { f =>
         f.renameTo(new File(src, s"${f.getName}"))
       }
@@ -149,7 +149,7 @@ abstract class FileStreamSourceTest
     def writeToFile(df: DataFrame, src: File, tmp: File): Unit = {
       val tmpDir = Utils.tempFileWith(new File(tmp, "parquet"))
       df.write.parquet(tmpDir.getCanonicalPath)
-      src.mkdirs()
+      Utils.createDirectory(src)
       tmpDir.listFiles().foreach { f =>
         f.renameTo(new File(src, s"${f.getName}"))
       }
@@ -188,7 +188,7 @@ abstract class FileStreamSourceTest
   protected def getSourceFromFileStream(df: DataFrame): FileStreamSource = {
     val checkpointLocation = Utils.createTempDir(namePrefix = "streaming.metadata").getCanonicalPath
     df.queryExecution.analyzed
-      .collect { case StreamingRelation(dataSource, _, _) =>
+      .collect { case StreamingRelation(dataSource, _, _, _) =>
         // There is only one source in our tests so just set sourceId to 0
         dataSource.createSource(s"$checkpointLocation/sources/0").asInstanceOf[FileStreamSource]
       }.head
@@ -196,7 +196,7 @@ abstract class FileStreamSourceTest
 
   protected def getSourcesFromStreamingQuery(query: StreamExecution): Seq[FileStreamSource] = {
     query.logicalPlan.collect {
-      case StreamingExecutionRelation(source, _, _) if source.isInstanceOf[FileStreamSource] =>
+      case StreamingExecutionRelation(source, _, _, _) if source.isInstanceOf[FileStreamSource] =>
         source.asInstanceOf[FileStreamSource]
     }
   }
@@ -249,7 +249,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
         reader.load()
       }
     df.queryExecution.analyzed
-      .collect { case s @ StreamingRelation(dataSource, _, _) => s.schema }.head
+      .collect { case s @ StreamingRelation(dataSource, _, _, _) => s.schema }.head
   }
 
   override def beforeAll(): Unit = {
@@ -664,7 +664,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
     withTempDirs { case (baseSrc, tmp) =>
       withSQLConf(SQLConf.STREAMING_SCHEMA_INFERENCE.key -> "true") {
         val src = new File(baseSrc, "type=X")
-        src.mkdirs()
+        Utils.createDirectory(src)
 
         // Add a file so that we can infer its schema
         stringToFile(new File(src, "existing"), "{'c': 'drop1'}\n{'c': 'keep2'}\n{'c': 'keep3'}")
@@ -1451,7 +1451,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
 
   test("explain") {
     withTempDirs { case (src, tmp) =>
-      src.mkdirs()
+      Utils.createDirectory(src)
 
       val df = spark.readStream.format("text").load(src.getCanonicalPath).map(_.toString + "-x")
       // Test `explain` not throwing errors
@@ -1500,7 +1500,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
 
     withTempDirs { case (root, tmp) =>
       val src = new File(root, "a=1")
-      src.mkdirs()
+      Utils.createDirectory(src)
 
       (1 to numFiles).map { _.toString }.foreach { i =>
         val tempFile = Utils.tempFileWith(new File(tmp, "text"))
@@ -1531,7 +1531,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
         batchId: Long,
         expectedBatches: Int,
         expectedCompactInterval: Int): Boolean = {
-      import CompactibleFileStreamLog._
+      import org.apache.spark.sql.execution.streaming.runtime.CompactibleFileStreamLog._
 
       val fileSource = getSourcesFromStreamingQuery(execution).head
       val metadataLog = fileSource invokePrivate _metadataLog()
@@ -1924,8 +1924,8 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
     withTempDirs { case (dir, tmp) =>
       val sourceDir1 = new File(dir, "source1")
       val sourceDir2 = new File(dir, "source2")
-      sourceDir1.mkdirs()
-      sourceDir2.mkdirs()
+      Utils.createDirectory(sourceDir1)
+      Utils.createDirectory(sourceDir2)
 
       val source1 = createFileStream("text", s"${sourceDir1.getCanonicalPath}")
       val source2 = createFileStream("text", s"${sourceDir2.getCanonicalPath}")
@@ -2595,7 +2595,7 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
     val tempFile = Utils.tempFileWith(new File(tmp, "text"))
     val finalFile = new File(src, tempFile.getName)
     require(!src.exists(), s"$src exists, dir: ${src.isDirectory}, file: ${src.isFile}")
-    require(src.mkdirs(), s"Cannot create $src")
+    require(Utils.createDirectory(src), s"Cannot create $src")
     require(src.isDirectory(), s"$src is not a directory")
     require(stringToFile(tempFile, content).renameTo(finalFile))
     finalFile
@@ -2616,6 +2616,85 @@ class FileStreamSourceSuite extends FileStreamSourceTest {
           spark.readStream.schema(StructType(Seq(StructField(colName, schema))))
             .json(dir.getCanonicalPath).schema)
         assert(thrown1.getMessage.contains(msg))
+      }
+    }
+  }
+
+  test("ignoredPathSegmentRegex option: hidden files are not streamed by default") {
+    withTempDirs { case (src, tmp) =>
+      val textStream = createFileStream("text", src.getCanonicalPath)
+      val filtered = textStream.filter($"value" contains "keep")
+
+      // The '_'-prefixed file is a hidden file and must not be picked up by the stream.
+      testStream(filtered)(
+        AddTextFileData("drop1\nkeep2", src, tmp, tmpFilePrefix = "_hidden"),
+        AddTextFileData("keep3", src, tmp),
+        CheckAnswer("keep3")
+      )
+    }
+  }
+
+  test("ignoredPathSegmentRegex option: hidden files are streamed with a never-matching regex") {
+    withTempDirs { case (src, tmp) =>
+      val textStream = createFileStream(
+        "text", src.getCanonicalPath, options = Map("ignoredPathSegmentRegex" -> "(?!)"))
+      val filtered = textStream.filter($"value" contains "keep")
+
+      // With a never-matching regex, the '_'-prefixed file participates in streaming.
+      testStream(filtered)(
+        AddTextFileData("drop1\nkeep2", src, tmp, tmpFilePrefix = "_hidden"),
+        CheckAnswer("keep2"),
+        AddTextFileData("keep3", src, tmp),
+        CheckAnswer("keep2", "keep3")
+      )
+    }
+  }
+
+  test("ignoredPathSegmentRegex SQL conf: hidden files are streamed with a never-matching regex") {
+    withSQLConf(SQLConf.IGNORED_PATH_SEGMENT_REGEX.key -> "(?!)") {
+      withTempDirs { case (src, tmp) =>
+        val textStream = createFileStream("text", src.getCanonicalPath)
+        val filtered = textStream.filter($"value" contains "keep")
+
+        // With the session conf set, the '_'-prefixed file participates in streaming even
+        // though the ignoredPathSegmentRegex option is not set.
+        testStream(filtered)(
+          AddTextFileData("drop1\nkeep2", src, tmp, tmpFilePrefix = "_hidden"),
+          CheckAnswer("keep2"),
+          AddTextFileData("keep3", src, tmp),
+          CheckAnswer("keep2", "keep3")
+        )
+      }
+    }
+  }
+
+  test("ignoredPathSegmentRegex option does not surface another query's _spark_metadata as data") {
+    // Regression: ignoredPathSegmentRegex must not change _spark_metadata handling -- a reader on a
+    // sink's output dir still consults the metadata log rather than surfacing the log files as
+    // data.
+    withSQLConf(SQLConf.FILESTREAM_SINK_METADATA_IGNORED.key -> "false") {
+      withTempDirs { case (outputDir, checkpointDir) =>
+        val source = MemoryStream[String]
+        val writer = source
+          .toDF()
+          .writeStream
+          .option("checkpointLocation", checkpointDir.getCanonicalPath)
+          .format("parquet")
+          .start(outputDir.getCanonicalPath)
+        try {
+          source.addData("keep1", "keep2")
+          writer.processAllAvailable()
+        } finally {
+          writer.stop()
+        }
+
+        // The sink must have created a _spark_metadata directory.
+        assert(new File(outputDir, FileStreamSink.metadataDir).exists())
+
+        // A never-matching regex returns the sink's data, not the _spark_metadata log files.
+        val df = spark.read.option("ignoredPathSegmentRegex", "(?!)")
+          .parquet(outputDir.getCanonicalPath)
+        checkAnswer(df, Seq(Row("keep1"), Row("keep2")))
       }
     }
   }

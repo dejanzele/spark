@@ -22,8 +22,8 @@ import java.sql.Timestamp
 import org.apache.spark.{SparkContext, SparkException}
 import org.apache.spark.scheduler.{SparkListener, SparkListenerTaskStart}
 import org.apache.spark.sql._
-import org.apache.spark.sql.execution.streaming._
 import org.apache.spark.sql.execution.streaming.continuous._
+import org.apache.spark.sql.execution.streaming.runtime._
 import org.apache.spark.sql.execution.streaming.sources.ContinuousMemoryStream
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf.{CONTINUOUS_STREAMING_EPOCH_BACKLOG_QUEUE_SIZE, MIN_BATCHES_TO_RETAIN}
@@ -183,6 +183,24 @@ class ContinuousSuite extends ContinuousSuiteBase {
 
     assert(except.message.contains(
       "Continuous processing does not support current time operations."))
+  }
+
+  test("SPARK-57837: nanosecond current-timestamp functions are rejected") {
+    // current_timestamp(p) -> CurrentTimestampNanos and localtimestamp(p) -> LocalTimestampNanos
+    // must be rejected in continuous processing just like their microsecond forms. The nanos
+    // types are enabled by default under Utils.isTesting.
+    Seq("current_timestamp(9)", "now(9)", "localtimestamp(9)").foreach { fn =>
+      val input = ContinuousMemoryStream[Int]
+      val df = input.toDF().selectExpr(fn)
+
+      val except = intercept[AnalysisException] {
+        testStream(df)(StartStream())
+      }
+
+      assert(except.message.contains(
+        "Continuous processing does not support current time operations."),
+        s"$fn should be rejected for continuous processing")
+    }
   }
 
   test("subquery alias") {

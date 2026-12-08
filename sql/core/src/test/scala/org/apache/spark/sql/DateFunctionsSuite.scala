@@ -23,16 +23,17 @@ import java.time.{Instant, LocalDateTime, ZoneId}
 import java.util.{Locale, TimeZone}
 import java.util.concurrent.TimeUnit
 
-import org.apache.spark.{SPARK_DOC_ROOT, SparkConf, SparkUpgradeException}
+import org.apache.spark.{SparkArithmeticException, SparkConf, SparkRuntimeException, SparkUpgradeException}
 import org.apache.spark.sql.catalyst.util.DateTimeTestUtils.{CEST, LA}
 import org.apache.spark.sql.catalyst.util.DateTimeUtils
+import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.DoubleType
 import org.apache.spark.unsafe.types.CalendarInterval
 
-class DateFunctionsSuite extends QueryTest with SharedSparkSession {
+class DateFunctionsSuite extends SharedSparkSession {
   import testImplicits._
 
   // The test cases which throw exceptions under ANSI mode are covered by date.sql and
@@ -55,11 +56,12 @@ class DateFunctionsSuite extends QueryTest with SharedSparkSession {
         sql("SELECT CURDATE(1)")
       },
       condition = "WRONG_NUM_ARGS.WITHOUT_SUGGESTION",
+      sqlState = "42605",
       parameters = Map(
         "functionName" -> "`curdate`",
         "expectedNum" -> "0",
         "actualNum" -> "1",
-        "docroot" -> SPARK_DOC_ROOT
+        "docroot" -> QueryCompilationErrors.sqlFunctionsDocumentationRoot
       ),
       context = ExpectedContext("", "", 7, 16, "CURDATE(1)")
     )
@@ -443,6 +445,37 @@ class DateFunctionsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(
       df.selectExpr("""DATE_SUB(d, 1)"""),
       Seq(Row(Date.valueOf("2015-05-31")), Row(Date.valueOf("2015-06-01"))))
+  }
+
+  gridTest("date arithmetic preserves NULL string day counts")(Seq(false, true)) { ansiEnabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+      for (days <- Seq(
+          "CAST(NULL AS STRING)",
+          "IF(true, CAST(NULL AS STRING), '2')",
+          "CAST(CAST(NULL AS INT) AS STRING)")) {
+        checkAnswer(
+          sql(s"SELECT date_add(DATE '2020-01-01', $days), " +
+            s"date_sub(DATE '2020-01-01', $days)"),
+          Row(null, null))
+      }
+      checkAnswer(
+        sql("SELECT date_add(DATE '2020-01-01', '2'), date_sub(DATE '2020-01-01', '2')"),
+        Row(Date.valueOf("2020-01-03"), Date.valueOf("2019-12-30")))
+    }
+  }
+
+  test("date arithmetic rejects invalid string day counts in non-ANSI mode") {
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      for (function <- Seq("date_add", "date_sub"); days <- Seq("x", "1.5")) {
+        checkError(
+          exception = intercept[AnalysisException] {
+            sql(s"SELECT $function(DATE '2020-01-01', '$days')").collect()
+          },
+          condition = "SECOND_FUNCTION_ARGUMENT_NOT_INTEGER",
+          parameters = Map("functionName" -> function),
+          sqlState = "22023")
+      }
+    }
   }
 
   test("time_add") {
@@ -967,8 +1000,9 @@ class DateFunctionsSuite extends QueryTest with SharedSparkSession {
           Row(secs(ts5.getTime)), Row(null)))
 
         // invalid format
+        // Intercept to SparkRuntimeException to check for proper exception handling
         val invalid = df1.selectExpr(s"to_unix_timestamp(x, 'yyyy-MM-dd bb:HH:ss')")
-        val e = intercept[IllegalArgumentException](invalid.collect())
+        val e = intercept[SparkRuntimeException](invalid.collect())
         assert(e.getMessage.contains('b'))
 
         val df3 = Seq("2016-04-08").toDF("a")
@@ -1033,6 +1067,48 @@ class DateFunctionsSuite extends QueryTest with SharedSparkSession {
     checkAnswer(df.select(date_diff(col("d"), col("b"))), Seq(Row(-1), Row(-1)))
     checkAnswer(df.selectExpr("datediff(a, d)"), Seq(Row(1), Row(1)))
     checkAnswer(df.selectExpr("date_diff(a, d)"), Seq(Row(1), Row(1)))
+  }
+
+  gridTest("SPARK-60910: DATETIME_OVERFLOW of date subtraction has the query context")(
+      Seq(false, true)) { ansiEnabled =>
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> ansiEnabled.toString) {
+      val dates = "VALUES (date_from_unix_date(2147483647), date_from_unix_date(-1)) AS t(e, s)"
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql(s"SELECT datediff(s, e), datediff(e, s) FROM $dates").collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"),
+        context = ExpectedContext(fragment = "datediff(e, s)", start = 23, stop = 36))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          sql("SELECT e - s FROM VALUES (DATE'+500000-01-01', DATE'1970-01-01') AS t(e, s)")
+            .collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1970-01-01' from DATE '+500000-01-01'"),
+        context = ExpectedContext(fragment = "e - s", start = 7, stop = 11))
+      val df = spark.range(1).select(
+        date_from_unix_date(lit(2147483647)).as("e"), date_from_unix_date(lit(-1)).as("s"))
+      checkError(
+        exception = intercept[SparkArithmeticException] {
+          df.select(datediff(col("e"), col("s"))).collect()
+        },
+        condition = "DATETIME_OVERFLOW",
+        parameters = Map("operation" -> "subtract DATE '1969-12-31' from DATE '+5881580-07-11'"),
+        context = ExpectedContext(
+          fragment = "datediff", callSitePattern = getCurrentClassCallSitePattern))
+      // The replacements that the migration guide suggests for the previous behavior.
+      checkAnswer(
+        sql(s"SELECT try_subtract(unix_date(e), unix_date(s)), try_subtract(e, s) FROM $dates"),
+        Row(null, null))
+    }
+    withSQLConf(SQLConf.ANSI_ENABLED.key -> "false") {
+      checkAnswer(
+        sql("SELECT unix_date(e) - unix_date(s) " +
+          "FROM VALUES (date_from_unix_date(2147483647), date_from_unix_date(-1)) AS t(e, s)"),
+        Row(Int.MinValue))
+    }
   }
 
   test("date_from_unix_date") {
@@ -1469,5 +1545,40 @@ class DateFunctionsSuite extends QueryTest with SharedSparkSession {
 
     checkAnswer(df.selectExpr("try_to_timestamp(a)"), Seq(Row(ts)))
     checkAnswer(df.select(try_to_timestamp(col("a"))), Seq(Row(ts)))
+  }
+
+  test("try_to_date") {
+    // without format
+    val df1 = Seq("2015-07-22", "2014-12-31").toDF("s")
+    checkAnswer(
+      df1.select(try_to_date(col("s"))),
+      Seq(Row(Date.valueOf("2015-07-22")), Row(Date.valueOf("2014-12-31"))))
+    checkAnswer(
+      df1.selectExpr("try_to_date(s)"),
+      Seq(Row(Date.valueOf("2015-07-22")), Row(Date.valueOf("2014-12-31"))))
+
+    // with format
+    val df2 = Seq("2015-07-22", "2014-31-12").toDF("s")
+    checkAnswer(
+      df2.select(try_to_date(col("s"), "yyyy-MM-dd")),
+      Seq(Row(Date.valueOf("2015-07-22")), Row(null)))
+    checkAnswer(
+      df2.selectExpr("try_to_date(s, 'yyyy-MM-dd')"),
+      Seq(Row(Date.valueOf("2015-07-22")), Row(null)))
+    checkAnswer(
+      df2.select(try_to_date(col("s"), "yyyy-dd-MM")),
+      Seq(Row(null), Row(Date.valueOf("2014-12-31"))))
+    checkAnswer(
+      df2.selectExpr("try_to_date(s, 'yyyy-dd-MM')"),
+      Seq(Row(null), Row(Date.valueOf("2014-12-31"))))
+
+    // invalid format - returns NULL
+    val df3 = Seq("2016-02-29", "2017-02-29", "2020-13-01", "invalid-date").toDF("x")
+    checkAnswer(
+      df3.select(try_to_date(col("x"))),
+      Seq(Row(Date.valueOf("2016-02-29")), Row(null), Row(null), Row(null)))
+    checkAnswer(
+      df3.selectExpr("try_to_date(x)"),
+      Seq(Row(Date.valueOf("2016-02-29")), Row(null), Row(null), Row(null)))
   }
 }

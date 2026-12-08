@@ -20,6 +20,8 @@ package org.apache.spark.sql.execution.datasources.jdbc
 import java.sql.{Connection, DriverManager}
 import java.util.{Locale, Properties}
 
+import scala.util.matching.Regex
+
 import org.apache.commons.io.FilenameUtils
 
 import org.apache.spark.SparkFiles
@@ -27,6 +29,7 @@ import org.apache.spark.internal.Logging
 import org.apache.spark.sql.catalyst.util.CaseInsensitiveMap
 import org.apache.spark.sql.errors.QueryExecutionErrors
 import org.apache.spark.sql.internal.SQLConf
+import org.apache.spark.sql.jdbc.JdbcDialects
 import org.apache.spark.sql.types.TimestampNTZType
 import org.apache.spark.util.Utils
 
@@ -100,7 +103,7 @@ class JDBCOptions(
       if (subquery.isEmpty) {
         throw QueryExecutionErrors.emptyOptionError(JDBC_QUERY_STRING)
       } else {
-        s"(${subquery}) SPARK_GEN_SUBQ_${curId.getAndIncrement()}"
+        s"(${subquery.trim.replaceAll(";+$", "")}) SPARK_GEN_SUBQ_${curId.getAndIncrement()}"
       }
   }
 
@@ -215,6 +218,10 @@ class JDBCOptions(
   // This only applies to Data Source V2 JDBC
   val pushDownTableSample = parameters.getOrElse(JDBC_PUSHDOWN_TABLESAMPLE, "true").toBoolean
 
+  // An option to allow/disallow pushing down JOIN into JDBC data source
+  // This only applies to Data Source V2 JDBC
+  val pushDownJoin = parameters.getOrElse(JDBC_PUSHDOWN_JOIN, "true").toBoolean
+
   // The local path of user's keytab file, which is assumed to be pre-uploaded to all nodes either
   // by --files option of spark-submit or manually
   val keytab = {
@@ -249,10 +256,44 @@ class JDBCOptions(
       .map(_.toBoolean)
       .getOrElse(SQLConf.get.timestampType == TimestampNTZType)
 
+  // Infers driver TIMESTAMP columns that report a sub-microsecond fractional-second scale (7-9)
+  // as the nanosecond-capable timestamp types TIMESTAMP_NTZ(p) / TIMESTAMP_LTZ(p). When disabled
+  // (the default) such columns keep the historical microsecond mapping. Only takes effect when the
+  // `spark.sql.timestampNanosTypes.enabled` preview flag is on.
+  val preferTimestampNanos =
+    parameters
+      .get(JDBC_PREFER_TIMESTAMP_NANOS)
+      .map(_.toBoolean)
+      .getOrElse(false)
+
+  private lazy val dialectTimestampNTZAsWallClock: Boolean =
+    JdbcDialects.get(url).timestampNTZAsWallClock
+
+  // Reads and writes TimestampNTZType values as java.time.LocalDateTime.
+  val timestampNTZAsWallClock: Boolean =
+    parameters
+      .get(JDBC_TIMESTAMP_NTZ_WALL_CLOCK)
+      .map(_.toBoolean)
+      .getOrElse(dialectTimestampNTZAsWallClock)
+
+  // Infers zoneless timestamp types as TimestampNTZType. Only honored by OracleDialect for now.
+  val zonelessTimestampAsNTZ: Boolean =
+    parameters
+      .get(JDBC_ZONELESS_TIMESTAMP_AS_NTZ)
+      .map(_.toBoolean)
+      .getOrElse(dialectTimestampNTZAsWallClock)
+
+  // Resolved once, so tasks compile pushed predicates under the value pushdown used.
+  val legacyIntegralCastPushdown: Boolean = SQLConf.get.legacyJdbcRoundIntegralCastPushdown
+  // Resolved once, so tasks compile pushed TIMESTAMP literals and casts as pushdown did.
+  val legacySessionZoneTimestampLiteral: Boolean = JdbcUtils.legacySessionZoneTimestampLiteral
+  val wallClockToTimestampCastPushdown: Boolean = JdbcUtils.wallClockToTimestampCastPushdown
+
   val hint = parameters.get(JDBC_HINT_STRING).map(value => {
     require(value.matches("(?s)^/\\*\\+ .* \\*/$"),
       s"Invalid value `$value` for option `$JDBC_HINT_STRING`." +
-        s" It should start with `/*+ ` and end with ` */`.")
+        s" It should start with `/*+ ` and end with ` */`," +
+        s" for example `/*+ INDEX(t1 id_idx) */`.")
       s"$value "
     }).getOrElse("")
 
@@ -264,12 +305,22 @@ class JDBCOptions(
     case _ => false
   }
 
-  def getRedactUrl(): String = Utils.redact(SQLConf.get.stringRedactionPattern, url)
+  def getRedactUrl(): String = JDBCOptions.redactUrl(url, SQLConf.get.stringRedactionPattern)
+
+  /**
+   * Whether `other` opens a connection to the same database, with the same driver, connection
+   * provider and connection properties as these options.
+   */
+  def opensSameConnection(other: JDBCOptions): Boolean =
+    url == other.url &&
+      driverClass == other.driverClass &&
+      connectionProviderName == other.connectionProviderName &&
+      asConnectionProperties == other.asConnectionProperties
 }
 
 class JdbcOptionsInWrite(
     override val parameters: CaseInsensitiveMap[String])
-  extends JDBCOptions(parameters) {
+  extends JDBCOptions(JdbcOptionsInWrite.checkTableName(parameters)) {
 
   import JDBCOptions._
 
@@ -281,12 +332,19 @@ class JdbcOptionsInWrite(
       JDBCOptions.JDBC_TABLE_NAME -> table)))
   }
 
-  require(
-    parameters.get(JDBC_TABLE_NAME).isDefined,
-    s"Option '$JDBC_TABLE_NAME' is required. " +
-      s"Option '$JDBC_QUERY_STRING' is not applicable while writing.")
-
   val table = parameters(JDBC_TABLE_NAME)
+}
+
+object JdbcOptionsInWrite {
+  // Runs before the JDBCOptions constructor, whose (dbtable, query) check would otherwise reject a
+  // write with neither option with the read-oriented "'dbtable' or 'query' is required" error.
+  private def checkTableName(
+      parameters: CaseInsensitiveMap[String]): CaseInsensitiveMap[String] = {
+    if (!parameters.contains(JDBCOptions.JDBC_TABLE_NAME)) {
+      throw QueryExecutionErrors.jdbcWriteTableOptionMissingError(JDBCOptions.JDBC_TABLE_NAME)
+    }
+    parameters
+  }
 }
 
 object JDBCOptions {
@@ -296,6 +354,37 @@ object JDBCOptions {
   private def newOption(name: String): String = {
     jdbcOptionNames += name.toLowerCase(Locale.ROOT)
     name
+  }
+
+  /**
+   * Redacts a JDBC URL so it is safe to surface in logs and error messages.
+   *
+   * A JDBC URL has the form `jdbc:<subprotocol>:<subname>`, where `<subprotocol>` is a registered
+   * driver name (`mysql`, `oracle`, `postgresql`, ...) and `<subname>` is entirely driver-specific.
+   * Credentials can appear anywhere in `<subname>` and in arbitrary syntaxes -- userinfo in a
+   * `//user:pwd@host` authority, Oracle Thin's `user/pwd@host`, `?`/`;` connection properties, etc.
+   * Rather than enumerate every driver's syntax (and inevitably miss one and leak), we keep only
+   * the `jdbc:<subprotocol>:` prefix -- which is credential-free by construction -- and redact
+   * everything after it. The driver type stays visible for debugging; nothing else does.
+   *
+   * This redaction is unconditional, unlike the optional, user-configured
+   * `spark.sql.redaction.string.regex` (which is unset by default and would leave the URL in the
+   * clear). The configured `regex` is still applied on top, preserving existing behavior.
+   */
+  def redactUrl(url: String, regex: Option[Regex]): String = {
+    if (url == null || url.isEmpty) {
+      url
+    } else {
+      // The second colon terminates the subprotocol: "jdbc" ':' "<subprotocol>" ':' "<subname>".
+      val subprotocolEnd = url.indexOf(':', url.indexOf(':') + 1)
+      val redacted = if (subprotocolEnd < 0) {
+        // No subname delimiter -- the URL is malformed, so don't trust any of it.
+        Utils.REDACTION_REPLACEMENT_TEXT
+      } else {
+        url.substring(0, subprotocolEnd + 1) + Utils.REDACTION_REPLACEMENT_TEXT
+      }
+      Utils.redact(regex, redacted)
+    }
   }
 
   val JDBC_URL = newOption("url")
@@ -321,6 +410,7 @@ object JDBCOptions {
   val JDBC_PUSHDOWN_LIMIT = newOption("pushDownLimit")
   val JDBC_PUSHDOWN_OFFSET = newOption("pushDownOffset")
   val JDBC_PUSHDOWN_TABLESAMPLE = newOption("pushDownTableSample")
+  val JDBC_PUSHDOWN_JOIN = newOption("pushDownJoin")
   val JDBC_KEYTAB = newOption("keytab")
   val JDBC_PRINCIPAL = newOption("principal")
   val JDBC_TABLE_COMMENT = newOption("tableComment")
@@ -328,5 +418,8 @@ object JDBCOptions {
   val JDBC_CONNECTION_PROVIDER = newOption("connectionProvider")
   val JDBC_PREPARE_QUERY = newOption("prepareQuery")
   val JDBC_PREFER_TIMESTAMP_NTZ = newOption("preferTimestampNTZ")
+  val JDBC_PREFER_TIMESTAMP_NANOS = newOption("preferTimestampNanos")
   val JDBC_HINT_STRING = newOption("hint")
+  val JDBC_TIMESTAMP_NTZ_WALL_CLOCK = newOption("timestampNTZAsWallClock")
+  val JDBC_ZONELESS_TIMESTAMP_AS_NTZ = newOption("zonelessTimestampAsNTZ")
 }

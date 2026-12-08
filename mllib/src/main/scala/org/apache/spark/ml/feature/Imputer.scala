@@ -29,6 +29,7 @@ import org.apache.spark.sql.{DataFrame, Dataset, Row, SparkSession}
 import org.apache.spark.sql.functions._
 import org.apache.spark.sql.types._
 import org.apache.spark.util.ArrayImplicits._
+import org.apache.spark.util.SizeEstimator
 
 /**
  * Params for [[Imputer]] and [[ImputerModel]].
@@ -246,6 +247,14 @@ class ImputerModel private[ml] (
   // For ml connect only
   private[ml] def this() = this("", Array.empty, Array.emptyDoubleArray)
 
+  private[spark] override def estimatedSize: Long = {
+    // columnNames: Array[String]
+    var size = estimateMatadataSize + SizeEstimator.estimate(columnNames)
+    // surrogates: Array[Double]
+    size += SizeEstimator.estimate(surrogates)
+    size
+  }
+
   @Since("2.2.0")
   def surrogateDF: DataFrame = {
     val spark = SparkSession.builder().getOrCreate()
@@ -311,11 +320,16 @@ object ImputerModel extends MLReadable[ImputerModel] {
   private[ImputerModel] class ImputerModelWriter(instance: ImputerModel) extends MLWriter {
 
     override protected def saveImpl(path: String): Unit = {
+      import org.apache.spark.ml.util.ReadWriteUtils._
       DefaultParamsWriter.saveMetadata(instance, path, sparkSession)
       val dataPath = new Path(path, "data").toString
       if (ReadWriteUtils.localSavingModeState.get()) {
         ReadWriteUtils.saveObjectToLocal[(Array[String], Array[Double])](
-          dataPath, (instance.columnNames, instance.surrogates)
+          dataPath, (instance.columnNames, instance.surrogates),
+          (v, dos) => {
+            serializeStringArray(v._1, dos)
+            serializeDoubleArray(v._2, dos)
+          }
         )
       } else {
         instance.surrogateDF.repartition(1).write.parquet(dataPath)
@@ -328,10 +342,18 @@ object ImputerModel extends MLReadable[ImputerModel] {
     private val className = classOf[ImputerModel].getName
 
     override def load(path: String): ImputerModel = {
+      import org.apache.spark.ml.util.ReadWriteUtils._
       val metadata = DefaultParamsReader.loadMetadata(path, sparkSession, className)
       val dataPath = new Path(path, "data").toString
       val model = if (ReadWriteUtils.localSavingModeState.get()) {
-        val data = ReadWriteUtils.loadObjectFromLocal[(Array[String], Array[Double])](dataPath)
+        val data = ReadWriteUtils.loadObjectFromLocal[(Array[String], Array[Double])](
+          dataPath,
+          dis => {
+            val v1 = deserializeStringArray(dis)
+            val v2 = deserializeDoubleArray(dis)
+            (v1, v2)
+          }
+        )
         new ImputerModel(metadata.uid, data._1, data._2)
       } else {
         val row = sparkSession.read.parquet(dataPath).head()

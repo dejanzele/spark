@@ -20,13 +20,12 @@ package org.apache.spark.sql.execution.datasources.v2
 import scala.jdk.CollectionConverters._
 
 import org.apache.spark.internal.LogKeys.TABLE_NAME
-import org.apache.spark.internal.MDC
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.catalyst.analysis.TableAlreadyExistsException
 import org.apache.spark.sql.catalyst.expressions.Attribute
 import org.apache.spark.sql.catalyst.plans.logical.TableSpec
-import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, TableCatalog, TableInfo}
-import org.apache.spark.sql.connector.expressions.Transform
+import org.apache.spark.sql.connector.catalog.{CatalogV2Util, Column, Identifier, TableCatalog, TableInfo, WriteDistributionMode}
+import org.apache.spark.sql.connector.expressions.{SortOrder => V2SortOrder, Transform}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 
 case class CreateTableExec(
@@ -35,7 +34,9 @@ case class CreateTableExec(
     columns: Array[Column],
     partitioning: Seq[Transform],
     tableSpec: TableSpec,
-    ignoreIfExists: Boolean) extends LeafV2CommandExec {
+    ignoreIfExists: Boolean,
+    writeDistributionMode: WriteDistributionMode,
+    writeOrdering: Seq[V2SortOrder]) extends LeafV2CommandExec {
   import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 
   val tableProperties = CatalogV2Util.convertTableProperties(tableSpec)
@@ -48,6 +49,8 @@ case class CreateTableExec(
           .withPartitions(partitioning.toArray)
           .withProperties(tableProperties.asJava)
           .withConstraints(tableSpec.constraints.toArray)
+          .withWriteDistributionMode(writeDistributionMode)
+          .withWriteOrdering(writeOrdering.toArray)
           .build()
         catalog.createTable(identifier, tableInfo)
       } catch {

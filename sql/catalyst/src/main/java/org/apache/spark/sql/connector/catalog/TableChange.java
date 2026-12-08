@@ -200,10 +200,10 @@ public interface TableChange {
    * If the field does not exist, the change will result in an {@link IllegalArgumentException}.
    *
    * @param fieldNames field names of the column to update
-   * @param newComment the new comment
+   * @param newComment the new comment, or null to remove the existing comment
    * @return a TableChange for the update
    */
-  static TableChange updateColumnComment(String[] fieldNames, String newComment) {
+  static TableChange updateColumnComment(String[] fieldNames, @Nullable String newComment) {
     return new UpdateColumnComment(fieldNames, newComment);
   }
 
@@ -232,8 +232,28 @@ public interface TableChange {
    * @param fieldNames field names of the column to update
    * @param newDefaultValue the new default value SQL string (Spark SQL dialect).
    * @return a TableChange for the update
+   *
+   * @deprecated Please use {@link #updateColumnDefaultValue(String[], DefaultValue)} instead.
    */
+  @Deprecated(since = "4.1.0")
   static TableChange updateColumnDefaultValue(String[] fieldNames, String newDefaultValue) {
+    return new UpdateColumnDefaultValue(fieldNames, new ColumnDefaultValue(newDefaultValue, null));
+  }
+
+  /**
+   * Create a TableChange for updating the default value of a field.
+   * <p>
+   * The name is used to find the field to update.
+   * <p>
+   * If the field does not exist, the change will result in an {@link IllegalArgumentException}.
+   *
+   * @param fieldNames field names of the column to update
+   * @param newDefaultValue the new default value SQL (Spark SQL dialect and
+   *                        V2 expression representation if it can be converted).
+   *                        Null indicates dropping column default value
+   * @return a TableChange for the update
+   */
+  static TableChange updateColumnDefaultValue(String[] fieldNames, DefaultValue newDefaultValue) {
     return new UpdateColumnDefaultValue(fieldNames, newDefaultValue);
   }
 
@@ -284,6 +304,11 @@ public interface TableChange {
     }
 
     @Override
+    public String toString() {
+      return "SET PROPERTY " + property + " = " + value;
+    }
+
+    @Override
     public boolean equals(Object o) {
       if (this == o) return true;
       if (o == null || getClass() != o.getClass()) return false;
@@ -327,6 +352,11 @@ public interface TableChange {
 
     public String property() {
       return property;
+    }
+
+    @Override
+    public String toString() {
+      return "REMOVE PROPERTY " + property;
     }
 
     @Override
@@ -410,6 +440,10 @@ public interface TableChange {
     String[] fieldNames();
   }
 
+  static String fieldPath(String[] fieldNames) {
+    return String.join(".", fieldNames);
+  }
+
   /**
    * A TableChange to add a field. The implementation may need to back-fill all the existing data
    * to add this new column, or remember the column default value specified here and let the reader
@@ -487,6 +521,11 @@ public interface TableChange {
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
     }
+
+    @Override
+    public String toString() {
+      return "ADD COLUMN " + TableChange.fieldPath(fieldNames) + " " + dataType.sql();
+    }
   }
 
   /**
@@ -530,6 +569,11 @@ public interface TableChange {
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
     }
+
+    @Override
+    public String toString() {
+      return "RENAME COLUMN " + TableChange.fieldPath(fieldNames) + " TO " + newName;
+    }
   }
 
   /**
@@ -571,6 +615,11 @@ public interface TableChange {
       int result = Objects.hash(newDataType);
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
+    }
+
+    @Override
+    public String toString() {
+      return "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " TYPE " + newDataType.sql();
     }
   }
 
@@ -614,6 +663,13 @@ public interface TableChange {
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
     }
+
+    @Override
+    public String toString() {
+      return nullable
+          ? "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " DROP NOT NULL"
+          : "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " SET NOT NULL";
+    }
   }
 
   /**
@@ -637,6 +693,11 @@ public interface TableChange {
       return fieldNames;
     }
 
+    /**
+     * Returns the new comment of the column, or null to remove the existing comment (making the
+     * comment genuinely absent, as opposed to setting it to an empty string).
+     */
+    @Nullable
     public String newComment() {
       return newComment;
     }
@@ -647,7 +708,7 @@ public interface TableChange {
       if (o == null || getClass() != o.getClass()) return false;
       UpdateColumnComment that = (UpdateColumnComment) o;
       return Arrays.equals(fieldNames, that.fieldNames) &&
-        newComment.equals(that.newComment);
+        Objects.equals(newComment, that.newComment);
     }
 
     @Override
@@ -655,6 +716,13 @@ public interface TableChange {
       int result = Objects.hash(newComment);
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
+    }
+
+    @Override
+    public String toString() {
+      return newComment == null
+              ? "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " DROP COMMENT"
+              : "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " COMMENT";
     }
   }
 
@@ -698,6 +766,11 @@ public interface TableChange {
       result = 31 * result + Arrays.hashCode(fieldNames);
       return result;
     }
+
+    @Override
+    public String toString() {
+      return "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " " + position.toString();
+    }
   }
 
   /**
@@ -709,11 +782,11 @@ public interface TableChange {
    */
   final class UpdateColumnDefaultValue implements ColumnChange {
     private final String[] fieldNames;
-    private final String newDefaultValue;
+    private final DefaultValue newCurrentDefault;
 
-    private UpdateColumnDefaultValue(String[] fieldNames, String newDefaultValue) {
+    private UpdateColumnDefaultValue(String[] fieldNames, DefaultValue newCurrentDefault) {
       this.fieldNames = fieldNames;
-      this.newDefaultValue = newDefaultValue;
+      this.newCurrentDefault = newCurrentDefault;
     }
 
     @Override
@@ -725,23 +798,42 @@ public interface TableChange {
      * Returns the column default value SQL string (Spark SQL dialect). The default value literal
      * is not provided as updating column default values does not need to back-fill existing data.
      * Empty string means dropping the column default value.
+     *
+     * @deprecated Use {@link #newCurrentDefault()} instead.
      */
-    public String newDefaultValue() { return newDefaultValue; }
+    @Deprecated(since = "4.1.0")
+    public String newDefaultValue() {
+      return newCurrentDefault == null ? "" : newCurrentDefault.getSql();
+    }
+
+    /**
+     * Returns the column default value as {@link DefaultValue}.  The default value literal
+     * is not provided as updating column default values does not need to back-fill existing data.
+     * Null means dropping the column default value.
+     */
+    public DefaultValue newCurrentDefault() { return newCurrentDefault; }
 
     @Override
     public boolean equals(Object o) {
-      if (this == o) return true;
       if (o == null || getClass() != o.getClass()) return false;
       UpdateColumnDefaultValue that = (UpdateColumnDefaultValue) o;
       return Arrays.equals(fieldNames, that.fieldNames) &&
-        newDefaultValue.equals(that.newDefaultValue());
+        Objects.equals(newCurrentDefault, that.newCurrentDefault);
     }
 
     @Override
     public int hashCode() {
-      int result = Objects.hash(newDefaultValue);
-      result = 31 * result + Arrays.hashCode(fieldNames);
+      int result = Arrays.hashCode(fieldNames);
+      result = 31 * result + Objects.hashCode(newCurrentDefault);
       return result;
+    }
+
+    @Override
+    public String toString() {
+      return newCurrentDefault == null
+              ? "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " DROP DEFAULT"
+              : "ALTER COLUMN " + TableChange.fieldPath(fieldNames) + " SET DEFAULT " +
+                  newCurrentDefault.getSql();
     }
   }
 
@@ -777,6 +869,11 @@ public interface TableChange {
     @Override
     public int hashCode() {
       return Arrays.hashCode(fieldNames);
+    }
+
+    @Override
+    public String toString() {
+      return "DROP COLUMN " + TableChange.fieldPath(fieldNames);
     }
   }
 

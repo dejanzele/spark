@@ -25,14 +25,15 @@ import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.{FSDataInputStream, Path}
 
 import org.apache.spark.SparkUnsupportedOperationException
-import org.apache.spark.internal.{Logging, LogKeys, MDC}
+import org.apache.spark.internal.{Logging, LogKeys}
 import org.apache.spark.sql.SparkSession
 import org.apache.spark.sql.avro.{AvroDeserializer, AvroSerializer, SchemaConverters}
 import org.apache.spark.sql.catalyst.util.UnsafeRowUtils
-import org.apache.spark.sql.execution.streaming.{CheckpointFileManager, StatefulOperatorStateInfo}
+import org.apache.spark.sql.execution.streaming.checkpointing.CheckpointFileManager
+import org.apache.spark.sql.execution.streaming.operators.stateful.StatefulOperatorStateInfo
 import org.apache.spark.sql.execution.streaming.state.SchemaHelper.{SchemaReader, SchemaWriter}
 import org.apache.spark.sql.execution.streaming.state.StateSchemaCompatibilityChecker.SCHEMA_FORMAT_V3
-import org.apache.spark.sql.internal.SessionState
+import org.apache.spark.sql.internal.{SessionState, SQLConf}
 import org.apache.spark.sql.types._
 
 // Result returned after validating the schema of the state store for schema changes
@@ -80,7 +81,10 @@ class StateSchemaCompatibilityChecker(
     providerId: StateStoreProviderId,
     hadoopConf: Configuration,
     oldSchemaFilePaths: List[Path] = List.empty,
-    newSchemaFilePath: Option[Path] = None) extends Logging {
+    newSchemaFilePath: Option[Path] = None,
+    createSchemaDir: Boolean = true,
+    valueSchemaValidator: Option[StateSchemaCompatibilityChecker.ValueSchemaValidator] = None)
+  extends Logging {
 
   // For OperatorStateMetadataV1: Only one schema file present per operator
   // per query
@@ -88,16 +92,21 @@ class StateSchemaCompatibilityChecker(
   // per query. This variable is the latest one
   private val schemaFileLocation = if (oldSchemaFilePaths.isEmpty) {
     val storeCpLocation = providerId.storeId.storeCheckpointLocation()
-    schemaFile(storeCpLocation)
+    StateSchemaCompatibilityChecker.schemaFile(storeCpLocation)
   } else {
     oldSchemaFilePaths.last
   }
 
   private val fm = CheckpointFileManager.create(schemaFileLocation, hadoopConf)
 
-  fm.mkdirs(schemaFileLocation.getParent)
+  if (createSchemaDir && !fm.exists(schemaFileLocation.getParent)) {
+    fm.mkdirs(schemaFileLocation.getParent)
+  } else if (!createSchemaDir) {
+    logInfo(log"Skipping schema directory creation (createSchemaDir=false) " +
+      log"at ${MDC(LogKeys.CHECKPOINT_LOCATION, schemaFileLocation.getParent.toString)}")
+  }
 
-  private val conf = SparkSession.getActiveSession.get.sessionState.conf
+  private val conf = SparkSession.getActiveSession.map(_.sessionState.conf).getOrElse(new SQLConf())
 
   // Read most recent schema file
   def readSchemaFile(): List[StateStoreColFamilySchema] = {
@@ -111,7 +120,7 @@ class StateSchemaCompatibilityChecker(
   def readSchemaFiles(): Map[String, List[StateStoreColFamilySchema]] = {
     val stateSchemaFilePaths = (oldSchemaFilePaths ++ List(schemaFileLocation)).distinct
     stateSchemaFilePaths.flatMap { schemaFile =>
-        if (fm.exists(schemaFile)) {
+        if (fm.exists(schemaFile.getParent) && fm.exists(schemaFile)) {
           val inStream = fm.open(schemaFile)
           StateSchemaCompatibilityChecker.readSchemaFile(inStream)
         } else {
@@ -125,8 +134,8 @@ class StateSchemaCompatibilityChecker(
       stateStoreColFamilySchema: List[StateStoreColFamilySchema],
       stateSchemaVersion: Int): Unit = {
     // Ensure that schema file path is passed explicitly for schema version 3
-    if (stateSchemaVersion == SCHEMA_FORMAT_V3 && newSchemaFilePath.isEmpty) {
-      throw new IllegalStateException("Schema file path is required for schema version 3")
+    if (stateSchemaVersion >= SCHEMA_FORMAT_V3 && newSchemaFilePath.isEmpty) {
+      throw new IllegalStateException("Schema file path is required for schema version 3+")
     }
 
     val schemaWriter = SchemaWriter.createSchemaWriter(stateSchemaVersion)
@@ -162,7 +171,7 @@ class StateSchemaCompatibilityChecker(
    *         otherwise
    */
   private def getExistingKeyAndValueSchema(): List[StateStoreColFamilySchema] = {
-    if (fm.exists(schemaFileLocation)) {
+    if (fm.exists(schemaFileLocation.getParent) && fm.exists(schemaFileLocation)) {
       readSchemaFile()
     } else {
       List.empty
@@ -239,6 +248,9 @@ class StateSchemaCompatibilityChecker(
       throw StateStoreErrors.stateStoreValueSchemaNotCompatible(storedValueSchema.toString,
         valueSchema.toString)
     } else {
+      if (!ignoreValueSchema) {
+        valueSchemaValidator.foreach(_(providerId.storeId, mostRecentSchema, newSchema))
+      }
       logInfo("Detected schema change which is compatible. Allowing to put rows.")
       (mostRecentSchema, true)
     }
@@ -295,19 +307,19 @@ class StateSchemaCompatibilityChecker(
           newColFamilies.diff(oldColFamilies).toList,
           oldColFamilies.diff(newColFamilies).toList)
       }
-      if (stateSchemaVersion == SCHEMA_FORMAT_V3 && newSchemaFileWritten) {
+      if (stateSchemaVersion >= SCHEMA_FORMAT_V3 && newSchemaFileWritten) {
         createSchemaFile(evolvedSchemas.sortBy(_.colFamilyName), stateSchemaVersion)
       }
 
       newSchemaFileWritten
     }
   }
-
-  private def schemaFile(storeCpLocation: Path): Path =
-    new Path(new Path(storeCpLocation, "_metadata"), "schema")
 }
 
 object StateSchemaCompatibilityChecker extends Logging {
+
+  type ValueSchemaValidator =
+    (StateStoreId, StateStoreColFamilySchema, StateStoreColFamilySchema) => Unit
 
   val SCHEMA_FORMAT_V3: Int = 3
 
@@ -351,8 +363,10 @@ object StateSchemaCompatibilityChecker extends Logging {
    *                          to the schema file location
    * @param newSchemaFilePath - optional path to the destination schema file.
    *                          Needed for schema version 3
+   * @param valueSchemaValidator - additional check for otherwise compatible value schema changes
    * @return - StateSchemaValidationResult containing the result of the schema validation
    */
+  // scalastyle:off argcount
   def validateAndMaybeEvolveStateSchema(
       stateInfo: StatefulOperatorStateInfo,
       hadoopConf: Configuration,
@@ -363,7 +377,9 @@ object StateSchemaCompatibilityChecker extends Logging {
       storeName: String = StateStoreId.DEFAULT_STORE_NAME,
       oldSchemaFilePaths: List[Path] = List.empty,
       newSchemaFilePath: Option[Path] = None,
-      schemaEvolutionEnabled: Boolean = false): StateSchemaValidationResult = {
+      schemaEvolutionEnabled: Boolean = false,
+      valueSchemaValidator: Option[ValueSchemaValidator] = None): StateSchemaValidationResult = {
+    // scalastyle:on argcount
     // SPARK-47776: collation introduces the concept of binary (in)equality, which means
     // in some collation we no longer be able to just compare the binary format of two
     // UnsafeRows to determine equality. For example, 'aaa' and 'AAA' can be "semantically"
@@ -381,7 +397,8 @@ object StateSchemaCompatibilityChecker extends Logging {
     val providerId = StateStoreProviderId(StateStoreId(stateInfo.checkpointLocation,
       stateInfo.operatorId, 0, storeName), stateInfo.queryRunId)
     val checker = new StateSchemaCompatibilityChecker(providerId, hadoopConf,
-      oldSchemaFilePaths = oldSchemaFilePaths, newSchemaFilePath = newSchemaFilePath)
+      oldSchemaFilePaths = oldSchemaFilePaths, newSchemaFilePath = newSchemaFilePath,
+      valueSchemaValidator = valueSchemaValidator)
     // regardless of configuration, we check compatibility to at least write schema file
     // if necessary
     // if the format validation for value schema is disabled, we also disable the schema
@@ -406,10 +423,10 @@ object StateSchemaCompatibilityChecker extends Logging {
       throw result.get
     }
     val schemaFileLocation = if (evolvedSchema) {
-      // if we are using the state schema v3, and we have
+      // if we are using the state schema v3+, and we have
       // evolved schema, this newSchemaFilePath should be defined
       // and we want to populate the metadata with this file
-      if (stateSchemaVersion == SCHEMA_FORMAT_V3) {
+      if (stateSchemaVersion >= SCHEMA_FORMAT_V3) {
         newSchemaFilePath.get.toString
       } else {
         // if we are using any version less than v3, we have written
@@ -418,10 +435,10 @@ object StateSchemaCompatibilityChecker extends Logging {
       }
     } else {
       // if we have not evolved schema (there has been a previous schema)
-      // and we are using state schema v3, this file path would be defined
+      // and we are using state schema v3+, this file path would be defined
       // so we would just populate the next run's metadata file with this
       // file path
-      if (stateSchemaVersion == SCHEMA_FORMAT_V3) {
+      if (stateSchemaVersion >= SCHEMA_FORMAT_V3) {
         oldSchemaFilePaths.last.toString
       } else {
         // if we are using any version less than v3, we have written
@@ -432,4 +449,7 @@ object StateSchemaCompatibilityChecker extends Logging {
 
     StateSchemaValidationResult(evolvedSchema, schemaFileLocation)
   }
+
+  def schemaFile(storeCpLocation: Path): Path =
+    new Path(new Path(storeCpLocation, "_metadata"), "schema")
 }

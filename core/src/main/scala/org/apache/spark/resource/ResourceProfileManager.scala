@@ -21,9 +21,9 @@ import java.util.concurrent.locks.ReentrantReadWriteLock
 
 import scala.collection.mutable.HashMap
 
-import org.apache.spark.{SparkConf, SparkException}
+import org.apache.spark.{SparkConf, SparkException, SparkMasterRegex}
 import org.apache.spark.annotation.Evolving
-import org.apache.spark.internal.{config, Logging, MDC}
+import org.apache.spark.internal.{config, Logging}
 import org.apache.spark.internal.LogKeys
 import org.apache.spark.internal.config.Tests._
 import org.apache.spark.scheduler.{LiveListenerBus, SparkListenerResourceProfileAdded}
@@ -49,7 +49,7 @@ private[spark] class ResourceProfileManager(sparkConf: SparkConf,
   private val dynamicEnabled = Utils.isDynamicAllocationEnabled(sparkConf)
   private val master = sparkConf.getOption("spark.master")
   private val isYarn = master.isDefined && master.get.equals("yarn")
-  private val isK8s = master.isDefined && master.get.startsWith("k8s://")
+  private val isK8s = SparkMasterRegex.isK8s(master)
   private val isStandaloneOrLocalCluster = master.isDefined && (
       master.get.startsWith("spark://") || master.get.startsWith("local-cluster")
     )
@@ -125,25 +125,91 @@ private[spark] class ResourceProfileManager(sparkConf: SparkConf,
     taskRpId == executorRpId || (!dynamicEnabled && taskRp.isInstanceOf[TaskResourceProfile])
   }
 
+  /**
+   * Register the given ResourceProfile unless its id is already registered. Unlike
+   * [[getOrAddEquivalentProfile]], this method does not reuse a profile with equal resources.
+  */
   def addResourceProfile(rp: ResourceProfile): Unit = {
     isSupported(rp)
-    var putNewProfile = false
-    writeLock.lock()
-    try {
-      if (!resourceProfileIdToResourceProfile.contains(rp.id)) {
-        val prev = resourceProfileIdToResourceProfile.put(rp.id, rp)
-        if (prev.isEmpty) putNewProfile = true
+    registerProfileIfAbsent(rp, findProfileById)
+  }
+
+  /**
+   * Get the registered ResourceProfile whose resources are equal to the given one, registering
+   * the given profile first if no equivalent one exists yet.
+   */
+  def getOrAddEquivalentProfile(rp: ResourceProfile): ResourceProfile = {
+    isSupported(rp)
+    registerProfileIfAbsent(rp, findEquivalentOrSameIdProfile)
+  }
+
+  private def registerProfileIfAbsent(
+      rp: ResourceProfile,
+      findRegistered: ResourceProfile => Option[ResourceProfile]): ResourceProfile = {
+    val existingProfile = {
+      readLock.lock()
+      try {
+        findRegistered(rp)
+      } finally {
+        readLock.unlock()
       }
-    } finally {
-      writeLock.unlock()
     }
-    // do this outside the write lock only when we add a new profile
-    if (putNewProfile) {
-      // force the computation of maxTasks and limitingResource now so we don't have cost later
+    existingProfile.getOrElse {
+      // Validate before inserting so a malformed profile never enters the registry, where it
+      // would stay visible to the whole application. The cpus amount is checked under the map
+      // key -- the identity scheduling uses -- with the same rule as the request entry points:
+      // construction stays lenient (deserialization of persisted data must accept anything an
+      // earlier release wrote), so registration is the enforcement point for every live path,
+      // including raw profile construction and Spark Connect.
+      rp.taskResources.get(ResourceProfile.CPUS).foreach { treq =>
+        require(!treq.amount.isNaN && !treq.amount.isInfinity &&
+          CpuAmount.isInRange(CpuAmount.normalize(BigDecimal(treq.amount.toString))),
+          s"The cpus amount ${treq.amount} must be at least 1e-9 and at most ${Int.MaxValue}.")
+      }
+      // Force the computation of maxTasks and limitingResource now so we don't have cost later;
+      // doing it before the insert also surfaces any other malformed shape (e.g. a task
+      // resource without a matching executor resource) before registration instead of after.
       rp.limitingResource(sparkConf)
-      logInfo(log"Added ResourceProfile id: ${MDC(LogKeys.RESOURCE_PROFILE_ID, rp.id)}")
-      listenerBus.post(SparkListenerResourceProfileAdded(rp))
+      var addedProfile: Option[ResourceProfile] = None
+      val resolvedProfile = {
+        writeLock.lock()
+        try {
+          // Another thread may have added this profile after the read-lock fast path, so check
+          // again while holding the write lock.
+          findRegistered(rp).getOrElse {
+            resourceProfileIdToResourceProfile.put(rp.id, rp)
+            addedProfile = Some(rp)
+            rp
+          }
+        } finally {
+          writeLock.unlock()
+        }
+      }
+      // do this outside the write lock only when we add a new profile
+      addedProfile.foreach(onProfileAdded)
+      resolvedProfile
     }
+  }
+
+  private def findProfileById(rp: ResourceProfile): Option[ResourceProfile] = {
+    resourceProfileIdToResourceProfile.get(rp.id)
+  }
+
+  private def findEquivalentOrSameIdProfile(rp: ResourceProfile): Option[ResourceProfile] = {
+    resourceProfileIdToResourceProfile.get(rp.id).orElse(findEquivalentProfile(rp))
+  }
+
+  private def findEquivalentProfile(rp: ResourceProfile): Option[ResourceProfile] = {
+    resourceProfileIdToResourceProfile.values.find { existing =>
+      val sameDefaultStatus =
+        (existing eq defaultProfile) == (rp eq defaultProfile)
+      sameDefaultStatus && existing.resourcesEqual(rp)
+    }
+  }
+
+  private def onProfileAdded(rp: ResourceProfile): Unit = {
+    logInfo(log"Added ResourceProfile id: ${MDC(LogKeys.RESOURCE_PROFILE_ID, rp.id)}")
+    listenerBus.post(SparkListenerResourceProfileAdded(rp))
   }
 
   /*
@@ -162,15 +228,14 @@ private[spark] class ResourceProfileManager(sparkConf: SparkConf,
   }
 
   /*
-   * If the ResourceProfile passed in is equivalent to an existing one, return the
-   * existing one, other return None
+   * If the ResourceProfile passed in is equivalent to an existing one, return the existing one.
+   * The actual default profile is kept distinct because cluster managers give its id special
+   * semantics that do not apply to explicit profiles with otherwise equal resources.
    */
   def getEquivalentProfile(rp: ResourceProfile): Option[ResourceProfile] = {
     readLock.lock()
     try {
-      resourceProfileIdToResourceProfile.find { case (_, rpEntry) =>
-        rpEntry.resourcesEqual(rp)
-      }.map(_._2)
+      findEquivalentProfile(rp)
     } finally {
       readLock.unlock()
     }

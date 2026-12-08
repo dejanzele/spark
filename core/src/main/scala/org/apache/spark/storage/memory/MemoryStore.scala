@@ -20,6 +20,7 @@ package org.apache.spark.storage.memory
 import java.io.OutputStream
 import java.nio.ByteBuffer
 import java.util.LinkedHashMap
+import java.util.zip.Checksum
 
 import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
@@ -27,10 +28,8 @@ import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.util.control.NonFatal
 
-import com.google.common.io.ByteStreams
-
 import org.apache.spark.{SparkConf, SparkException, TaskContext}
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.internal.config.{STORAGE_UNROLL_MEMORY_THRESHOLD, UNROLL_MEMORY_CHECK_PERIOD, UNROLL_MEMORY_GROWTH_FACTOR}
 import org.apache.spark.memory.{MemoryManager, MemoryMode}
@@ -348,7 +347,8 @@ private[spark] class MemoryStore(
       blockId: BlockId,
       values: Iterator[T],
       classTag: ClassTag[T],
-      memoryMode: MemoryMode): Either[PartiallySerializedBlock[T], Long] = {
+      memoryMode: MemoryMode,
+      checksum: Option[Checksum] = None): Either[PartiallySerializedBlock[T], Long] = {
 
     require(!contains(blockId), s"Block $blockId is already present in the MemoryStore")
 
@@ -365,7 +365,7 @@ private[spark] class MemoryStore(
     }
 
     val valuesHolder = new SerializedValuesHolder[T](blockId, chunkSize, classTag,
-      memoryMode, serializerManager)
+      memoryMode, serializerManager, checksum)
 
     val res = putIterator(blockId, values, classTag, memoryMode, valuesHolder) match {
       case Right(storedSize) => Right(storedSize)
@@ -732,7 +732,8 @@ private class SerializedValuesHolder[T](
     chunkSize: Int,
     classTag: ClassTag[T],
     memoryMode: MemoryMode,
-    serializerManager: SerializerManager) extends ValuesHolder[T] {
+    serializerManager: SerializerManager,
+    checksum: Option[Checksum] = None) extends ValuesHolder[T] {
   val allocator = memoryMode match {
     case MemoryMode.ON_HEAP => ByteBuffer.allocate _
     case MemoryMode.OFF_HEAP => Platform.allocateDirectBuffer _
@@ -744,7 +745,10 @@ private class SerializedValuesHolder[T](
   val serializationStream: SerializationStream = {
     val autoPick = !blockId.isInstanceOf[StreamBlockId]
     val ser = serializerManager.getSerializer(classTag, autoPick).newInstance()
-    ser.serializeStream(serializerManager.wrapForCompression(blockId, redirectableStream))
+    // Optionally fold a content checksum over the serialized+compressed plaintext (composed above
+    // the sink, below compression).
+    val sink = serializerManager.wrapForChecksum(checksum, redirectableStream)
+    ser.serializeStream(serializerManager.wrapForCompression(blockId, sink))
   }
 
   override def storeValue(value: T): Unit = {
@@ -905,7 +909,7 @@ private[storage] class PartiallySerializedBlock[T](
         // We want to close the output stream in order to free any resources associated with the
         // serializer itself (such as Kryo's internal buffers). close() might cause data to be
         // written, so redirect the output stream to discard that data.
-        redirectableOutputStream.setOutputStream(ByteStreams.nullOutputStream())
+        redirectableOutputStream.setOutputStream(OutputStream.nullOutputStream())
         serializationStream.close()
       } finally {
         discarded = true
@@ -923,7 +927,7 @@ private[storage] class PartiallySerializedBlock[T](
     verifyNotConsumedAndNotDiscarded()
     consumed = true
     // `unrolled`'s underlying buffers will be freed once this input stream is fully read:
-    ByteStreams.copy(unrolledBuffer.toInputStream(dispose = true), os)
+    unrolledBuffer.toInputStream(dispose = true).transferTo(os)
     memoryStore.releaseUnrollMemoryForThisTask(memoryMode, unrollMemory)
     redirectableOutputStream.setOutputStream(os)
     while (rest.hasNext) {

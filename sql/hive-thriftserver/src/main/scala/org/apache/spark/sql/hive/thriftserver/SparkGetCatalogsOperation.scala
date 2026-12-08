@@ -22,7 +22,7 @@ import org.apache.hive.service.cli.OperationState
 import org.apache.hive.service.cli.operation.GetCatalogsOperation
 import org.apache.hive.service.cli.session.HiveSession
 
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.SparkSession
 
@@ -39,14 +39,10 @@ private[hive] class SparkGetCatalogsOperation(
   with SparkOperation
   with Logging {
 
-  override def runInternal(): Unit = {
+  override def runInternal(): Unit = withClassLoader { _ =>
     val logMsg = "Listing catalogs"
     logInfo(log"Listing catalogs with ${MDC(STATEMENT_ID, statementId)}")
     setState(OperationState.RUNNING)
-    // Always use the latest class loader provided by executionHive's state.
-    val executionHiveClassLoader = session.sharedState.jarClassLoader
-    Thread.currentThread().setContextClassLoader(executionHiveClassLoader)
-
     HiveThriftServer2.eventManager.onStatementStart(
       statementId,
       parentSession.getSessionHandle.getSessionId.toString,
@@ -57,6 +53,14 @@ private[hive] class SparkGetCatalogsOperation(
     try {
       if (isAuthV2Enabled) {
         authorizeMetaGets(HiveOperationType.GET_CATALOGS, null)
+      }
+      if (isCatalogMetadataEnabled) {
+        // Note: listCatalogs() returns only ALREADY-LOADED catalogs (catalogs configured via
+        // spark.sql.catalog.* but never accessed are not returned). We do NOT eagerly load
+        // all configured catalogs to avoid unexpected side effects and performance overhead.
+        catalogManager.listCatalogs(None).foreach { catalogName =>
+          rowSet.addRow(Array[AnyRef](catalogName))
+        }
       }
       setState(OperationState.FINISHED)
     } catch onError()

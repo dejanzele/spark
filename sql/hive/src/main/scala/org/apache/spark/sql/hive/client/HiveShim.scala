@@ -38,7 +38,7 @@ import org.apache.hadoop.hive.ql.processors.{CommandProcessor, CommandProcessorF
 import org.apache.hadoop.hive.ql.session.SessionState
 import org.apache.hadoop.hive.serde.serdeConstants
 
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{CONFIG, CONFIG2, CONFIG3}
 import org.apache.spark.metrics.source.HiveCatalogMetrics
 import org.apache.spark.sql.catalyst.{FunctionIdentifier, InternalRow}
@@ -98,8 +98,6 @@ private[client] sealed abstract class Shim {
   def databaseExists(hive: Hive, dbName: String): Boolean
 
   def setDataLocation(table: Table, loc: String): Unit
-
-  def getAllPartitions(hive: Hive, table: Table): Seq[Partition]
 
   def getPartitionsByFilter(
       hive: Hive,
@@ -336,11 +334,6 @@ private[client] class Shim_v2_0 extends Shim with Logging {
     hive.createPartitions(addPartitionDesc)
   }
 
-  override def getAllPartitions(hive: Hive, table: Table): Seq[Partition] = {
-    recordHiveCall()
-    hive.getAllPartitionsOf(table).asScala.toSeq
-  }
-
   override def getPartitionsByFilter(
       hive: Hive,
       table: Table,
@@ -351,7 +344,12 @@ private[client] class Shim_v2_0 extends Shim with Logging {
     val filter = convertFilters(table, predicates)
 
     val partitions =
-      if (filter.isEmpty) {
+      if (referencesCharVarcharPartitionKey(catalogTable, predicates)) {
+        // convertFilters skips CHAR/VARCHAR keys. If another conjunct is supported, its
+        // non-empty filter would otherwise fetch a superset before residual pruning.
+        prunePartitionsFastFallback(
+          hive, table, catalogTable, predicates, forceClientSide = true)
+      } else if (filter.isEmpty) {
         prunePartitionsFastFallback(hive, table, catalogTable, predicates)
       } else {
         logDebug(s"Hive metastore filter is '$filter'.")
@@ -391,11 +389,29 @@ private[client] class Shim_v2_0 extends Shim with Logging {
     partitions.asScala.toSeq
   }
 
+  private def referencesCharVarcharPartitionKey(
+      catalogTable: CatalogTable,
+      predicates: Seq[Expression]): Boolean = {
+    SQLConf.get.charVarcharStandardSemantics && {
+      val charVarcharPartNames = catalogTable.partitionSchema.fields.collect {
+        case f if CharVarcharUtils.hasCharVarchar(f.dataType) => f.name
+      }
+      charVarcharPartNames.nonEmpty && {
+        val resolver = SQLConf.get.resolver
+        predicates.exists(_.exists {
+          case a: Attribute => charVarcharPartNames.exists(n => resolver(n, a.name))
+          case _ => false
+        })
+      }
+    }
+  }
+
   private def prunePartitionsFastFallback(
       hive: Hive,
       table: Table,
       catalogTable: CatalogTable,
-      predicates: Seq[Expression]): java.util.Collection[Partition] = {
+      predicates: Seq[Expression],
+      forceClientSide: Boolean = false): java.util.Collection[Partition] = {
     val timeZoneId = SQLConf.get.sessionLocalTimeZone
 
     // Because there is no way to know whether the partition properties has timeZone,
@@ -408,9 +424,9 @@ private[client] class Shim_v2_0 extends Shim with Logging {
       }
     }
 
-    if (!SQLConf.get.metastorePartitionPruningFastFallback ||
-      predicates.isEmpty ||
-      predicates.exists(hasTimeZoneAwareExpression)) {
+    if ((!forceClientSide && !SQLConf.get.metastorePartitionPruningFastFallback) ||
+        predicates.isEmpty ||
+        predicates.exists(hasTimeZoneAwareExpression)) {
       recordHiveCall()
       hive.getAllPartitionsOf(table)
     } else {
@@ -749,12 +765,12 @@ private[client] class Shim_v2_0 extends Shim with Logging {
       }
     }
 
-    def convertInToOr(name: String, values: Seq[String]): String = {
-      values.map(value => s"$name = $value").mkString("(", " or ", ")")
+    def convertIn(name: String, values: Seq[String]): String = {
+      s"($name) in (${values.mkString(", ")})"
     }
 
-    def convertNotInToAnd(name: String, values: Seq[String]): String = {
-      values.map(value => s"$name != $value").mkString("(", " and ", ")")
+    def convertNotIn(name: String, values: Seq[String]): String = {
+      s"($name) not in (${values.mkString(", ")})"
     }
 
     def hasNullLiteral(list: Seq[Expression]): Boolean = list.exists {
@@ -786,11 +802,11 @@ private[client] class Shim_v2_0 extends Shim with Logging {
 
       case In(ExtractAttribute(SupportedAttribute(name)), ExtractableLiterals(values))
           if useAdvanced =>
-        Some(convertInToOr(name, values))
+        Some(convertIn(name, values))
 
       case Not(In(ExtractAttribute(SupportedAttribute(name)), ExtractableLiterals(values)))
           if useAdvanced =>
-        Some(convertNotInToAnd(name, values))
+        Some(convertNotIn(name, values))
 
       case InSet(child, values) if useAdvanced && values.size > inSetThreshold =>
         val dataType = child.dataType
@@ -802,19 +818,19 @@ private[client] class Shim_v2_0 extends Shim with Logging {
 
       case InSet(child @ ExtractAttribute(SupportedAttribute(name)), ExtractableDateValues(values))
           if useAdvanced && child.dataType == DateType =>
-        Some(convertInToOr(name, values))
+        Some(convertIn(name, values))
 
       case Not(InSet(child @ ExtractAttribute(SupportedAttribute(name)),
         ExtractableDateValues(values))) if useAdvanced && child.dataType == DateType =>
-        Some(convertNotInToAnd(name, values))
+        Some(convertNotIn(name, values))
 
       case InSet(ExtractAttribute(SupportedAttribute(name)), ExtractableValues(values))
           if useAdvanced =>
-        Some(convertInToOr(name, values))
+        Some(convertIn(name, values))
 
       case Not(InSet(ExtractAttribute(SupportedAttribute(name)), ExtractableValues(values)))
           if useAdvanced =>
-        Some(convertNotInToAnd(name, values))
+        Some(convertNotIn(name, values))
 
       case op @ SpecialBinaryComparison(
           ExtractAttribute(SupportedAttribute(name)), ExtractableLiteral(value)) =>
@@ -1543,3 +1559,7 @@ private[client] class Shim_v4_0 extends Shim_v3_1 {
     renamePartitionMethod.invoke(hive, table, oldPartSpec, newPart, writeIdInLoadTableOrPartition)
   }
 }
+
+private[client] class Shim_v4_1 extends Shim_v4_0
+
+private[client] class Shim_v4_2 extends Shim_v4_1

@@ -20,7 +20,6 @@ package org.apache.spark.sql.classic
 import org.apache.spark.SparkRuntimeException
 import org.apache.spark.annotation.Stable
 import org.apache.spark.api.python.PythonEvalType
-import org.apache.spark.broadcast.Broadcast
 import org.apache.spark.sql
 import org.apache.spark.sql.{AnalysisException, Column, Encoder}
 import org.apache.spark.sql.catalyst.analysis.{UnresolvedAlias, UnresolvedAttribute, UnresolvedOrdinal}
@@ -61,8 +60,10 @@ class RelationalGroupedDataset protected[sql](
   import df.sparkSession.toRichColumn
 
   override protected def toDF(aggCols: Seq[Column]): DataFrame = {
+    // Compute the output at most once. For a `Project`, it creates new attributes on every call.
+    lazy val inputAttributes = df.logicalPlan.output
     val aggExprs = aggCols.map(_.expr).map { e =>
-      withInputType(e, df.exprEnc, df.logicalPlan.output)
+      withInputType(e, df.exprEnc, inputAttributes)
     }
 
     @scala.annotation.nowarn("cat=deprecation")
@@ -223,48 +224,6 @@ class RelationalGroupedDataset protected[sql](
   }
 
   /**
-   * Applies the given serialized R function `func` to each group of data. For each unique group,
-   * the function will be passed the group key and an iterator that contains all of the elements in
-   * the group. The function can return an iterator containing elements of an arbitrary type which
-   * will be returned as a new `DataFrame`.
-   *
-   * This function does not support partial aggregation, and as a result requires shuffling all
-   * the data in the [[Dataset]]. If an application intends to perform an aggregation over each
-   * key, it is best to use the reduce function or an
-   * `org.apache.spark.sql.expressions#Aggregator`.
-   *
-   * Internally, the implementation will spill to disk if any given group is too large to fit into
-   * memory.  However, users must take care to avoid materializing the whole iterator for a group
-   * (for example, by calling `toList`) unless they are sure that this is possible given the memory
-   * constraints of their cluster.
-   *
-   * @since 2.0.0
-   */
-  private[sql] def flatMapGroupsInR(
-      f: Array[Byte],
-      packageNames: Array[Byte],
-      broadcastVars: Array[Broadcast[Object]],
-      outputSchema: StructType): DataFrame = {
-      val groupingNamedExpressions = groupingExprs.map(alias)
-      val groupingCols = groupingNamedExpressions.map(Column(_))
-      val groupingDataFrame = df.select(groupingCols : _*)
-      val groupingAttributes = groupingNamedExpressions.map(_.toAttribute)
-      Dataset.ofRows(
-        df.sparkSession,
-        FlatMapGroupsInR(
-          f,
-          packageNames,
-          broadcastVars,
-          outputSchema,
-          groupingDataFrame.exprEnc.deserializer,
-          df.exprEnc.deserializer,
-          df.exprEnc.schema,
-          groupingAttributes,
-          df.logicalPlan.output,
-          df.logicalPlan))
-  }
-
-  /**
    * Applies a grouped vectorized python user-defined function to each group of data.
    * The user-defined function defines a transformation: `pandas.DataFrame` -> `pandas.DataFrame`.
    * For each group, all elements in the group are passed as a `pandas.DataFrame` and the results
@@ -278,7 +237,8 @@ class RelationalGroupedDataset protected[sql](
    */
   private[sql] def flatMapGroupsInPandas(column: Column): DataFrame = {
     val expr = column.expr.asInstanceOf[PythonUDF]
-    require(expr.evalType == PythonEvalType.SQL_GROUPED_MAP_PANDAS_UDF,
+    require(expr.evalType == PythonEvalType.SQL_GROUPED_MAP_PANDAS_UDF ||
+      expr.evalType == PythonEvalType.SQL_GROUPED_MAP_PANDAS_ITER_UDF,
       "Must pass a grouped map pandas udf")
     require(expr.dataType.isInstanceOf[StructType],
       s"The returnType of the udf must be a ${StructType.simpleString}")
@@ -311,7 +271,8 @@ class RelationalGroupedDataset protected[sql](
    */
   private[sql] def flatMapGroupsInArrow(column: Column): DataFrame = {
     val expr = column.expr.asInstanceOf[PythonUDF]
-    require(expr.evalType == PythonEvalType.SQL_GROUPED_MAP_ARROW_UDF,
+    require(expr.evalType == PythonEvalType.SQL_GROUPED_MAP_ARROW_UDF ||
+      expr.evalType == PythonEvalType.SQL_GROUPED_MAP_ARROW_ITER_UDF,
       "Must pass a grouped map arrow udf")
     require(expr.dataType.isInstanceOf[StructType],
       s"The returnType of the udf must be a ${StructType.simpleString}")
@@ -444,8 +405,8 @@ class RelationalGroupedDataset protected[sql](
       stateStructType: StructType,
       outputModeStr: String,
       timeoutConfStr: String): DataFrame = {
-    val timeoutConf = org.apache.spark.sql.execution.streaming
-      .GroupStateImpl.groupStateTimeoutFromString(timeoutConfStr)
+    val timeoutConf = org.apache.spark.sql.execution.streaming.operators.stateful.
+      flatmapgroupswithstate.GroupStateImpl.groupStateTimeoutFromString(timeoutConfStr)
     val outputMode = InternalOutputModes(outputModeStr)
     if (outputMode != OutputMode.Append && outputMode != OutputMode.Update) {
       throw new IllegalArgumentException("The output mode of function should be append or update")

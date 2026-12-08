@@ -53,6 +53,14 @@ private[spark] trait BasicTestsSuite { k8sSuite: KubernetesSuite =>
     runSparkPiAndVerifyCompletion()
   }
 
+  test("SPARK-53944: Run SparkPi without driver service", k8sTestTag) {
+    sparkAppConf.set(
+      "spark.kubernetes.driver.pod.excludedFeatureSteps",
+      "org.apache.spark.deploy.k8s.features.DriverServiceFeatureStep")
+    sparkAppConf.set("spark.kubernetes.executor.useDriverPodIP", "true")
+    runSparkPiAndVerifyCompletion()
+  }
+
   test("Run SparkPi with no resources & statefulset allocation", k8sTestTag) {
     sparkAppConf.set("spark.kubernetes.allocation.pods.allocator", "statefulset")
     runSparkPiAndVerifyCompletion()
@@ -70,7 +78,7 @@ private[spark] trait BasicTestsSuite { k8sSuite: KubernetesSuite =>
   }
 
   test("Run SparkPi with a very long application name.", k8sTestTag) {
-    sparkAppConf.set("spark.app.name", "long" * 40)
+    sparkAppConf.set("spark.app.name", "long".repeat(40))
     runSparkPiAndVerifyCompletion()
   }
 
@@ -176,6 +184,23 @@ private[spark] trait BasicTestsSuite { k8sSuite: KubernetesSuite =>
             .exists(envVar => envVar.getName == "SPARK_DRIVER_POD_IP")
         }
       })
+  }
+
+  test("SPARK-59798: Support spark.executor.extraLibraryPath", k8sTestTag) {
+    sparkAppConf
+      .set("spark.executor.extraLibraryPath", "/opt/lib1:/opt/lib2")
+      .set("spark.executor.extraJavaOptions", "-XshowSettings:properties")
+      .set("spark.kubernetes.executor.deleteOnTermination", "false")
+    runSparkApplicationAndVerifyCompletion(
+      appResource = containerLocalSparkDistroExamplesJar,
+      mainClass = SPARK_PI_MAIN_CLASS,
+      expectedDriverLogOnCompletion = Seq("Pi is roughly 3"),
+      // The executor JVM prepends LD_LIBRARY_PATH to java.library.path
+      expectedExecutorLogOnCompletion = Seq("java.library.path = /opt/lib1"),
+      appArgs = Array.empty[String],
+      driverPodChecker = doBasicDriverPodCheck,
+      executorPodChecker = doBasicExecutorPodCheck,
+      isJVM = true)
   }
 }
 

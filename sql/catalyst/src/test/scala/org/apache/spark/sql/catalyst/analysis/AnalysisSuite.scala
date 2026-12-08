@@ -17,7 +17,8 @@
 
 package org.apache.spark.sql.catalyst.analysis
 
-import java.util.{TimeZone, UUID}
+import java.lang.management.ManagementFactory
+import java.util.{Set => JSet, TimeZone, UUID}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
@@ -42,7 +43,8 @@ import org.apache.spark.sql.catalyst.plans.logical._
 import org.apache.spark.sql.catalyst.plans.physical.{HashPartitioning, Partitioning, RangePartitioning, RoundRobinPartitioning}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.util._
-import org.apache.spark.sql.connector.catalog.{Identifier, InMemoryTable}
+import org.apache.spark.sql.connector.catalog.{Column, Identifier, InMemoryTable, Table, TableCapability}
+import org.apache.spark.sql.connector.expressions.{Expressions, Transform}
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.execution.datasources.v2.DataSourceV2Relation
 import org.apache.spark.sql.internal.SQLConf
@@ -51,6 +53,244 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
 class AnalysisSuite extends AnalysisTest with Matchers {
   import org.apache.spark.sql.catalyst.analysis.TestRelations._
+
+  gridTest("insertion column projection preserves caller-owned aliases")(
+      Seq(IntegerType, StructType(Seq(StructField("input", IntegerType, nullable = false))),
+        ArrayType(StructType(Seq(StructField("input", IntegerType))), containsNull = false),
+        MapType(StringType, StructType(Seq(StructField("input", IntegerType))),
+          valueContainsNull = false))) { inputType =>
+    val renamedType = inputType match {
+      case struct: StructType => StructType(struct.fields.map(_.copy(name = "target")))
+      case ArrayType(struct: StructType, containsNull) =>
+        ArrayType(StructType(struct.fields.map(_.copy(name = "target"))), containsNull)
+      case MapType(keyType, struct: StructType, valueContainsNull) =>
+        MapType(keyType, StructType(struct.fields.map(_.copy(name = "target"))), valueContainsNull)
+      case other => other
+    }
+    val input = AttributeReference("input", inputType)()
+    val target = AttributeReference("target", renamedType)()
+    val expressionId = NamedExpression.newExprId
+    var aliasesCreated = 0
+    val projected = InsertionResolution.resolveByNameColumn(
+      input,
+      target,
+      (child, name) => {
+        aliasesCreated += 1
+        Alias(child, name)(exprId = expressionId)
+      },
+      "t",
+      caseSensitiveResolution,
+      resolveDifferentArityByPosition = false)
+    assert(aliasesCreated == 1)
+    assert(projected.exprId == expressionId)
+    assert(projected.name == target.name)
+    val expectedChild = inputType match {
+      case _: StructType | _: ArrayType | _: MapType => Cast(input, renamedType)
+      case _ => input
+    }
+    assert(projected.child == expectedChild)
+  }
+
+  test("insertion base preserves overridden resolver dispatch") {
+    withSQLConf(SQLConf.CASE_SENSITIVE.key -> "true") {
+      var reads = 0
+      val rule = new ResolveInsertionBase {
+        override def resolver: Resolver = {
+          reads += 1
+          caseInsensitiveResolution
+        }
+        override def apply(plan: LogicalPlan): LogicalPlan =
+          createProjectForByNameQuery("t", plan.asInstanceOf[InsertIntoStatement])
+      }
+      val target = TestRelation(Seq(AttributeReference("TARGET", IntegerType)()))
+      val query = LocalRelation(AttributeReference("input", IntegerType)())
+      val insert = InsertIntoStatement(
+        target, Map.empty, Seq("target"), query,
+        overwrite = false, ifPartitionNotExists = false)
+      val projected = rule(insert).asInstanceOf[Project]
+      assert(projected.projectList.map(_.name) == Seq("target"))
+      assert(reads == 2)
+    }
+  }
+
+  gridTest("V2 insertion preserves the rule's overwrite mode and partition resolver")(
+      Seq("STATIC", "DYNAMIC")) { mode =>
+    val owner = new SQLConf
+    val otherMode = if (mode == "STATIC") "DYNAMIC" else "STATIC"
+    owner.setConfString(SQLConf.PARTITION_OVERWRITE_MODE.key, otherMode)
+    owner.setConfString(SQLConf.CASE_SENSITIVE.key, "true")
+    val analyzer = new Analyzer(SimpleAnalyzer.catalogManager) {
+      override def conf: SQLConf = owner
+    }
+    val table = new Table {
+      override def name(): String = "partitioned"
+      override def columns(): Array[Column] =
+        Array(Column.create("id", IntegerType), Column.create("p", IntegerType))
+      override def partitioning(): Array[Transform] = Array(Expressions.identity("p"))
+      override def capabilities(): JSet[TableCapability] = JSet.of[TableCapability]()
+    }
+    val target = DataSourceV2Relation.create(table, None, None)
+    val query = LocalRelation(AttributeReference("id", IntegerType)())
+    val insert = InsertIntoStatement(
+      target, Map("P" -> Some("1")), Nil, query,
+      overwrite = true, ifPartitionNotExists = false)
+    val resolved = withSQLConf(
+        SQLConf.PARTITION_OVERWRITE_MODE.key -> mode,
+        SQLConf.CASE_SENSITIVE.key -> "false") {
+      analyzer.ResolveInsertInto(insert).asInstanceOf[V2WriteCommand]
+    }
+    assert(resolved.query.output.map(_.name) == Seq("id", "p"))
+    if (mode == "DYNAMIC") {
+      assert(resolved.isInstanceOf[OverwritePartitionsDynamic])
+    } else {
+      val overwrite = resolved.asInstanceOf[OverwriteByExpression]
+      assert(overwrite.deleteExpr == EqualNullSafe(
+        UnresolvedAttribute.quoted("p"), Cast(Literal("1"), IntegerType)))
+    }
+
+    val supplied = new SQLConf
+    supplied.setConfString(SQLConf.PARTITION_OVERWRITE_MODE.key, mode)
+    supplied.setConfString(SQLConf.CASE_SENSITIVE.key, "false")
+    withSQLConf(
+        SQLConf.PARTITION_OVERWRITE_MODE.key -> otherMode,
+        SQLConf.CASE_SENSITIVE.key -> "true") {
+      val explicit = InsertionResolution.resolveInsertInto(
+        insert, (_, _) => fail("Unexpected by-name projection"), supplied)
+      comparePlans(explicit, resolved)
+    }
+  }
+
+  gridTest("command validation preserves the analyzer's error formatters")(
+      Seq("alter", "partition")) { commandType =>
+    val table = new Table {
+      override def name(): String = "formatting"
+      override def columns(): Array[Column] = Array(Column.create("i", IntegerType))
+      override def capabilities(): JSet[TableCapability] = JSet.of[TableCapability]()
+    }
+    val target = ResolvedTable.create(
+      FakeV2SessionCatalog, Identifier.of(Array("default"), "t"), table)
+    val analyzer = new Analyzer(SimpleAnalyzer.catalogManager) {
+      override def toSQLId(name: String): String = "CUSTOM_STRING:" + name
+      override def toSQLId(names: Seq[String]): String = "CUSTOM_PATH:" + names.mkString(".")
+      override def toSQLType(dataType: AbstractDataType): String = "CUSTOM_TYPE"
+    }
+    commandType match {
+      case "alter" =>
+        val command = AddColumns(target, Seq(QualifiedColType(
+          None, "i", IntegerType, nullable = true, None, None, None)))
+        checkError(
+          exception = intercept[AnalysisException](analyzer.checkAnalysis(command)),
+          condition = "FIELD_ALREADY_EXISTS",
+          parameters = Map("op" -> "add", "fieldNames" -> "CUSTOM_PATH:i",
+            "struct" -> "CUSTOM_TYPE"))
+      case "partition" =>
+        checkError(
+          exception = intercept[AnalysisException] {
+            analyzer.checkAnalysis(ShowPartitions(target, None))
+          },
+          condition = "INVALID_PARTITION_OPERATION.PARTITION_MANAGEMENT_IS_UNSUPPORTED",
+          parameters = Map("name" -> ("CUSTOM_STRING:" + target.name)))
+    }
+  }
+
+  test("not-found search paths preserve the analyzer's error formatter") {
+    val analyzer = new Analyzer(SimpleAnalyzer.catalogManager) {
+      override def toSQLId(names: Seq[String]): String = "CUSTOM_PATH:" + names.mkString(".")
+    }
+    val manager = analyzer.catalogManager
+    val catalogPath = manager.currentCatalog.name() +: manager.currentNamespace.toSeq
+    val queryPath = manager.sqlResolutionPathEntries(catalogPath.head, catalogPath.tail)
+      .map(entry => "CUSTOM_PATH:" + entry.mkString("."))
+    val ddlPath = Seq("CUSTOM_PATH:system.session", "CUSTOM_PATH:" + catalogPath.mkString("."))
+
+    def checkTarget(target: LogicalPlan, relationName: String, path: Seq[String]): Unit = {
+      checkError(
+        exception = intercept[AnalysisException](analyzer.checkAnalysis(target)),
+        condition = "TABLE_OR_VIEW_NOT_FOUND",
+        parameters = Map(
+          "relationName" -> relationName,
+          "searchPath" -> path.mkString("[", ", ", "]")))
+    }
+
+    checkTarget(UnresolvedTable(Seq("missing"), "ALTER TABLE"), "`missing`", ddlPath)
+    checkTarget(
+      UnresolvedTableOrView(
+        Seq("missing"),
+        "DESCRIBE TABLE",
+        allowTempView = true,
+        tableNotFoundSearchPathMode = UnresolvedTableOrViewSearchPathMode.QueryLike),
+      "`missing`",
+      queryPath)
+    checkTarget(
+      UnresolvedRelation(Seq("system", "session", "missing")),
+      "`system`.`session`.`missing`",
+      Seq("CUSTOM_PATH:system.session"))
+  }
+
+  test("temporary-view not-found paths do not evaluate the catalog path") {
+    val path = NotFoundErrorSearchPath.forUnresolvedRelation(
+      catalogManager = SimpleAnalyzer.catalogManager,
+      multipartIdentifier = Seq("system", "session", "missing"),
+      catalogPath = fail("The temporary-view path does not need the current catalog"),
+      errors = QueryCompilationErrors)
+    assert(path == Seq("`system`.`session`"))
+  }
+
+  test("resolve a table specification without changing option evaluation or other fields") {
+    val specification = UnresolvedTableSpec(
+      properties = Map("property" -> "value"),
+      provider = Some("parquet"),
+      optionExpression = OptionList(Seq(
+        "answer" -> Literal(1),
+        "answer" -> Add(Literal(40), Literal(2)),
+        "nullable" -> Literal(null))),
+      location = Some("/table"),
+      comment = Some("table comment"),
+      collation = Some("UTF8_BINARY"),
+      serde = None,
+      external = true,
+      constraints = Nil)
+
+    val expected = TableSpec(
+      properties = specification.properties,
+      provider = specification.provider,
+      options = Map("answer" -> "42", "nullable" -> null),
+      location = specification.location,
+      comment = specification.comment,
+      collation = specification.collation,
+      serde = specification.serde,
+      external = specification.external,
+      constraints = Nil)
+    assert(ResolveTableSpec.resolveTableSpec(specification) == expected)
+    assert(ResolveTableSpec.resolveTableSpec(expected) eq expected)
+    val unresolved = specification.copy(
+      optionExpression = OptionList(Seq("answer" -> UnresolvedAttribute("missing"))))
+    assert(ResolveTableSpec.resolveTableSpec(unresolved) eq unresolved)
+  }
+
+  gridTest("table specification rejects root subquery options before evaluation")(
+      Seq(false, true)) { resolved =>
+    val subqueryPlan = if (resolved) OneRowRelation() else UnresolvedRelation(Seq("missing"))
+    val specification = UnresolvedTableSpec(
+      properties = Map.empty,
+      provider = Some("parquet"),
+      optionExpression = OptionList(Seq("answer" -> ScalarSubquery(subqueryPlan))),
+      location = None,
+      comment = None,
+      collation = None,
+      serde = None,
+      external = false,
+      constraints = Nil)
+
+    val error = intercept[AnalysisException] {
+      ResolveTableSpec.resolveTableSpec(specification)
+    }
+    checkError(
+      exception = error,
+      condition = "INVALID_SQL_SYNTAX.OPTION_IS_INVALID",
+      parameters = Map("key" -> "answer", "supported" -> "constant expressions"))
+    assert(error.getCause == null)
+  }
 
   test("fail for unresolved plan") {
     intercept[AnalysisException] {
@@ -553,6 +793,114 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertAnalysisSuccess(r2)
   }
 
+  test("DeduplicateRelations preserves union branch order and overlapping outputs") {
+    case class TestLeaf(label: String, override val output: Seq[Attribute]) extends LeafNode
+
+    val a = AttributeReference("a", IntegerType)()
+    val b = AttributeReference("b", IntegerType)()
+    val c = AttributeReference("c", IntegerType)()
+    val d = AttributeReference("d", IntegerType)()
+    val first = TestLeaf("first", Seq(a, b))
+    val second = TestLeaf("second", Seq(a, c))
+    val third = TestLeaf("third", Seq(c, d))
+
+    val result = DeduplicateRelations(Union(Seq(first, second, third))).asInstanceOf[Union]
+
+    assert(result.children.head eq first)
+    assert(result.children(1).asInstanceOf[Project].child eq second)
+    assert(result.children(2).asInstanceOf[Project].child eq third)
+    assert(result.children.tail.forall(_.getTagValue(
+      resolver.ResolverTag.PROJECT_FOR_EXPRESSION_ID_DEDUPLICATION).contains(())))
+    assert(result.children.flatMap(_.output).map(_.exprId).distinct.length == 6)
+  }
+
+  test("DeduplicateRelations preserves streaming union children under tagged projections") {
+    case class StreamingLeaf(override val output: Seq[Attribute]) extends LeafNode {
+      override def isStreaming: Boolean = true
+    }
+
+    val sharedOutput = Seq(AttributeReference("a", IntegerType)())
+    val first = StreamingLeaf(sharedOutput)
+    val second = StreamingLeaf(sharedOutput)
+
+    val result = DeduplicateRelations(Union(Seq(first, second))).asInstanceOf[Union]
+    val project = result.children(1).asInstanceOf[Project]
+
+    assert(result.children.head eq first)
+    assert(project.child eq second)
+    assert(project.getTagValue(
+      resolver.ResolverTag.PROJECT_FOR_EXPRESSION_ID_DEDUPLICATION).contains(()))
+  }
+
+  test("DeduplicateRelations union work scales linearly with branch count") {
+    case class TestLeaf(override val output: Seq[Attribute]) extends LeafNode
+
+    val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+    if (!bean.isThreadAllocatedMemoryEnabled) {
+      bean.setThreadAllocatedMemoryEnabled(true)
+    }
+    val threadId = Thread.currentThread().threadId
+    val sharedOutput = (0 until 26).map(i => AttributeReference(s"c$i", IntegerType)())
+
+    def allocatedBytes(branchCount: Int): Long = {
+      val union = Union(Seq.fill(branchCount)(TestLeaf(sharedOutput)))
+      val before = bean.getThreadAllocatedBytes(threadId)
+      DeduplicateRelations(union)
+      bean.getThreadAllocatedBytes(threadId) - before
+    }
+
+    allocatedBytes(10)
+    val small = Seq.fill(3)(allocatedBytes(100)).min
+    val large = Seq.fill(3)(allocatedBytes(500)).min
+
+    assert(large <= small * 7,
+      s"100 branches allocated $small bytes, while 500 branches allocated $large bytes")
+  }
+
+  test("deduplicateRight matches fake self-join semantics with less scaling overhead") {
+    def wideProject(width: Int): LogicalPlan = {
+      val relation = LocalRelation(AttributeReference("a", IntegerType)())
+      Project((0 until width).map(i => Alias(relation.output.head, s"c$i")()), relation)
+    }
+
+    val semanticPlan = wideProject(10)
+    val throughJoin = DeduplicateRelations(
+      Join(semanticPlan, semanticPlan, Inner, None, JoinHint.NONE)).children(1)
+    val direct = DeduplicateRelations.deduplicateRight(semanticPlan, semanticPlan)
+    comparePlans(direct, throughJoin, checkAnalysis = false)
+
+    val nestedUnion = Union(Seq(semanticPlan, semanticPlan))
+    val nestedUnionThroughJoin = DeduplicateRelations(
+      Join(nestedUnion, nestedUnion, Inner, None, JoinHint.NONE)).children(1)
+    val directNestedUnion = DeduplicateRelations.deduplicateRight(nestedUnion, nestedUnion)
+    comparePlans(directNestedUnion, nestedUnionThroughJoin, checkAnalysis = false)
+
+    val bean = ManagementFactory.getThreadMXBean.asInstanceOf[com.sun.management.ThreadMXBean]
+    if (!bean.isThreadAllocatedMemoryEnabled) {
+      bean.setThreadAllocatedMemoryEnabled(true)
+    }
+    val threadId = Thread.currentThread().threadId
+
+    def allocatedBytes(width: Int, useDirectPath: Boolean): Long = {
+      val plan = wideProject(width)
+      val before = bean.getThreadAllocatedBytes(threadId)
+      if (useDirectPath) {
+        DeduplicateRelations.deduplicateRight(plan, plan)
+      } else {
+        DeduplicateRelations(Join(plan, plan, Inner, None, JoinHint.NONE)).children(1)
+      }
+      bean.getThreadAllocatedBytes(threadId) - before
+    }
+
+    allocatedBytes(10, useDirectPath = true)
+    allocatedBytes(10, useDirectPath = false)
+    val directLarge = Seq.fill(3)(allocatedBytes(500, useDirectPath = true)).min
+    val throughJoinLarge = Seq.fill(3)(allocatedBytes(500, useDirectPath = false)).min
+
+    assert(directLarge * 3 < throughJoinLarge * 2,
+      s"direct path allocated $directLarge bytes, fake self-join allocated $throughJoinLarge bytes")
+  }
+
   test("resolve as with an already existed alias") {
     checkAnalysis(
       Project(Seq(UnresolvedAttribute("tbl2.a")),
@@ -799,7 +1147,7 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertAnalysisErrorCondition(parsePlan("SELECT 'length' (a)"),
       "MULTI_ALIAS_WITHOUT_GENERATOR",
       Map("expr" -> "\"length\"", "names" -> "a"),
-      Array(ExpectedContext("SELECT 'length' (a)", 0, 18))
+      Array(ExpectedContext("'length' (a)", 7, 18))
     )
   }
 
@@ -859,6 +1207,23 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertAnalysisErrorCondition(parsePlan("INSERT INTO test VALUES (1)"),
       "TABLE_OR_VIEW_NOT_FOUND", Map("relationName" -> "`test`"),
       Array(ExpectedContext("test", 12, 15)))
+  }
+
+  test("UnresolvedInsert that is not lowered during analysis is an internal error") {
+    // The parser never builds a resolved target here. It cannot be lowered to
+    // InsertIntoStatement, so the temporary INSERT plan would remain after analysis.
+    val insert = UnresolvedInsert(
+      table = testRelation,
+      partitionSpec = Map.empty,
+      userSpecifiedCols = Nil,
+      query = testRelation2,
+      overwrite = false,
+      ifPartitionNotExists = false)
+    checkError(
+      exception = intercept[SparkException](insert.analyze),
+      condition = "INTERNAL_ERROR",
+      parameters = Map(
+        "message" -> "UnresolvedInsert target was not lowered during analysis: LocalRelation"))
   }
 
   test("check CollectMetrics resolved") {
@@ -1034,51 +1399,53 @@ class AnalysisSuite extends AnalysisTest with Matchers {
 
   test("SPARK-30886 Deprecate two-parameter TRIM/LTRIM/RTRIM") {
     Seq("trim", "ltrim", "rtrim").foreach { f =>
-      val logAppender = new LogAppender("deprecated two-parameter TRIM/LTRIM/RTRIM functions")
-      def check(count: Int): Unit = {
-        val message = "Two-parameter TRIM/LTRIM/RTRIM function signatures are deprecated."
-        assert(logAppender.loggingEvents.size == count)
-        assert(logAppender.loggingEvents.exists(
-          e => e.getLevel == Level.WARN &&
-            e.getMessage.getFormattedMessage.contains(message)))
-      }
+      withSQLConf(SQLConf.MANAGE_PARSER_CACHES.key -> "false") { // Avoid additional logging
+        val logAppender = new LogAppender("deprecated two-parameter TRIM/LTRIM/RTRIM functions")
+        def check(count: Int): Unit = {
+          val message = "Two-parameter TRIM/LTRIM/RTRIM function signatures are deprecated."
+          assert(logAppender.loggingEvents.size == count)
+          assert(logAppender.loggingEvents.exists(
+            e => e.getLevel == Level.WARN &&
+              e.getMessage.getFormattedMessage.contains(message)))
+        }
 
-      withLogAppender(logAppender) {
-        val testAnalyzer1 = new Analyzer(
-          new SessionCatalog(new InMemoryCatalog, FunctionRegistry.builtin))
+        withLogAppender(logAppender) {
+          val testAnalyzer1 = new Analyzer(
+            new SessionCatalog(new InMemoryCatalog, FunctionRegistry.builtin))
 
-        val plan1 = testRelation2.select(
-          UnresolvedFunction(f, $"a" :: Nil, isDistinct = false))
-        testAnalyzer1.execute(plan1)
-        // One-parameter is not deprecated.
-        assert(logAppender.loggingEvents.isEmpty)
+          val plan1 = testRelation2.select(
+            UnresolvedFunction(f, $"a" :: Nil, isDistinct = false))
+          testAnalyzer1.execute(plan1)
+          // One-parameter is not deprecated.
+          assert(logAppender.loggingEvents.isEmpty)
 
-        val plan2 = testRelation2.select(
-          UnresolvedFunction(f, $"a" :: $"b" :: Nil, isDistinct = false))
-        testAnalyzer1.execute(plan2)
-        // Deprecation warning is printed out once.
-        check(1)
+          val plan2 = testRelation2.select(
+            UnresolvedFunction(f, $"a" :: $"b" :: Nil, isDistinct = false))
+          testAnalyzer1.execute(plan2)
+          // Deprecation warning is printed out once.
+          check(1)
 
-        val plan3 = testRelation2.select(
-          UnresolvedFunction(f, $"b" :: $"a" :: Nil, isDistinct = false))
-        testAnalyzer1.execute(plan3)
-        // There is no change in the log.
-        check(1)
+          val plan3 = testRelation2.select(
+            UnresolvedFunction(f, $"b" :: $"a" :: Nil, isDistinct = false))
+          testAnalyzer1.execute(plan3)
+          // There is no change in the log.
+          check(1)
 
-        // New analyzer from new SessionState
-        val testAnalyzer2 = new Analyzer(
-          new SessionCatalog(new InMemoryCatalog, FunctionRegistry.builtin))
-        val plan4 = testRelation2.select(
-          UnresolvedFunction(f, $"c" :: $"d" :: Nil, isDistinct = false))
-        testAnalyzer2.execute(plan4)
-        // Additional deprecation warning from new analyzer
-        check(2)
+          // New analyzer from new SessionState
+          val testAnalyzer2 = new Analyzer(
+            new SessionCatalog(new InMemoryCatalog, FunctionRegistry.builtin))
+          val plan4 = testRelation2.select(
+            UnresolvedFunction(f, $"c" :: $"d" :: Nil, isDistinct = false))
+          testAnalyzer2.execute(plan4)
+          // Additional deprecation warning from new analyzer
+          check(2)
 
-        val plan5 = testRelation2.select(
-          UnresolvedFunction(f, $"c" :: $"d" :: Nil, isDistinct = false))
-        testAnalyzer2.execute(plan5)
-        // There is no change in the log.
-        check(2)
+          val plan5 = testRelation2.select(
+            UnresolvedFunction(f, $"c" :: $"d" :: Nil, isDistinct = false))
+          testAnalyzer2.execute(plan5)
+          // There is no change in the log.
+          check(2)
+        }
       }
     }
   }
@@ -1197,7 +1564,7 @@ class AnalysisSuite extends AnalysisTest with Matchers {
         UnresolvedRelation(TableIdentifier("cte"))
       ),
       Seq(
-        (
+        UnresolvedCTERelation(
           "cte",
           SubqueryAlias(
             AliasIdentifier("cte"),
@@ -1517,46 +1884,18 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     assertAnalysisSuccess(finalPlan)
   }
 
-  test("Execute Immediate plan transformation") {
-    try {
-    val varDef1 = VariableDefinition(Identifier.of(Array("res"), "res"), "1", Literal(1))
-    SimpleAnalyzer.catalogManager.tempVariableManager.create(
-      Seq("res", "res"), varDef1, overrideIfExists = true)
-
-    val varDef2 = VariableDefinition(Identifier.of(Array("res2"), "res2"), "1", Literal(1))
-    SimpleAnalyzer.catalogManager.tempVariableManager.create(
-      Seq("res2", "res2"), varDef2, overrideIfExists = true)
-    val actual1 = parsePlan("EXECUTE IMMEDIATE 'SELECT 42 WHERE ? = 1' USING 2").analyze
-    val expected1 = parsePlan("SELECT 42 where 2 = 1").analyze
-    comparePlans(actual1, expected1)
-    val actual2 = parsePlan(
-      "EXECUTE IMMEDIATE 'SELECT 42 WHERE :first = 1' USING 2 as first").analyze
-    val expected2 = parsePlan("SELECT 42 where 2 = 1").analyze
-    comparePlans(actual2, expected2)
-    // Test that plan is transformed to SET operation
-    val actual3 = parsePlan(
-      "EXECUTE IMMEDIATE 'SELECT 17, 7 WHERE ? = 1' INTO res, res2 USING 2").analyze
-      // Normalize to make the plan equivalent to the below set statement.
-    val expected3 = parsePlan("SET var (res, res2) = (SELECT 17, 7 where 2 = 1)").analyze
-      comparePlans(actual3, expected3)
-    } finally {
-      SimpleAnalyzer.catalogManager.tempVariableManager.remove(Seq("res"))
-      SimpleAnalyzer.catalogManager.tempVariableManager.remove(Seq("res2"))
-    }
-  }
-
   test("SPARK-41271: bind named parameters to literals") {
     CTERelationDef.curId.set(0)
-    val actual1 = NameParameterizedQuery(
-      child = parsePlan("WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT :limitA"),
+    val actual1 = PreprocessedNamedQuery(
+      sql = "WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT :limitA",
       args = Map("limitA" -> Literal(10))).analyze
     CTERelationDef.curId.set(0)
     val expected1 = parsePlan("WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT 10").analyze
     comparePlans(actual1, expected1)
     // Ignore unused arguments
     CTERelationDef.curId.set(0)
-    val actual2 = NameParameterizedQuery(
-      child = parsePlan("WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < :param2"),
+    val actual2 = PreprocessedNamedQuery(
+      sql = "WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < :param2",
       args = Map("param1" -> Literal(10), "param2" -> Literal(20))).analyze
     CTERelationDef.curId.set(0)
     val expected2 = parsePlan("WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < 20").analyze
@@ -1565,16 +1904,16 @@ class AnalysisSuite extends AnalysisTest with Matchers {
 
   test("SPARK-44066: bind positional parameters to literals") {
     CTERelationDef.curId.set(0)
-    val actual1 = PosParameterizedQuery(
-      child = parsePlan("WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT ?"),
+    val actual1 = PreprocessedPositionalQuery(
+      sql = "WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT ?",
       args = Seq(Literal(10))).analyze
     CTERelationDef.curId.set(0)
     val expected1 = parsePlan("WITH a AS (SELECT 1 c) SELECT * FROM a LIMIT 10").analyze
     comparePlans(actual1, expected1)
     // Ignore unused arguments
     CTERelationDef.curId.set(0)
-    val actual2 = PosParameterizedQuery(
-      child = parsePlan("WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < ?"),
+    val actual2 = PreprocessedPositionalQuery(
+      sql = "WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < ?",
       args = Seq(Literal(20), Literal(10))).analyze
     CTERelationDef.curId.set(0)
     val expected2 = parsePlan("WITH a AS (SELECT 1 c) SELECT c FROM a WHERE c < 20").analyze
@@ -1737,6 +2076,28 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     }
   }
 
+  test("SPARK-54718: CTERelationRef.newInstance preserves attribute metadata") {
+    val baseAttr = AttributeReference("COLNAME", StringType)()
+    val attr1 = baseAttr
+    val attr2 = baseAttr.withName("colname")
+    val cteDef = CTERelationDef(testRelation.select($"a".as("COLNAME")))
+    val cteRef = CTERelationRef(cteDef.id, true, Seq(attr1, attr2), false)
+
+    val newInstance = cteRef.newInstance().asInstanceOf[CTERelationRef]
+    assert(newInstance.output(0).name == "COLNAME")
+    assert(newInstance.output(1).name == "colname")
+    assert(newInstance.output(0).exprId != attr1.exprId)
+    assert(newInstance.output(0).exprId == newInstance.output(1).exprId)
+
+    withSQLConf(SQLConf.LEGACY_CTE_DUPLICATE_ATTRIBUTE_NAMES.key -> "true") {
+      val legacyInstance = cteRef.newInstance().asInstanceOf[CTERelationRef]
+      assert(legacyInstance.output(0).name == "colname")
+      assert(legacyInstance.output(1).name == "colname")
+      assert(legacyInstance.output(0).exprId != attr1.exprId)
+      assert(legacyInstance.output(0).exprId == legacyInstance.output(1).exprId)
+    }
+  }
+
   test("SPARK-43190: ListQuery.childOutput should be consistent with child output") {
     val listQuery1 = ListQuery(testRelation2.select($"a"))
     val listQuery2 = ListQuery(testRelation2.select($"b"))
@@ -1767,6 +2128,12 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     checkAnalysis(rel.select($"a"), rel.select(attr.markAsAllowAnyAccess()))
   }
 
+  test("SPARK-56714: __aggregated_access_only should not imply metadata column") {
+    val attr = $"a".int.markAsAggregatedAccessOnly()
+    assert(!attr.isMetadataCol)
+    assert(attr.aggregatedAccessOnly)
+  }
+
   test("SPARK-43030: deduplicate relations with duplicate aliases") {
     // Should not fail with the assertion failure: Found duplicate rewrite attributes.
     val alias = Alias($"a", "x")()
@@ -1792,6 +2159,37 @@ class AnalysisSuite extends AnalysisTest with Matchers {
         .where($"x" === 1)
       plan.join(plan).analyze
     }
+  }
+
+  test("collect temporary variables from expression roots, subqueries and plan children") {
+    def variable(name: String): VariableReference = {
+      val identifier = Identifier.of(Array("session"), name)
+      VariableReference(
+        originalNameParts = Seq("session", name),
+        catalog = FakeSystemCatalog,
+        identifier = identifier,
+        varDef = VariableDefinition(identifier, "1", Literal(1)))
+    }
+
+    val first = variable("first")
+    val second = variable("second")
+    val third = variable("third")
+    val subqueryPlan = Project(Seq(Alias(Add(second, first), "value")()), OneRowRelation())
+    val subquery = ScalarSubquery(subqueryPlan)
+    val expression = Add(first, subquery)
+    val childPlan = Project(Seq(Alias(third, "child_value")()), OneRowRelation())
+    val plan = Project(Seq(Alias(expression, "value")()), childPlan)
+    val expected = Seq(first.originalNameParts, second.originalNameParts)
+
+    assert(IdentifierResolution.collectTemporaryVariablesInExpressionTree(first) ==
+      Seq(first.originalNameParts))
+    assert(IdentifierResolution.collectTemporaryVariablesInExpressionTree(subquery) ==
+      Seq(second.originalNameParts, first.originalNameParts))
+    assert(IdentifierResolution.collectTemporaryVariablesInExpressionTree(expression) == expected)
+    assert(IdentifierResolution.collectTemporaryVariablesInLogicalPlan(plan) ==
+      Seq(first.originalNameParts, second.originalNameParts, third.originalNameParts))
+    assert(IdentifierResolution.collectTemporaryVariablesInExpressionTree(Literal(1)).isEmpty)
+    assert(IdentifierResolution.collectTemporaryVariablesInLogicalPlan(OneRowRelation()).isEmpty)
   }
 
   test("IDENTIFIER with alias and RuntimeReplaceable") {
@@ -1854,7 +2252,7 @@ class AnalysisSuite extends AnalysisTest with Matchers {
       function = (i: Int) => i + 1,
       dataType = IntegerType,
       children = $"a" :: Nil,
-      nullable = false,
+      udfNullable = false,
       inputEncoders = Seq(Some(ExpressionEncoder[Int]().resolveAndBind())))
     val plan = testRelation.select(udf.as("u")).select($"u").analyze
     assert(plan.output.head.nullable)
@@ -1890,5 +2288,64 @@ class AnalysisSuite extends AnalysisTest with Matchers {
     // The expected Project (root node) should only have column "i".
     val expectedPlan = Project(Seq(UnresolvedAttribute("i")), addColumnF).analyze
     checkAnalysis(inputPlan, expectedPlan)
+  }
+}
+
+/**
+ * Utility classes for testing parameter preprocessing during SQL parsing.
+ * These classes provide a clean API similar to NameParameterizedQuery while implementing
+ * the new text-level parameter substitution approach using SubstituteParamsParser.
+ *
+ * This approach replaces parameter markers in SQL text before parsing, rather than
+ * binding them at the logical plan level, which matches the new parameter preprocessing
+ * implementation in SparkSqlParser.
+ */
+case class PreprocessedNamedQuery(sql: String, args: Map[String, Literal]) {
+  def parsePlan: LogicalPlan = {
+    // Use text-level parameter substitution with SubstituteParamsParser
+    val substitutedSql = substituteParameters()
+    org.apache.spark.sql.catalyst.parser.CatalystSqlParser.parsePlan(substitutedSql)
+  }
+
+  def analyze: LogicalPlan = {
+    // Parse with substituted parameters and analyze
+    parsePlan.analyze
+  }
+
+  private def substituteParameters(): String = {
+    val paramSubstitutor = new org.apache.spark.sql.catalyst.parser.SubstituteParamsParser()
+
+    // Convert Literal args to String values for substitution
+    val namedParams = args.map { case (name, literal) =>
+      name -> literal.sql
+    }
+
+    paramSubstitutor.substitute(
+      sql,
+      namedParams = namedParams).sqlText
+  }
+}
+
+case class PreprocessedPositionalQuery(sql: String, args: Seq[Literal]) {
+  def parsePlan: LogicalPlan = {
+    // Use text-level parameter substitution with SubstituteParamsParser
+    val substitutedSql = substituteParameters()
+    org.apache.spark.sql.catalyst.parser.CatalystSqlParser.parsePlan(substitutedSql)
+  }
+
+  def analyze: LogicalPlan = {
+    // Parse with substituted parameters and analyze
+    parsePlan.analyze
+  }
+
+  private def substituteParameters(): String = {
+    val paramSubstitutor = new org.apache.spark.sql.catalyst.parser.SubstituteParamsParser()
+
+    // Convert Literal args to String values for substitution
+    val positionalParams = args.map(_.sql).toList
+
+    paramSubstitutor.substitute(
+      sql,
+      positionalParams = positionalParams).sqlText
   }
 }

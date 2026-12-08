@@ -19,7 +19,7 @@ package org.apache.spark.storage
 
 import java.io.{InputStream, IOException}
 import java.nio.channels.ClosedByInterruptException
-import java.util.concurrent.{LinkedBlockingQueue, TimeUnit}
+import java.util.concurrent.{LinkedBlockingDeque, TimeUnit}
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.zip.CheckedInputStream
 import javax.annotation.concurrent.GuardedBy
@@ -30,13 +30,12 @@ import scala.collection.mutable.{ArrayBuffer, HashMap, HashSet, Queue}
 import scala.util.{Failure, Success}
 
 import io.netty.util.internal.OutOfDirectMemoryError
-import org.apache.commons.io.IOUtils
 import org.roaringbitmap.RoaringBitmap
 
 import org.apache.spark.{MapOutputTracker, SparkException, TaskContext}
 import org.apache.spark.MapOutputTracker.SHUFFLE_PUSH_MAP_ID
 import org.apache.spark.errors.SparkCoreErrors
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.network.buffer.{FileSegmentManagedBuffer, ManagedBuffer}
 import org.apache.spark.network.shuffle._
@@ -132,7 +131,7 @@ final class ShuffleBlockFetcherIterator(
    * A queue to hold our results. This turns the asynchronous model provided by
    * [[org.apache.spark.network.BlockTransferService]] into a synchronous model (iterator).
    */
-  private[this] val results = new LinkedBlockingQueue[FetchResult]
+  private[this] val results = new LinkedBlockingDeque[FetchResult]()
 
   /**
    * Current [[FetchResult]] being processed. We track this so we can release the current buffer
@@ -193,6 +192,14 @@ final class ShuffleBlockFetcherIterator(
     this, shuffleClient, blockManager, mapOutputTracker, shuffleMetrics)
 
   initialize()
+
+  private def withFetchWaitTimeTracked[T](f: => T): T = {
+    val startFetchWait = System.nanoTime()
+    val res = f
+    val fetchWaitTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startFetchWait)
+    shuffleMetrics.incFetchWaitTime(fetchWaitTime)
+    res
+  }
 
   // Decrements the buffer reference count.
   // The currentResult is set to null to prevent releasing the buffer again on cleanup()
@@ -266,6 +273,15 @@ final class ShuffleBlockFetcherIterator(
     }.toMap
     val remainingBlocks = new HashSet[String]() ++= infoMap.keys
     val deferredBlocks = new ArrayBuffer[String]()
+    // Blocks of this request whose SuccessFetchResult was queued. The success callback can throw
+    // after queuing it, and the network layer then reports a failure for the same block, which
+    // must not fail or re-fetch a block the reader already has.
+    val deliveredBlocks = new HashSet[String]()
+    // Blocks of this request whose failure was already handled. OneForOneBlockFetcher fails every
+    // block from a failed chunk onwards, so when several chunks of a request fail and no
+    // RetryingBlockTransferor drops the repeats (spark.shuffle.io.maxRetries=0), a block can be
+    // failed more than once. Only its first failure counts.
+    val failedBlocks = new HashSet[String]()
     val blockIds = req.blocks.map(_.blockId.toString)
     val address = req.address
     val requestStartTime = clock.nanoTime()
@@ -297,14 +313,27 @@ final class ShuffleBlockFetcherIterator(
         // i.e. cleanup() has not been called yet.
         ShuffleBlockFetcherIterator.this.synchronized {
           if (!isZombie) {
+            remainingBlocks -= blockId
+            blockOOMRetryCounts.remove(blockId)
+            val blkId = BlockId(blockId)
+            updateMergedReqsDuration(blkId.isShuffleChunk)
+            val result = SuccessFetchResult(blkId, infoMap(blockId)._2,
+              address, infoMap(blockId)._1, buf, remainingBlocks.isEmpty)
             // Increment the ref count because we need to pass this to a different thread.
             // This needs to be released after use.
             buf.retain()
-            remainingBlocks -= blockId
-            blockOOMRetryCounts.remove(blockId)
-            updateMergedReqsDuration(BlockId(blockId).isShuffleChunk)
-            results.put(SuccessFetchResult(BlockId(blockId), infoMap(blockId)._2,
-              address, infoMap(blockId)._1, buf, remainingBlocks.isEmpty))
+            // The block is marked delivered exactly when its result is queued. If either step
+            // throws, the block was not delivered, so the failure that follows must still reach
+            // the reader, and nothing else will release the reference taken above.
+            try {
+              deliveredBlocks += blockId
+              results.put(result)
+            } catch {
+              case t: Throwable =>
+                deliveredBlocks -= blockId
+                buf.release()
+                throw t
+            }
             logDebug("remainingBlocks: " + remainingBlocks)
             enqueueDeferredFetchRequestIfNecessary()
           }
@@ -313,6 +342,25 @@ final class ShuffleBlockFetcherIterator(
       }
 
       override def onBlockFetchFailure(blockId: String, e: Throwable): Unit = {
+        val (alreadyDelivered, alreadyFailed) = ShuffleBlockFetcherIterator.this.synchronized {
+          val delivered = deliveredBlocks.contains(blockId)
+          // The success callback can throw after queuing the result but before queuing the
+          // blocks of this request deferred after a Netty OOM, and those would then never be
+          // fetched. Queue them now; this is a no-op if there are none or they are already queued.
+          if (delivered && !isZombie) {
+            enqueueDeferredFetchRequestIfNecessary()
+          }
+          (delivered, !delivered && !failedBlocks.add(blockId))
+        }
+        if (alreadyDelivered) {
+          logWarning(log"Ignoring a failure for block ${MDC(BLOCK_ID, blockId)} whose result " +
+            log"was already delivered", e)
+          return
+        }
+        if (alreadyFailed) {
+          logDebug(s"Ignoring a repeated failure for block $blockId", e)
+          return
+        }
         ShuffleBlockFetcherIterator.this.synchronized {
           logError(log"Failed to get block(s) from " +
             log"${MDC(HOST, req.address.host)}:${MDC(PORT, req.address.port)}", e)
@@ -358,7 +406,7 @@ final class ShuffleBlockFetcherIterator(
                 results.put(FallbackOnPushMergedFailureResult(
                   block, address, infoMap(blockId)._1, remainingBlocks.isEmpty))
               } else {
-                results.put(FailureFetchResult(block, infoMap(blockId)._2, address, e))
+                results.putFirst(FailureFetchResult(block, infoMap(blockId)._2, address, e))
               }
           }
         }
@@ -594,7 +642,8 @@ final class ShuffleBlockFetcherIterator(
                 log"Error occurred while fetching local blocks, ${MDC(ERROR, ce.getMessage)}")
             case ex: Exception => logError("Error occurred while fetching local blocks", ex)
           }
-          results.put(FailureFetchResult(blockId, mapIndex, blockManager.blockManagerId, e))
+          results.putFirst(
+            FailureFetchResult(blockId, mapIndex, blockManager.blockManagerId, e))
           return
       }
     }
@@ -615,7 +664,7 @@ final class ShuffleBlockFetcherIterator(
       case e: Exception =>
         // If we see an exception, stop immediately.
         logError(s"Error occurred while fetching local blocks", e)
-        results.put(FailureFetchResult(blockId, mapIndex, blockManagerId, e))
+        results.putFirst(FailureFetchResult(blockId, mapIndex, blockManagerId, e))
         false
     }
   }
@@ -668,7 +717,7 @@ final class ShuffleBlockFetcherIterator(
             val bmId = bmIds.head
             val blockInfoSeq = hostLocalBlocksWithMissingDirs(bmId)
             val (blockId, _, mapIndex) = blockInfoSeq.head
-            results.put(FailureFetchResult(blockId, mapIndex, bmId, throwable))
+            results.putFirst(FailureFetchResult(blockId, mapIndex, bmId, throwable))
         }
       }
     }
@@ -718,7 +767,7 @@ final class ShuffleBlockFetcherIterator(
       ", expected bytesInFlight = 0 but found bytesInFlight = " + bytesInFlight)
 
     // Send out initial requests for blocks, up to our maxBytesInFlight
-    fetchUpToMaxBytes()
+    withFetchWaitTimeTracked(fetchUpToMaxBytes())
 
     val numDeferredRequest = deferredFetchRequests.values.map(_.size).sum
     val numFetches = remoteRequests.size - fetchRequests.size - numDeferredRequest
@@ -731,7 +780,7 @@ final class ShuffleBlockFetcherIterator(
     fetchLocalBlocks(localBlocks)
     logDebug(s"Got local blocks in ${Utils.getUsedTimeNs(startTimeNs)}")
     // Get host local blocks if any
-    fetchAllHostLocalBlocks(hostLocalBlocksByExecutor)
+    withFetchWaitTimeTracked(fetchAllHostLocalBlocks(hostLocalBlocksByExecutor))
     pushBasedFetchHelper.fetchAllPushMergedLocalBlocks(pushMergedLocalBlocks)
   }
 
@@ -813,10 +862,7 @@ final class ShuffleBlockFetcherIterator(
     // is also corrupt, so the previous stage could be retried.
     // For local shuffle block, throw FailureFetchResult for the first IOException.
     while (result == null) {
-      val startFetchWait = System.nanoTime()
-      result = results.take()
-      val fetchWaitTime = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startFetchWait)
-      shuffleMetrics.incFetchWaitTime(fetchWaitTime)
+      result = withFetchWaitTimeTracked[FetchResult](results.take())
 
       result match {
         case SuccessFetchResult(blockId, mapIndex, address, size, buf, isNetworkReqDone) =>
@@ -879,7 +925,7 @@ final class ShuffleBlockFetcherIterator(
                 bufIn
               }
             } catch {
-              // The exception could only be throwed by local shuffle block
+              // The exception could only be thrown by local shuffle block
               case e: IOException =>
                 assert(buf.isInstanceOf[FileSegmentManagedBuffer])
                 e match {
@@ -1076,7 +1122,7 @@ final class ShuffleBlockFetcherIterator(
       }
 
       // Send fetch requests up to maxBytesInFlight
-      fetchUpToMaxBytes()
+      withFetchWaitTimeTracked(fetchUpToMaxBytes())
     }
 
     currentResult = result.asInstanceOf[SuccessFetchResult]
@@ -1319,15 +1365,12 @@ final class ShuffleBlockFetcherIterator(
     }
 
     def filterRequests(queue: mutable.Queue[FetchRequest]): Unit = {
-      val fetchRequestsToRemove = new mutable.Queue[FetchRequest]()
-      fetchRequestsToRemove ++= queue.dequeueAll { req =>
+      queue.dequeueAll { req =>
         val firstBlock = req.blocks.head
         firstBlock.blockId.isShuffleChunk && req.address.equals(address) &&
           sameShuffleReducePartition(firstBlock.blockId)
-      }
-      fetchRequestsToRemove.foreach { _ =>
-        removedChunkIds ++=
-          fetchRequestsToRemove.flatMap(_.blocks.map(_.blockId.asInstanceOf[ShuffleBlockChunkId]))
+      }.foreach { req =>
+        removedChunkIds ++= req.blocks.map(_.blockId.asInstanceOf[ShuffleBlockChunkId])
       }
     }
 
@@ -1407,7 +1450,7 @@ private class BufferReleasingInputStream(
         val diagnosisResponse = checkedInOpt.map { checkedIn =>
           iterator.diagnoseCorruption(checkedIn, address, blockId)
         }
-        IOUtils.closeQuietly(this)
+        Utils.closeQuietly(this)
         // We'd never retry the block whatever the cause is since the block has been
         // partially consumed by downstream RDDs.
         iterator.throwFetchFailedException(blockId, mapIndex, address, e, diagnosisResponse)
@@ -1665,7 +1708,7 @@ object ShuffleBlockFetcherIterator {
    *                       of shuffle by an indeterminate stage attempt.
    * @param reduceId reduce id.
    * @param bitmaps bitmaps for every chunk.
-   * @param localDirs local directories where the push-merged shuffle files are storedl
+   * @param localDirs local directories where the push-merged shuffle files are stored
    */
   private[storage] case class PushMergedLocalMetaFetchResult(
       shuffleId: Int,

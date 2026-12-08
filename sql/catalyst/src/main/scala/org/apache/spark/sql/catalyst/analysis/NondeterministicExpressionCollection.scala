@@ -31,6 +31,7 @@ object NondeterministicExpressionCollection {
         val leafNondeterministic = expr.collect {
           case nondeterministicExpr: Nondeterministic => nondeterministicExpr
           case udf: UserDefinedExpression if !udf.deterministic => udf
+          case udf: ExternalUserDefinedFunction if !udf.deterministic => udf
         }
 
         for (nondeterministicExpr <- leafNondeterministic.distinct) {
@@ -38,7 +39,7 @@ object NondeterministicExpressionCollection {
             case namedExpression: NamedExpression => namedExpression
             case _ => Alias(nondeterministicExpr, "_nondeterministic")()
           }
-          nonDeterministicToAttributes.put(nondeterministicExpr, namedExpression)
+          nonDeterministicToAttributes.put(nondeterministicExpr.canonicalized, namedExpression)
         }
       }
     }

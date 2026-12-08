@@ -68,6 +68,26 @@ The system currently supports several cluster managers:
 * [Kubernetes](running-on-kubernetes.html) -- an open-source system for automating deployment, scaling,
   and management of containerized applications.
 
+## External Cluster Managers
+
+Spark can also run on a cluster manager that is not part of Spark. Such a cluster manager implements
+the `org.apache.spark.scheduler.ExternalClusterManager` interface, which the YARN and Kubernetes
+support also use. Spark loads the implementation with the Java `ServiceLoader` and uses it for the
+master URLs that it accepts. The interface is internal to Spark and can change between releases.
+
+`spark-submit` accepts such a master URL when the JARs of the cluster manager are on its classpath.
+Put the JARs in the `jars` directory of Spark, or list them in
+`spark.submit.externalClusterManager.jars`.
+
+* In `client` deploy mode, the application starts in the `spark-submit` JVM, as it does for the
+  other cluster managers.
+* In `cluster` deploy mode, `spark-submit` starts the class that
+  `spark.submit.externalClusterManager.submitClass` names. This class must start the driver in the
+  cluster. It gets the same arguments as the submit class of Kubernetes: `--primary-java-resource`
+  or `--primary-py-file`, `--main-class`, one `--arg` for each application argument, and
+  `--proxy-user`. `spark-submit` does not upload local dependencies. The class reads them from
+  `spark.jars`, `spark.files`, `spark.archives` and `spark.submit.pyFiles`.
+
 # Submitting Applications
 
 Applications can be submitted to a cluster of any type using the `spark-submit` script.

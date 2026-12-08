@@ -17,8 +17,10 @@
 
 package org.apache.spark.sql.catalyst.analysis.resolver
 
+import java.util.HashMap
+
 import org.apache.spark.sql.catalyst.analysis.NaturalAndUsingJoinResolution
-import org.apache.spark.sql.catalyst.expressions.Expression
+import org.apache.spark.sql.catalyst.expressions.{Attribute, Expression, ExprId, NamedExpression}
 import org.apache.spark.sql.catalyst.plans.{JoinType, NaturalJoin, UsingJoin}
 import org.apache.spark.sql.catalyst.plans.logical.{Join, JoinHint, LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.util._
@@ -26,13 +28,14 @@ import org.apache.spark.sql.catalyst.util._
 /**
  * Resolves [[Join]] operator by resolving its left and right children and its join condition. If
  * the unresolved join is [[NaturalJoin]] or [[UsingJoin]], the resulting operator will be
- * [[Project]], otherwise it will be [[Join]].
+ * [[Project]], otherwise it will be [[Join]], or a [[Project]] over it that keeps the join's output
+ * (see `retainTopLevelJoinOutput`).
  */
-class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
-    extends TreeNodeResolver[Join, LogicalPlan] {
-  private val scopes = resolver.getNameScopes
-  private val expressionIdAssigner = expressionResolver.getExpressionIdAssigner
-  private val cteRegistry = resolver.getCteRegistry
+class JoinResolver(
+    override val resolver: Resolver,
+    override val expressionResolver: ExpressionResolver)
+    extends TreeNodeResolver[Join, LogicalPlan]
+    with JoinLikeResolver {
 
   /**
    * Resolves [[Join]] operator:
@@ -44,24 +47,36 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
    *  - Based on the type of [[Join]] (natural, using or other) perform additional transformations
    *  and resolve join condition.
    *  - Return the resulting [[Project]] or [[Join]] with new children optionally wrapped in
-   *  [[WithCTE]]. See [[CteScope]] scaladoc for more info.
+   *    [[WithCTE]]. See [[CteScope]] scaladoc for more info.
+   *  - Since joins interact with Recursive CTEs in such a way that they disallow self references if
+   *    the self reference is on a specific side of the join operator, the appropriate [[CteScope]]
+   *    is marked as disallowing self references according to the rules defined in
+   *    [[ResolveWithCTE.checkIfSelfReferenceIsPlacedCorrectly]]
    */
   override def resolve(unresolvedJoin: Join): LogicalPlan = {
+    val (allowLeftRecursiveCTE, allowRightRecursiveCTE) =
+      getRecursiveCteAllowance(unresolvedJoin.joinType)
+
     val (resolvedLeftOperator: LogicalPlan, leftNameScope: NameScope) = resolveJoinChild(
-      unresolvedJoin = unresolvedJoin,
-      child = unresolvedJoin.left
+      unresolvedOperator = unresolvedJoin,
+      child = unresolvedJoin.left,
+      shouldDisallowRecursiveCtes = !allowLeftRecursiveCTE
     )
 
     val (resolvedRightOperator: LogicalPlan, rightNameScope: NameScope) = resolveJoinChild(
-      unresolvedJoin = unresolvedJoin,
-      child = unresolvedJoin.right
+      unresolvedOperator = unresolvedJoin,
+      child = unresolvedJoin.right,
+      shouldDisallowRecursiveCtes = !allowRightRecursiveCTE
     )
 
     ExpressionIdAssigner.assertOutputsHaveNoConflictingExpressionIds(
       Seq(leftNameScope.output, rightNameScope.output)
     )
 
-    expressionIdAssigner.createMappingFromChildMappings()
+    mergeChildMappings(
+      leftNameScope = leftNameScope,
+      rightNameScope = rightNameScope
+    )
 
     val partiallyResolvedJoin = unresolvedJoin.copy(
       left = resolvedLeftOperator,
@@ -74,22 +89,6 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
       leftNameScope = leftNameScope,
       rightNameScope = rightNameScope
     )
-  }
-
-  private def resolveJoinChild(
-      unresolvedJoin: Join,
-      child: LogicalPlan): (LogicalPlan, NameScope) = {
-    scopes.withNewScope() {
-      expressionIdAssigner.withNewMapping(collectChildMapping = true) {
-        cteRegistry.withNewScopeUnderMultiChildOperator(
-          unresolvedOperator = unresolvedJoin,
-          unresolvedChild = child
-        ) {
-          val resolvedLeftOperator = resolver.resolve(child)
-          (resolvedLeftOperator, scopes.current)
-        }
-      }
-    }
   }
 
   /**
@@ -145,16 +144,26 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
    *    aliased expressions (e.g. [[Coalesce]] for keys), so we need to run the output list through
    *    [[ExpressionIdAssigner.mapExpression]].
    *  - Resolve the new condition.
-   *  - Compute new `hiddenOutput` by appending elements from computed hidden list that are not
-   *  already in current `hiddenOutput`. Hidden list must be qualified access only.
-   *  - Overwrite current name scope with output list and newly computed hidden output.
+   *  - Filter metadata columns in the current `hiddenOutput` based on the join type via
+   *  [[filterHiddenOutputMetadataForJoin]] (e.g. right-side metadata columns are removed for
+   *  left-existence joins and become nullable for left outer joins).
+   *  - Compute new `hiddenOutput` by prepending the output attributes (so they remain available
+   *  for resolution in downstream operators like `Sort` or `Filter` even when not directly in the
+   *  `SELECT` list) and appending elements from computed hidden list that are not already in
+   *  current `hiddenOutput`. Hidden list must be qualified access only. Output attributes take
+   *  precedence over hidden attributes.
+   *  - Overwrite current name scope with output list, newly computed hidden output and the
+   *  [[NameScope.qualifiedAccessOnlyOutputIds]] of the [[Project]] (see
+   *  [[computeQualifiedAccessOnlyOutputIdsForJoinProject]]). If [[Join]] was not a top level
+   *  operator, these are the qualified access only attributes from the new hidden output that the
+   *  [[Join]] outputs.
    *  - Finally, put a [[Project]] node on top of the original [[Join]] by:
-   *    - New project list becomes output list.
-   *    - If [[Join]] was not a top level operator, append current hidden output to the project
-   *    list.
-   *    - Add new hidden output as a tag to project node in order to stay compatible with
-   *    fixed-point. This should never be used in single-pass, but it can happen that fixed-point
-   *    uses the single-pass result, therefore we need to set the tag.
+   *    - New project list becomes output list, followed by
+   *    [[NameScope.qualifiedAccessOnlyOutput]].
+   *    - Store the resolved [[Join]] as the [[OperatorResolutionContextStack.baseOperator]].
+   *    - Add qualified access only attributes from new hidden output as a tag to project node in
+   *    order to stay compatible with fixed-point. This should never be used in single-pass, but it
+   *    can happen that fixed-point uses the single-pass result, therefore we need to set the tag.
    */
   private def commonNaturalJoinProcessing(
       unresolvedJoin: Join,
@@ -178,31 +187,53 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
         resolveName = conf.resolver
       )
 
-    val newOutputList = outputList.map(expressionIdAssigner.mapExpression)
+    val newOutputList = outputList.map { column =>
+      expressionResolver
+        .resolveExpressionTreeInOperator(column, unresolvedJoin)
+        .asInstanceOf[NamedExpression]
+    }
 
     val resolvedCondition =
       resolveJoinCondition(unresolvedJoin, newCondition, leftNameScope, rightNameScope)
 
-    val hiddenListWithQualifiedAccess = hiddenList.map(_.markAsQualifiedAccessOnly())
+    val newOutputAttributes = newOutputList.map(_.toAttribute)
 
-    val newHiddenOutput = hiddenListWithQualifiedAccess ++ scopes.current.hiddenOutput
-
-    scopes.overwriteCurrent(
-      output = Some(newOutputList.map(_.toAttribute)),
-      hiddenOutput = Some(newHiddenOutput)
+    val filteredHiddenOutput = filterHiddenOutputMetadataForJoin(
+      joinType = joinType,
+      oldHiddenOutput = scopes.current.hiddenOutput,
+      rightHiddenOutput = rightNameScope.hiddenOutput
     )
 
-    val newProjectList =
-      if (unresolvedJoin.getTagValue(Resolver.TOP_LEVEL_OPERATOR).isEmpty) {
-        newOutputList ++ scopes.current.hiddenOutput
-          .filter(attribute => attribute.qualifiedAccessOnly)
-      } else {
-        newOutputList
-      }
+    val newHiddenOutput = computeHiddenOutputForJoin(
+      mainOutput = newOutputAttributes,
+      oldHiddenOutput = filteredHiddenOutput,
+      extraHiddenOutput = hiddenList
+    )
 
-    val project = Project(newProjectList, Join(left, right, joinType, resolvedCondition, hint))
+    scopes.overwriteCurrent(
+      output = Some(newOutputAttributes),
+      hiddenOutput = Some(newHiddenOutput),
+      qualifiedAccessOnlyOutputIds = Some(
+        computeQualifiedAccessOnlyOutputIdsForJoinProject(
+          unresolvedJoin = unresolvedJoin,
+          hiddenOutput = newHiddenOutput,
+          joinType = joinType,
+          leftNameScope = leftNameScope,
+          rightNameScope = rightNameScope
+        )
+      )
+    )
 
-    project.setTagValue(Project.hiddenOutputTag, newHiddenOutput)
+    val qualifiedAccessOnlyColumnsFromHiddenOutput =
+      scopes.current.hiddenOutput.filter(_.qualifiedAccessOnly)
+
+    val resolvedJoin = Join(left, right, joinType, resolvedCondition, hint)
+
+    operatorResolutionContextStack.current.baseOperator = Some(resolvedJoin)
+
+    val project = Project(newOutputList ++ scopes.current.qualifiedAccessOnlyOutput, resolvedJoin)
+
+    project.setTagValue(Project.hiddenOutputTag, qualifiedAccessOnlyColumnsFromHiddenOutput)
 
     project
   }
@@ -211,7 +242,14 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
    * Resolve a join that is not [[NaturalJoin]] or [[UsingJoin]]. In order to resolve the join we
    * do the following:
    *  - Resolve join condition.
-   *  - Overwrite [[NameScope.output]] with join's output.
+   *  - Filter metadata columns in the current `hiddenOutput` based on the join type via
+   *    [[filterHiddenOutputMetadataForJoin]].
+   *  - Overwrite [[NameScope.output]] with join's output, overwrite [[NameScope.hiddenOutput]]
+   *    using the result of `computeHiddenOutputForJoin` call and overwrite
+   *    [[NameScope.qualifiedAccessOnlyOutputIds]] using the result of
+   *    `computeQualifiedAccessOnlyOutputIdsForJoin` call.
+   *  - Wrap a top-level [[Join]] in a [[Project]] with its output if necessary (see
+   *    `retainTopLevelJoinOutput`).
    *  - Wrap the [[Join]] in [[WithCTE]] if necessary.
    */
   private def handleRegularJoin(
@@ -226,18 +264,46 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
       rightNameScope = rightNameScope
     )
 
-    scopes.overwriteCurrent(
-      output = Some(
-        Join.computeOutput(
-          partiallyResolvedJoin.joinType,
-          leftNameScope.output,
-          rightNameScope.output
-        )
-      ),
-      hiddenOutput = Some(leftNameScope.hiddenOutput ++ rightNameScope.hiddenOutput)
+    val conditionReferencedAttributes = if (partiallyResolvedJoin.condition.isDefined) {
+      expressionResolver.getLastReferencedAttributes
+    } else {
+      new HashMap[ExprId, Attribute]
+    }
+
+    val newOutput = Join.computeOutput(
+      joinType = partiallyResolvedJoin.joinType,
+      leftOutput = leftNameScope.output,
+      rightOutput = rightNameScope.output
     )
 
-    val resolvedJoin = partiallyResolvedJoin.copy(condition = resolvedCondition)
+    val filteredHiddenOutput = filterHiddenOutputMetadataForJoin(
+      joinType = partiallyResolvedJoin.joinType,
+      oldHiddenOutput = scopes.current.hiddenOutput,
+      rightHiddenOutput = rightNameScope.hiddenOutput
+    )
+
+    val newHiddenOutput = computeHiddenOutputForJoin(
+      mainOutput = newOutput,
+      oldHiddenOutput = filteredHiddenOutput
+    )
+
+    scopes.overwriteCurrent(
+      output = Some(newOutput),
+      hiddenOutput = Some(newHiddenOutput),
+      qualifiedAccessOnlyOutputIds = Some(
+        computeQualifiedAccessOnlyOutputIdsForJoin(
+          joinType = partiallyResolvedJoin.joinType,
+          leftNameScope = leftNameScope,
+          rightNameScope = rightNameScope
+        )
+      )
+    )
+
+    val resolvedJoin = retainTopLevelJoinOutput(
+      unresolvedJoin = unresolvedJoin,
+      resolvedJoin = partiallyResolvedJoin.copy(condition = resolvedCondition),
+      conditionReferencedAttributes = conditionReferencedAttributes
+    )
 
     cteRegistry.currentScope.tryPutWithCTE(
       unresolvedOperator = unresolvedJoin,
@@ -246,39 +312,51 @@ class JoinResolver(resolver: Resolver, expressionResolver: ExpressionResolver)
   }
 
   /**
+   * Wraps a top-level [[Join]] in a [[Project]] with the join's output when its condition
+   * references a column found only in the hidden output, such as the hidden key of a USING join
+   * below, which is added to a child's output, and the column is in the join's own output. A
+   * LEFT SEMI or LEFT ANTI join outputs only its left side, so a hidden key of its right side does
+   * not change its output, and fixed-point does not wrap it either. A join that is not top-level
+   * is wrapped by the resolver of the operator above it instead (see
+   * [[RetainsOriginalJoinOutput]]). For example:
+   *
+   * {{{
+   * FROM nt1 JOIN nt2 USING (k) JOIN nt2 x ON nt2.k = x.k
+   *
+   * Project [k#1, v1#2, v2#3, k#5, v2#6]
+   * +- Join Inner, (k#4 = k#5)
+   *    :- Project [k#1, v1#2, v2#3, k#4]
+   *    :  +- Join Inner, (k#1 = k#4)
+   *    +- ...
+   * }}}
+   */
+  private def retainTopLevelJoinOutput(
+      unresolvedJoin: Join,
+      resolvedJoin: Join,
+      conditionReferencedAttributes: HashMap[ExprId, Attribute]): LogicalPlan = {
+    def referencesHiddenOutput: Boolean = {
+      val joinOutput = resolvedJoin.outputSet
+      scopes.current
+        .resolveMissingAttributesByHiddenOutput(conditionReferencedAttributes)
+        .exists(joinOutput.contains)
+    }
+    if (unresolvedJoin.containsTag(ResolverTag.TOP_LEVEL_OPERATOR) && referencesHiddenOutput) {
+      operatorResolutionContextStack.current.baseOperator = Some(resolvedJoin)
+      Project(scopes.current.output, resolvedJoin)
+    } else {
+      resolvedJoin
+    }
+  }
+
+  /**
    * Computes the intersection of two child name scopes, by name.
    */
   private def getJoinNamesForNaturalJoin(
       leftNameScope: NameScope,
       rightNameScope: NameScope): Seq[String] = {
-    leftNameScope.output
-      .flatMap(attribute => rightNameScope.findAttributesByName(attribute.name))
-      .map(_.name)
-  }
-
-  /**
-   * Resolves join condition by __all__ attributes from child scopes. We need to overwrite current
-   * scope first to prepare for [[resolveExpressionTreeInOperator]]. [[Join]] will actually produce
-   * different output than the one we are setting here, so additional overwrite with correct values
-   * will be needed. Two overwrites are necessary because condition is resolved from original
-   * children outputs, whereas output of [[Join]] will either not contain all attributes or their
-   * nullabilities will be different.
-   */
-  private def resolveJoinCondition(
-      unresolvedJoin: Join,
-      unresolvedCondition: Option[Expression],
-      leftNameScope: NameScope,
-      rightNameScope: NameScope) = {
-    scopes.overwriteCurrent(
-      output = Some(leftNameScope.output ++ rightNameScope.output),
-      hiddenOutput = Some(leftNameScope.hiddenOutput ++ rightNameScope.hiddenOutput)
+    NaturalAndUsingJoinResolution.canonicalizedIntersect(
+      leftNameScope.output.map(_.name),
+      rightNameScope.output.map(_.name)
     )
-
-    unresolvedCondition.map { condition =>
-      expressionResolver.resolveExpressionTreeInOperator(
-        condition,
-        unresolvedJoin
-      )
-    }
   }
 }

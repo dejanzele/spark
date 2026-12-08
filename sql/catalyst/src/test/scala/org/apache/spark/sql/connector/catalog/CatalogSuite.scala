@@ -30,7 +30,8 @@ import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.util.quoteIdentifier
 import org.apache.spark.sql.connector.catalog.constraints.Constraint
 import org.apache.spark.sql.connector.catalog.functions.{BoundFunction, ScalarFunction, UnboundFunction}
-import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, LogicalExpressions, Transform}
+import org.apache.spark.sql.connector.expressions.{Expressions, FieldReference, GeneralScalarExpression, LogicalExpressions, Transform}
+import org.apache.spark.sql.connector.write.LogicalWriteInfoImpl
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.{DataType, DoubleType, IntegerType, LongType, StringType, StructType, TimestampType}
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
@@ -77,6 +78,124 @@ class CatalogSuite extends SparkFunSuite {
     assert(loaded.getClass == catalog.getClass)
   }
 
+  test("TableInfo and DelegatingTable carry display-only properties separately") {
+    val displayProperties = new util.HashMap[String, String]()
+    displayProperties.put("catalog-label", "catalog-value")
+    val info = new TableInfo.Builder()
+      .withProperties(util.Map.of("persisted", "stored"))
+      .withDisplayProperties(displayProperties)
+      .build()
+    displayProperties.put("catalog-label", "changed")
+    val table = new DelegatingTable(info, "table")
+
+    assert(table.displayProperties() === util.Map.of("catalog-label", "catalog-value"))
+    assert(table.properties() === util.Map.of("persisted", "stored"))
+    intercept[UnsupportedOperationException] {
+      table.displayProperties().put("catalog-label", "changed")
+    }
+    val defaultTable = new DelegatingTable(new TableInfo.Builder().build(), "default")
+    assert(defaultTable.displayProperties().isEmpty)
+  }
+
+  gridTest("display properties survive copies, pinning and alterations")(
+      Seq("InMemoryTableCatalog", "InMemoryRowLevelOperationTableCatalog")) { catalogName =>
+    val catalog = if (catalogName == "InMemoryRowLevelOperationTableCatalog") {
+      new InMemoryRowLevelOperationTableCatalog
+    } else {
+      new InMemoryTableCatalog
+    }
+    // The row-level catalog always copies on load; enable this for InMemoryTableCatalog too.
+    catalog.initialize("test", new CaseInsensitiveStringMap(util.Map.of("copyOnLoad", "true")))
+    val table = catalog.createTable(testIdent, new TableInfo.Builder()
+      .withColumns(columns)
+      .withProperties(util.Map.of("persisted", "stored"))
+      .build()).asInstanceOf[InMemoryBaseTable]
+    table.setDisplayProperties(util.Map.of("catalog-label", "catalog-value"))
+    table.setVersion("3")
+    table.setValidatedVersion("2")
+    val loaded = catalog.loadTable(testIdent).asInstanceOf[InMemoryBaseTable]
+    assert(loaded ne table)
+    assert(loaded.displayProperties() === util.Map.of("catalog-label", "catalog-value"))
+    assert(loaded.version() === "3")
+    assert(loaded.validatedVersion() === "2")
+    catalog.pinTable(testIdent, "snapshot")
+
+    val altered = catalog.alterTable(testIdent, TableChange.setProperty("persisted", "updated"))
+      .asInstanceOf[InMemoryBaseTable]
+    assert(altered.validatedVersion() === "2")
+    val current = catalog.loadTable(testIdent)
+    assert(current.properties() === util.Map.of("persisted", "updated"))
+    assert(current.displayProperties() === util.Map.of("catalog-label", "catalog-value"))
+    val snapshot = catalog.loadTable(testIdent, "snapshot")
+    assert(snapshot.properties() === util.Map.of("persisted", "stored"))
+    assert(snapshot.displayProperties() === util.Map.of("catalog-label", "catalog-value"))
+  }
+
+  // Columns that hold what a StructField does not: an identity column spec, the connector
+  // expressions of a generation expression and of a default value, and a connector class that
+  // implements only the legacy getter of the generation expression.
+  private def columnsBeyondStructFields(): Array[Column] = {
+    val legacyGeneratedColumn = new Column {
+      override def name(): String = "legacy"
+      override def dataType(): DataType = LongType
+      override def nullable(): Boolean = true
+      override def comment(): String = null
+      override def defaultValue(): ColumnDefaultValue = null
+      override def generationExpression(): String = "id * 2"
+      override def identityColumnSpec(): IdentityColumnSpec = null
+      override def metadataInJSON(): String = null
+    }
+    val plusOne = new GeneralScalarExpression(
+      "+", Array(Expressions.column("id"), Expressions.literal(1L)))
+    Array(
+      Column.builderFor("id", LongType)
+        .identityColumnSpec(new IdentityColumnSpec(1, 1, false)).build(),
+      Column.builderFor("gen", LongType)
+        .generationExpression(new GenerationExpression("id + 1", plusOne)).build(),
+      Column.builderFor("def", IntegerType)
+        .defaultValue(new ColumnDefaultValue(
+          "42", Expressions.literal(42), Expressions.literal(42))).build(),
+      legacyGeneratedColumn)
+  }
+
+  gridTest("SPARK-61659: columns survive creation and alterations that do not change them")(Seq(
+      "InMemoryTableCatalog",
+      "InMemoryRowLevelOperationTableCatalog",
+      "PartialSchemaEvolutionCatalog")) { catalogName =>
+    val catalog = catalogName match {
+      case "InMemoryTableCatalog" => new InMemoryTableCatalog
+      case "InMemoryRowLevelOperationTableCatalog" => new InMemoryRowLevelOperationTableCatalog
+      case "PartialSchemaEvolutionCatalog" => new PartialSchemaEvolutionCatalog
+    }
+    catalog.initialize("test", CaseInsensitiveStringMap.empty())
+    val keptColumns = columnsBeyondStructFields()
+    catalog.createTable(testIdent, new TableInfo.Builder().withColumns(keptColumns).build())
+    catalog.alterTable(testIdent, TableChange.addColumn(Array("added"), IntegerType))
+    assert(catalog.loadTable(testIdent).columns().take(keptColumns.length) === keptColumns)
+  }
+
+  test("SPARK-61659: columns survive transactional alterations that do not change them") {
+    val catalog = new InMemoryRowLevelOperationTableCatalog
+    catalog.initialize("test", CaseInsensitiveStringMap.empty())
+    val keptColumns = columnsBeyondStructFields()
+    catalog.createTable(testIdent, new TableInfo.Builder().withColumns(keptColumns).build())
+    val txnCatalog = new TxnTableCatalog(catalog)
+    txnCatalog.loadTable(testIdent)
+    txnCatalog.alterTable(testIdent, TableChange.addColumn(Array("added"), IntegerType))
+    assert(txnCatalog.loadTable(testIdent).columns().take(keptColumns.length) === keptColumns)
+  }
+
+  test("SPARK-61682: columns survive writes that append other columns") {
+    val catalog = newCatalog()
+    val keptColumns = columnsBeyondStructFields()
+    catalog.createTable(testIdent, new TableInfo.Builder().withColumns(keptColumns).build())
+    val schema = CatalogV2Util.v2ColumnsToStructType(keptColumns).add("written", StringType)
+    val info = LogicalWriteInfoImpl("query", schema, CaseInsensitiveStringMap.empty())
+    val table = catalog.liveTable(testIdent).asInstanceOf[SupportsWrite]
+    table.newWriteBuilder(info).build().toBatch
+    assert(catalog.loadTable(testIdent).columns().take(keptColumns.length) === keptColumns)
+  }
+
   test("listTables") {
     val catalog = newCatalog()
     val ident1 = Identifier.of(Array("ns"), "test_table_1")
@@ -110,6 +229,33 @@ class CatalogSuite extends SparkFunSuite {
     assert(catalog.listTables(Array("ns2")).toSet == Set(ident3))
   }
 
+  test("listTableSummaries") {
+    val catalog = newCatalog()
+    val ident1 = Identifier.of(Array("ns"), "test_table_1")
+    val ident2 = Identifier.of(Array("ns"), "test_table_2")
+
+    intercept[NoSuchNamespaceException](catalog.listTables(Array("ns")))
+
+    val tableInfo = new TableInfo.Builder()
+        .withColumns(columns)
+        .withPartitions(emptyTrans)
+        .withProperties(emptyProps).build()
+    catalog.createTable(ident1, tableInfo)
+
+    assertResult(
+      Set(TableSummary.of(ident1, TableSummary.FOREIGN_TABLE_TYPE))
+    )(catalog.listTableSummaries(Array("ns")).toSet)
+
+    catalog.createTable(ident2, columns, emptyTrans, emptyProps)
+
+    assertResult(
+      Set(
+        TableSummary.of(ident1, TableSummary.FOREIGN_TABLE_TYPE),
+        TableSummary.of(ident2, TableSummary.FOREIGN_TABLE_TYPE)
+      )
+    )(catalog.listTableSummaries(Array("ns")).toSet)
+  }
+
   test("createTable: non-partitioned table") {
     val catalog = newCatalog()
 
@@ -124,7 +270,7 @@ class CatalogSuite extends SparkFunSuite {
 
     val parsed = CatalystSqlParser.parseMultipartIdentifier(table.name)
     assert(parsed == Seq("test", "`", ".", "test_table"))
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
     assert(table.properties.asScala == Map())
 
     assert(catalog.tableExists(testIdent))
@@ -148,7 +294,7 @@ class CatalogSuite extends SparkFunSuite {
 
     val parsed = CatalystSqlParser.parseMultipartIdentifier(table.name)
     assert(parsed == Seq("test", "`", ".", "test_table"))
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
     assert(table.properties.asScala == Map())
 
     assert(partCatalog.tableExists(testIdent))
@@ -171,7 +317,7 @@ class CatalogSuite extends SparkFunSuite {
 
     val parsed = CatalystSqlParser.parseMultipartIdentifier(table.name)
     assert(parsed == Seq("test", "`", ".", "test_table"))
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
     assert(table.properties == properties)
 
     assert(catalog.tableExists(testIdent))
@@ -193,7 +339,7 @@ class CatalogSuite extends SparkFunSuite {
 
     val parsed = CatalystSqlParser.parseMultipartIdentifier(table.name)
     assert(parsed == Seq("test", "`", ".", "test_table"))
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
     assert(table.constraints === constraints)
     assert(table.properties.asScala == Map())
 
@@ -252,7 +398,7 @@ class CatalogSuite extends SparkFunSuite {
     val loaded = catalog.loadTable(testIdent)
 
     assert(table.name == loaded.name)
-    assert(table.schema == loaded.schema)
+    assert(table.columns == loaded.columns)
     assert(table.properties == loaded.properties)
   }
 
@@ -280,7 +426,7 @@ class CatalogSuite extends SparkFunSuite {
     val loaded = catalog.loadTable(testIdent)
 
     assert(table.name == loaded.name)
-    assert(table.schema == loaded.schema)
+    assert(table.columns == loaded.columns)
     assert(table.properties == loaded.properties)
   }
 
@@ -392,11 +538,12 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent, TableChange.addColumn(Array("ts"), TimestampType))
 
-    assert(updated.columns === columns :+ Column.create("ts", TimestampType))
+    assert(CatalogV2Util.clearIds(updated.columns) ===
+      columns :+ Column.create("ts", TimestampType))
   }
 
   test("alterTable: add required column") {
@@ -409,12 +556,13 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.addColumn(Array("ts"), TimestampType, false))
 
-    assert(updated.columns === columns :+ Column.create("ts", TimestampType, false))
+    assert(CatalogV2Util.clearIds(updated.columns) ===
+      columns :+ Column.create("ts", TimestampType, false))
   }
 
   test("alterTable: add column with comment") {
@@ -427,13 +575,13 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.addColumn(Array("ts"), TimestampType, false, "comment text"))
 
     val tsColumn = Column.create("ts", TimestampType, false, "comment text", null)
-    assert(updated.columns === (columns :+ tsColumn))
+    assert(CatalogV2Util.clearIds(updated.columns) === (columns :+ tsColumn))
   }
 
   test("alterTable: add nested column") {
@@ -449,14 +597,14 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.addColumn(Array("point", "z"), DoubleType))
 
     val expectedColumns = columns :+ Column.create("point", pointStruct.add("z", DoubleType))
 
-    assert(updated.columns === expectedColumns)
+    assert(CatalogV2Util.clearIds(updated.columns) === expectedColumns)
   }
 
   test("alterTable: add column to primitive field fails") {
@@ -469,7 +617,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -479,7 +627,7 @@ class CatalogSuite extends SparkFunSuite {
       parameters = Map("name" -> "data"))
 
     // the table has not changed
-    assert(catalog.loadTable(testIdent).columns === columns)
+    assert(CatalogV2Util.clearIds(catalog.loadTable(testIdent).columns) === columns)
   }
 
   test("alterTable: add field to missing column fails") {
@@ -492,7 +640,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -513,12 +661,12 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent, TableChange.updateColumnType(Array("id"), LongType))
 
-    val expectedSchema = new StructType().add("id", LongType).add("data", StringType)
-    assert(updated.schema == expectedSchema)
+    val expectedColumns = Array(Column.create("id", LongType), Column.create("data", StringType))
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: update column nullability") {
@@ -534,13 +682,14 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === originalColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === originalColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.updateColumnNullability(Array("id"), true))
 
-    val expectedSchema = new StructType().add("id", IntegerType).add("data", StringType)
-    assert(updated.schema == expectedSchema)
+    val expectedColumns = Array(
+      Column.create("id", IntegerType, true), Column.create("data", StringType))
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: update missing column fails") {
@@ -553,7 +702,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -574,15 +723,16 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.updateColumnComment(Array("id"), "comment text"))
 
-    val expectedSchema = new StructType()
-        .add("id", IntegerType, nullable = true, "comment text")
-        .add("data", StringType)
-    assert(updated.schema == expectedSchema)
+    val expectedColumns = Array(
+      Column.create("id", IntegerType, true, "comment text", null),
+      Column.create("data", StringType)
+    )
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: replace comment") {
@@ -595,18 +745,18 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     catalog.alterTable(testIdent, TableChange.updateColumnComment(Array("id"), "comment text"))
 
-    val expectedSchema = new StructType()
-        .add("id", IntegerType, nullable = true, "replacement comment")
-        .add("data", StringType)
-
+    val expectedColumns = Array(
+      Column.create("id", IntegerType, true, "replacement comment", null),
+      Column.create("data", StringType)
+    )
     val updated = catalog.alterTable(testIdent,
       TableChange.updateColumnComment(Array("id"), "replacement comment"))
 
-    assert(updated.schema == expectedSchema)
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: add comment to missing column fails") {
@@ -619,7 +769,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -640,13 +790,13 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent, TableChange.renameColumn(Array("id"), "some_id"))
 
-    val expectedSchema = new StructType().add("some_id", IntegerType).add("data", StringType)
-
-    assert(updated.schema == expectedSchema)
+    val expectedColumns = Array(
+      Column.create("some_id", IntegerType), Column.create("data", StringType))
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: rename nested column") {
@@ -662,7 +812,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.renameColumn(Array("point", "x"), "first"))
@@ -670,7 +820,7 @@ class CatalogSuite extends SparkFunSuite {
     val newPointStruct = new StructType().add("first", DoubleType).add("y", DoubleType)
     val expectedColumns = columns :+ Column.create("point", newPointStruct)
 
-    assert(updated.columns === expectedColumns)
+    assert(CatalogV2Util.clearIds(updated.columns) === expectedColumns)
   }
 
   test("alterTable: rename struct column") {
@@ -686,7 +836,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.renameColumn(Array("point"), "p"))
@@ -694,7 +844,7 @@ class CatalogSuite extends SparkFunSuite {
     val newPointStruct = new StructType().add("x", DoubleType).add("y", DoubleType)
     val expectedColumns = columns :+ Column.create("p", newPointStruct)
 
-    assert(updated.columns === expectedColumns)
+    assert(CatalogV2Util.clearIds(updated.columns) === expectedColumns)
   }
 
   test("alterTable: rename missing column fails") {
@@ -707,7 +857,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -731,7 +881,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.renameColumn(Array("point", "x"), "first"),
@@ -740,7 +890,7 @@ class CatalogSuite extends SparkFunSuite {
     val newPointStruct = new StructType().add("first", DoubleType).add("second", DoubleType)
     val expectedColumns = columns :+ Column.create("point", newPointStruct)
 
-    assert(updated.columns() === expectedColumns)
+    assert(CatalogV2Util.clearIds(updated.columns()) === expectedColumns)
   }
 
   test("alterTable: delete top-level column") {
@@ -753,13 +903,13 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.deleteColumn(Array("id"), false))
 
-    val expectedSchema = new StructType().add("data", StringType)
-    assert(updated.schema == expectedSchema)
+    val expectedColumns = Array(Column.create("data", StringType))
+    assert(CatalogV2Util.clearIds(updated.columns) sameElements expectedColumns)
   }
 
   test("alterTable: delete nested column") {
@@ -775,7 +925,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     val updated = catalog.alterTable(testIdent,
       TableChange.deleteColumn(Array("point", "y"), false))
@@ -783,7 +933,7 @@ class CatalogSuite extends SparkFunSuite {
     val newPointStruct = new StructType().add("x", DoubleType)
     val expectedColumns = columns :+ Column.create("point", newPointStruct)
 
-    assert(updated.columns === expectedColumns)
+    assert(CatalogV2Util.clearIds(updated.columns) === expectedColumns)
   }
 
   test("alterTable: delete missing column fails") {
@@ -796,7 +946,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -807,7 +957,7 @@ class CatalogSuite extends SparkFunSuite {
 
     // with if exists it should pass
     catalog.alterTable(testIdent, TableChange.deleteColumn(Array("missing_col"), true))
-    assert(table.columns === columns)
+    assert(CatalogV2Util.clearIds(table.columns) === columns)
   }
 
   test("alterTable: delete missing nested column fails") {
@@ -823,7 +973,7 @@ class CatalogSuite extends SparkFunSuite {
       .build()
     val table = catalog.createTable(testIdent, tableInfo)
 
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
 
     checkError(
       exception = intercept[SparkIllegalArgumentException] {
@@ -834,7 +984,7 @@ class CatalogSuite extends SparkFunSuite {
 
     // with if exists it should pass
     catalog.alterTable(testIdent, TableChange.deleteColumn(Array("point", "z"), true))
-    assert(table.columns === tableColumns)
+    assert(CatalogV2Util.clearIds(table.columns) === tableColumns)
   }
 
   test("alterTable: table does not exist") {
@@ -1257,8 +1407,8 @@ class CatalogSuite extends SparkFunSuite {
     val table = catalog.createTable(testIdent, columns, emptyTrans, emptyProps)
       .asInstanceOf[InMemoryTable]
     table.withData(Array(
-      new BufferedRows("3").withRow(InternalRow(0, "abc", "3")),
-      new BufferedRows("4").withRow(InternalRow(1, "def", "4"))))
+      BufferedRows("3", table.columns()).withRow(InternalRow(0, "abc", "3")),
+      BufferedRows("4", table.columns()).withRow(InternalRow(1, "def", "4"))))
     assert(table.truncateTable())
     assert(table.rows.isEmpty)
   }
@@ -1279,8 +1429,8 @@ class CatalogSuite extends SparkFunSuite {
     partTable.createPartition(partIdent, new util.HashMap[String, String]())
     partTable.createPartition(partIdent1, new util.HashMap[String, String]())
     partTable.withData(Array(
-      new BufferedRows("0").withRow(InternalRow(0, 0)),
-      new BufferedRows("1").withRow(InternalRow(1, 1))
+      BufferedRows("0", table.columns()).withRow(InternalRow(0, 0)),
+      BufferedRows("1", table.columns()).withRow(InternalRow(1, 1))
     ))
     assert(partTable.listPartitionIdentifiers(Array.empty, InternalRow.empty).length == 2)
     assert(partTable.rows.nonEmpty)
@@ -1326,5 +1476,160 @@ class CatalogSuite extends SparkFunSuite {
     assert(catalog.loadFunction(ident) == function)
     intercept[NoSuchFunctionException](catalog.loadFunction(Identifier.of(Array("ns"), "func1")))
     intercept[NoSuchFunctionException](catalog.loadFunction(Identifier.of(Array("ns1"), "func")))
+  }
+
+  test("version") {
+    val catalog = newCatalog()
+
+    val table = catalog.createTable(testIdent, columns, emptyTrans, emptyProps)
+      .asInstanceOf[InMemoryTable]
+    assert(table.version() == "0")
+    table.withData(Array(
+      BufferedRows("3", table.columns()).withRow(InternalRow(0, "abc", "3")),
+      BufferedRows("4", table.columns()).withRow(InternalRow(1, "def", "4"))))
+    assert(table.version() == "1")
+
+    table.truncateTable()
+    assert(catalog.loadTable(testIdent).version() == "2")
+
+    catalog.alterTable(testIdent, TableChange.setProperty("prop-1", "1"))
+    assert(catalog.loadTable(testIdent).version() == "3")
+
+    catalog.alterTable(testIdent, TableChange.addConstraint(constraints.apply(0), "3"))
+    assert(catalog.loadTable(testIdent).version() == "4")
+  }
+
+  // ---- createTableLike tests ----
+
+  test("createTableLike: user-specified properties in tableInfo are applied to target") {
+    val catalog = newCatalog()
+    val srcIdent = Identifier.of(Array("ns"), "src")
+    val dstIdent = Identifier.of(Array("ns"), "dst")
+
+    val srcProps = Map("source.key" -> "source.value").asJava
+    catalog.createTable(srcIdent, columns, emptyTrans, srcProps)
+    val sourceTable = catalog.loadTable(srcIdent)
+
+    // tableInfo has columns/partitions/constraints from source plus user-specified properties
+    val overrides = Map("user.key" -> "user.value").asJava
+    val tableInfo = new TableInfo.Builder()
+      .withColumns(sourceTable.columns())
+      .withPartitions(sourceTable.partitioning())
+      .withConstraints(sourceTable.constraints())
+      .withProperties(overrides)
+      .build()
+    catalog.createTableLike(dstIdent, tableInfo, sourceTable)
+
+    val dst = catalog.loadTable(dstIdent)
+    assert(dst.properties.asScala("user.key") == "user.value",
+      "user-specified properties should be applied to the target")
+  }
+
+  test("createTableLike: source properties are copied to target by connector implementation") {
+    val catalog = newCatalog()
+    val srcIdent = Identifier.of(Array("ns"), "src")
+    val dstIdent = Identifier.of(Array("ns"), "dst")
+
+    val srcProps = Map("format.version" -> "2", "format.feature" -> "deletion-vectors").asJava
+    catalog.createTable(srcIdent, columns, emptyTrans, srcProps)
+    val sourceTable = catalog.loadTable(srcIdent)
+
+    // tableInfo has columns/partitions/constraints from source; no explicit property overrides
+    val tableInfo = new TableInfo.Builder()
+      .withColumns(sourceTable.columns())
+      .withPartitions(sourceTable.partitioning())
+      .withConstraints(sourceTable.constraints())
+      .withProperties(emptyProps)
+      .build()
+    catalog.createTableLike(dstIdent, tableInfo, sourceTable)
+
+    val dst = catalog.loadTable(dstIdent)
+    assert(dst.properties.asScala("format.version") == "2",
+      "connector should copy source properties from sourceTable")
+    assert(dst.properties.asScala("format.feature") == "deletion-vectors",
+      "connector should copy source properties from sourceTable")
+  }
+
+  test("createTableLike: user-specified properties override source properties") {
+    val catalog = newCatalog()
+    val srcIdent = Identifier.of(Array("ns"), "src")
+    val dstIdent = Identifier.of(Array("ns"), "dst")
+
+    val srcProps = Map("format.version" -> "1", "source.only" -> "yes").asJava
+    catalog.createTable(srcIdent, columns, emptyTrans, srcProps)
+    val sourceTable = catalog.loadTable(srcIdent)
+
+    // user explicitly overrides format.version; columns/partitions/constraints from source
+    val overrides = Map("format.version" -> "2").asJava
+    val tableInfo = new TableInfo.Builder()
+      .withColumns(sourceTable.columns())
+      .withPartitions(sourceTable.partitioning())
+      .withConstraints(sourceTable.constraints())
+      .withProperties(overrides)
+      .build()
+    catalog.createTableLike(dstIdent, tableInfo, sourceTable)
+
+    val dst = catalog.loadTable(dstIdent)
+    assert(dst.properties.asScala("format.version") == "2",
+      "user-specified properties should override source properties")
+    assert(dst.properties.asScala("source.only") == "yes",
+      "non-overridden source properties should still be copied")
+  }
+
+  test("createTableLike: source constraints are copied to target by connector implementation") {
+    val catalog = newCatalog()
+    val srcIdent = Identifier.of(Array("ns"), "src")
+    val dstIdent = Identifier.of(Array("ns"), "dst")
+
+    val srcTableInfo = new TableInfo.Builder()
+      .withColumns(columns)
+      .withPartitions(emptyTrans)
+      .withProperties(emptyProps)
+      .withConstraints(constraints)
+      .build()
+    catalog.createTable(srcIdent, srcTableInfo)
+    val sourceTable = catalog.loadTable(srcIdent)
+
+    // tableInfo has columns/partitions/constraints from source (Spark's responsibility now)
+    val tableInfo = new TableInfo.Builder()
+      .withColumns(sourceTable.columns())
+      .withPartitions(sourceTable.partitioning())
+      .withConstraints(sourceTable.constraints())
+      .withProperties(emptyProps)
+      .build()
+    catalog.createTableLike(dstIdent, tableInfo, sourceTable)
+
+    val dst = catalog.loadTable(dstIdent)
+    assert(dst.constraints().toSet == constraints.toSet,
+      "constraints from source should be in tableInfo and applied to the target")
+  }
+
+  test("createTableLike: catalog without createTableLike override throws " +
+      "UnsupportedOperationException") {
+    // BasicInMemoryTableCatalog does not override createTableLike. The default implementation
+    // throws UnsupportedOperationException to signal that connectors must explicitly implement
+    // CREATE TABLE LIKE support.
+    val catalog = new BasicInMemoryTableCatalog
+    catalog.initialize("basic", CaseInsensitiveStringMap.empty())
+
+    val srcIdent = Identifier.of(Array("ns"), "src")
+    val dstIdent = Identifier.of(Array("ns"), "dst")
+
+    catalog.createTable(srcIdent, columns, emptyTrans, Map.empty[String, String].asJava)
+    val sourceTable = catalog.loadTable(srcIdent)
+
+    val tableInfo = new TableInfo.Builder()
+      .withColumns(sourceTable.columns())
+      .withPartitions(sourceTable.partitioning())
+      .withConstraints(sourceTable.constraints())
+      .withProperties(Map.empty[String, String].asJava)
+      .build()
+    val ex = intercept[UnsupportedOperationException] {
+      catalog.createTableLike(dstIdent, tableInfo, sourceTable)
+    }
+    assert(ex.getMessage.contains("basic"),
+      "Exception should mention the catalog name")
+    assert(ex.getMessage.contains("CREATE TABLE LIKE"),
+      "Exception should mention the unsupported operation")
   }
 }

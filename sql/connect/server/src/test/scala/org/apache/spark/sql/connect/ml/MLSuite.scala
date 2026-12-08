@@ -19,6 +19,7 @@ package org.apache.spark.sql.connect.ml
 
 import scala.jdk.CollectionConverters.ListHasAsScala
 
+import org.apache.spark.SparkIllegalArgumentException
 import org.apache.spark.connect.proto
 import org.apache.spark.ml.classification.LogisticRegressionModel
 import org.apache.spark.ml.linalg.{Vectors, VectorUDT}
@@ -257,35 +258,6 @@ class MLSuite extends MLHelper {
     }
   }
 
-  test("Exception: cannot retrieve object") {
-    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    val modelId = trainLogisticRegressionModel(sessionHolder)
-
-    // Fetch summary attribute
-    val accuracyCommand = proto.MlCommand
-      .newBuilder()
-      .setFetch(
-        proto.Fetch
-          .newBuilder()
-          .setObjRef(proto.ObjectRef.newBuilder().setId(modelId))
-          .addMethods(proto.Fetch.Method.newBuilder().setMethod("summary"))
-          .addMethods(proto.Fetch.Method.newBuilder().setMethod("accuracy")))
-      .build()
-
-    // Successfully fetch summary.accuracy from the cached model
-    MLHandler.handleMlCommand(sessionHolder, accuracyCommand)
-
-    // Remove the model from cache
-    sessionHolder.mlCache.clear()
-
-    // No longer able to retrieve the model from cache
-    val e = intercept[MLCacheInvalidException] {
-      MLHandler.handleMlCommand(sessionHolder, accuracyCommand)
-    }
-    val msg = e.getMessage
-    assert(msg.contains(s"$modelId from the ML cache"))
-  }
-
   test("access the attribute which is not in allowed list") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
     val modelId = trainLogisticRegressionModel(sessionHolder)
@@ -381,31 +353,265 @@ class MLSuite extends MLHelper {
         .toArray sameElements Array("a", "b", "c"))
   }
 
-  test("Memory limitation of MLCache works") {
+  test("tree model training early stop for limiting model size") {
     val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
-    val memorySizeBytes = 1024 * 16
     sessionHolder.session.conf
-      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MAX_SIZE.key, memorySizeBytes)
-    trainLogisticRegressionModel(sessionHolder)
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+
+    for (estimator <- Seq(getDecisionTreeClassifier, getRandomForestClassifier)) {
+      for (maxModelSize <- Seq(25000, 50000)) {
+        sessionHolder.session.conf.set(
+          Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key,
+          maxModelSize.toString)
+        trainTreeModel(sessionHolder, estimator)
+        val lastModelSize = org.apache.spark.ml.tree.impl.RandomForest.lastEarlyStoppedModelSize
+        assert(lastModelSize < maxModelSize)
+        assert(lastModelSize >= maxModelSize.toDouble / 2.5)
+      }
+    }
+  }
+
+  test("GBT tree model training early stop for limiting model size") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+
+    for (maxModelSize <- Seq(25000, 50000, 130000)) {
+      sessionHolder.session.conf.set(
+        Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key,
+        maxModelSize.toString)
+      trainTreeModel(sessionHolder, getGBTClassifier)
+      val lastModelSize =
+        org.apache.spark.ml.tree.impl.GradientBoostedTrees.lastEarlyStoppedModelSize
+      assert(lastModelSize < maxModelSize)
+      assert(lastModelSize >= maxModelSize.toDouble / 2.5)
+    }
+  }
+
+  test("MLCache status") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key, 16384)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_STORAGE_SIZE.key, 65536)
+
+    // Reading UI status should not initialize an unused cache.
+    assert(sessionHolder.getMLCacheStatus.isEmpty)
+
+    val modelId = trainLogisticRegressionModel(sessionHolder)
+    val status = sessionHolder.getMLCacheStatus.get
+    assert(status.memoryControlEnabled)
+    assert(status.inMemorySizeBytes > 0)
+    assert(status.maxInMemorySizeBytes === 16384)
+    assert(status.totalSizeBytes === status.inMemorySizeBytes)
+    assert(status.maxTotalSizeBytes === 65536)
+    assert(status.models.size === 1)
+    val modelInfo = status.models.head
+    assert(modelInfo.id === modelId)
+    assert(modelInfo.className === classOf[LogisticRegressionModel].getName)
+    assert(modelInfo.modelString.startsWith("LogisticRegressionModel: uid="))
+    assert(modelInfo.estimatedSizeBytes.contains(status.totalSizeBytes))
+    assert(modelInfo.inMemory)
+  }
+
+  test("MLCache offloading works") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+
+    val memorySizeBytes = 1024 * 16
+    sessionHolder.session.conf.set(
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key,
+      memorySizeBytes)
+    val modelIdList = scala.collection.mutable.ListBuffer[String]()
+    modelIdList.append(trainLogisticRegressionModel(sessionHolder))
     assert(sessionHolder.mlCache.cachedModel.size() == 1)
-    assert(sessionHolder.mlCache.totalSizeBytes.get() > 0)
-    val modelSizeBytes = sessionHolder.mlCache.totalSizeBytes.get()
+    assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() > 0)
+    val modelSizeBytes = sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get()
     val maxNumModels = memorySizeBytes / modelSizeBytes.toInt
 
     // All models will be kept if the total size is less than the memory limit.
     for (i <- 1 until maxNumModels) {
-      trainLogisticRegressionModel(sessionHolder)
+      modelIdList.append(trainLogisticRegressionModel(sessionHolder))
       assert(sessionHolder.mlCache.cachedModel.size() == i + 1)
-      assert(sessionHolder.mlCache.totalSizeBytes.get() > 0)
-      assert(sessionHolder.mlCache.totalSizeBytes.get() <= memorySizeBytes)
+      assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() > 0)
+      assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() <= memorySizeBytes)
     }
 
-    // Old models will be removed if new ones are added and the total size exceeds the memory limit.
+    // Old models will be offloaded
+    // if new ones are added and the total size exceeds the memory limit.
     for (_ <- 0 until 3) {
-      trainLogisticRegressionModel(sessionHolder)
+      modelIdList.append(trainLogisticRegressionModel(sessionHolder))
       assert(sessionHolder.mlCache.cachedModel.size() == maxNumModels)
-      assert(sessionHolder.mlCache.totalSizeBytes.get() > 0)
-      assert(sessionHolder.mlCache.totalSizeBytes.get() <= memorySizeBytes)
+      assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() > 0)
+      assert(sessionHolder.mlCache.totalMLCacheInMemorySizeBytes.get() <= memorySizeBytes)
     }
+
+    val status = sessionHolder.getMLCacheStatus.get
+    assert(status.models.size === modelIdList.size)
+    assert(status.models.count(_.inMemory) === maxNumModels)
+    assert(status.models.map(_.id).toSet === modelIdList.toSet)
+
+    // Assert all models can be loaded back from disk after they are offloaded.
+    for (modelId <- modelIdList) {
+      assert(sessionHolder.mlCache.get(modelId) != null)
+    }
+  }
+
+  gridTest("fetch offloaded model summaries")(Seq(0, 16384)) { cacheSize =>
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_ENABLED.key, "true")
+    // A zero limit also evicts models reloaded while restoring or fetching a summary.
+    sessionHolder.session.conf.set(
+      Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_IN_MEMORY_SIZE.key,
+      cacheSize)
+    val modelId = trainLogisticRegressionModel(sessionHolder)
+    // Use a plan deeper than the default protobuf recursion limit.
+    val dataset = (0 until 60).foldLeft(createLocalRelationProto) { (input, _) =>
+      proto.Relation
+        .newBuilder()
+        .setLimit(proto.Limit.newBuilder().setInput(input).setLimit(4))
+        .build()
+    }
+    val summaryFetch = proto.Fetch
+      .newBuilder()
+      .setObjRef(proto.ObjectRef.newBuilder().setId(modelId))
+      .addMethods(proto.Fetch.Method.newBuilder().setMethod("summary"))
+      .addMethods(proto.Fetch.Method.newBuilder().setMethod("labels"))
+      .build()
+    val command = proto.MlCommand.newBuilder().setFetch(summaryFetch).build()
+
+    try {
+      if (cacheSize == 0) {
+        intercept[MLModelSummaryLostException] {
+          MLHandler.handleMlCommand(sessionHolder, command)
+        }
+      }
+      val createSummary = proto.MlCommand
+        .newBuilder()
+        .setCreateSummary(
+          proto.MlCommand.CreateSummary
+            .newBuilder()
+            .setModelRef(proto.ObjectRef.newBuilder().setId(modelId))
+            .setDataset(dataset))
+        .build()
+      // Persist the plan even when CreateSummary finds the model already has its summary.
+      assert(
+        MLHandler
+          .handleMlCommand(sessionHolder, createSummary)
+          .getParam
+          .getBoolean === (cacheSize == 0))
+      for (_ <- 0 until 2) {
+        sessionHolder.mlCache.remove(modelId, evictOnly = true)
+        val result = MLHandler.handleMlCommand(sessionHolder, command)
+        assert(
+          result.getParam.getArray.getElementsList.asScala.map(_.getDouble) === Seq(0.0, 1.0))
+        if (cacheSize == 0) {
+          assert(sessionHolder.mlCache.cachedModel.isEmpty)
+        }
+      }
+
+      val predictions = summaryFetch.toBuilder
+        .setMethods(1, proto.Fetch.Method.newBuilder().setMethod("predictions"))
+      val relation = proto.MlRelation
+        .newBuilder()
+        .setFetch(predictions)
+        .setModelSummaryDataset(dataset)
+        .build()
+      sessionHolder.mlCache.remove(modelId, evictOnly = true)
+      assert(MLHandler.transformMLRelation(relation, sessionHolder).count() === 4)
+      sessionHolder.mlCache.remove(modelId, evictOnly = true)
+      assert(MLHandler
+        .transformMLRelation(relation.toBuilder.clearModelSummaryDataset().build(), sessionHolder)
+        .count() === 4)
+      if (cacheSize == 0) {
+        assert(sessionHolder.mlCache.cachedModel.isEmpty)
+      }
+    } finally {
+      sessionHolder.mlCache.clear()
+    }
+  }
+
+  test("Model size limit") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key, "4000")
+    intercept[MLModelSizeOverflowException] {
+      trainLogisticRegressionModel(sessionHolder)
+    }
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_MODEL_SIZE.key, "8000")
+    sessionHolder.session.conf
+      .set(Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_MAX_STORAGE_SIZE.key, "10000")
+    trainLogisticRegressionModel(sessionHolder)
+    intercept[MLCacheSizeOverflowException] {
+      trainLogisticRegressionModel(sessionHolder)
+    }
+  }
+
+  test("MLCache close()") {
+    // Test 1: Non-ML session - directories should NOT be created
+    val nonMLSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val mlCache1 = nonMLSessionHolder.mlCache
+
+    assert(!mlCache1.hasCreatedMLDirs.get())
+    mlCache1.close()
+    assert(!mlCache1.hasCreatedMLDirs.get())
+
+    // Test 2: ML session - directories should be created, close should run cleanup
+    val mlSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val mlCache2 = mlSessionHolder.mlCache
+
+    val modelId = trainLogisticRegressionModel(mlSessionHolder)
+    assert(mlCache2.hasCreatedMLDirs.get())
+    assert(mlCache2.get(modelId) != null)
+    mlCache2.close()
+    assert(mlCache2.cachedModel.isEmpty)
+    assert(mlCache2.getStatus.models.isEmpty)
+
+    // Test 3: Edge case - register then remove model, close should still run cleanup
+    val edgeCaseSessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark)
+    val mlCache3 = edgeCaseSessionHolder.mlCache
+    val modelId2 = trainLogisticRegressionModel(edgeCaseSessionHolder)
+    mlCache3.remove(modelId2)
+    assert(mlCache3.hasCreatedMLDirs.get())
+    mlCache3.close()
+    assert(mlCache3.cachedModel.isEmpty)
+  }
+
+  test("SPARK-62546: Reject a negative MLCache offloading timeout") {
+    val sessionHolder = SparkConnectTestUtils.createDummySessionHolder(spark.newSession())
+    val key = Connect.CONNECT_SESSION_CONNECT_ML_CACHE_MEMORY_CONTROL_OFFLOADING_TIMEOUT.key
+    checkError(
+      exception = intercept[SparkIllegalArgumentException] {
+        sessionHolder.session.conf.set(key, "-1")
+      },
+      condition = "INVALID_CONF_VALUE.REQUIREMENT",
+      parameters = Map(
+        "confName" -> key,
+        "confValue" -> "-60000ms",
+        "confRequirement" -> "The offloading timeout must be non-negative."))
+    // Zero, which offloads models at once, is still allowed.
+    sessionHolder.session.conf.set(key, "0")
+    assert(sessionHolder.mlCache.getOffloadingTimeoutMinute === 0)
+  }
+
+  def trainTreeModel(
+      sessionHolder: SessionHolder,
+      estimator: proto.MlOperator.Builder): String = {
+    val fitCommand = proto.MlCommand
+      .newBuilder()
+      .setFit(
+        proto.MlCommand.Fit
+          .newBuilder()
+          .setDataset(createRelationProtoForTreeModel(128, 10000))
+          .setEstimator(estimator)
+          .setParams(getMaxDepth(30)))
+      .build()
+    val fitResult = MLHandler.handleMlCommand(sessionHolder, fitCommand)
+    fitResult.getOperatorInfo.getObjRef.getId
   }
 }

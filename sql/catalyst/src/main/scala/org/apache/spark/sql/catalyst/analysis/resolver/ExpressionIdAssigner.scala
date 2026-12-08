@@ -24,8 +24,13 @@ import org.apache.spark.sql.catalyst.expressions.{
   Alias,
   Attribute,
   AttributeReference,
+  Exists,
   ExprId,
-  NamedExpression
+  ListQuery,
+  NamedExpression,
+  NamedLambdaVariable,
+  ScalarSubquery,
+  SubqueryExpression
 }
 import org.apache.spark.sql.catalyst.plans.logical.{CTERelationRef, LeafNode}
 import org.apache.spark.sql.catalyst.trees.CurrentOrigin.withOrigin
@@ -199,7 +204,7 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  *
  * The [[ExpressionIdAssigner]] is used in the following way:
  *  - When the [[Resolver]] traverses the tree downwards prior to starting bottom-up analysis,
- *    we build the [[mappingStack]] by calling [[withNewMapping]] (i.e. [[mappingStack.push]])
+ *    we build the [[mappingStack]] by calling [[pushMapping]].
  *    for every child of a multi-child operator, so we have a separate stack entry (separate
  *    mapping) for each branch. This way sibling branches' mappings are isolated from each other and
  *    attribute IDs are reused only within the same branch. Initially we push `None`, because
@@ -209,16 +214,17 @@ import org.apache.spark.sql.errors.QueryCompilationErrors
  *    [[createMappingForLeafOperator]] is called right after each [[LeafNode]] is resolved, and
  *    first remapped attributes come from that [[LeafNode]]. This is done if leaf operator output
  *    doesn't conflict with `globalExpressionIds`.
- *  - Once the child branch is resolved, [[withNewMapping]] ends by calling [[mappingStack.pop]].
+ *  - Once the child branch is resolved, a code block started with [[pushMapping]] ends by calling
+ *    [[popMapping]].
  *  - After the multi-child operator is resolved, we call [[createMappingFromChildMappings]] to
- *    initialize the mapping with attributes collected in [[withNewMapping]] with
+ *    initialize the mapping with attributes collected in [[popMapping]] with
  *    `collectChildMapping = true`.
  *  - While traversing the expression tree, we may meet a [[SubqueryExpression]] and resolve its
- *    plan. In this case we call [[withNewMapping]] with `isSubqueryRoot = true` to pass the
- *    current mapping as outer mapping to the subquery branches. Any subquery branch may reference
+ *    plan. In this case we call [[pushMapping]] with `isSubqueryRoot = true` to pass the current
+ *    mapping as outer mapping to the subquery branches. Any subquery branch may reference
  *    outer attributes, so if `isSubqueryRoot` is `false`, we pass the previous `outerMapping` to
- *    lower branches. Since we only support one level of correlation, for every subquery level
- *    current `mapping` becomes `outerMapping` for the next level.
+ *    lower branches. For every subquery level, the current `mapping` becomes the new
+ *    `outerMapping` for the next level.
  *  - Continue remapping expressions until we reach the root of the operator tree.
  */
 class ExpressionIdAssigner {
@@ -229,60 +235,90 @@ class ExpressionIdAssigner {
   mappingStack.push(ExpressionIdAssigner.StackEntry())
 
   /**
-   * A RAII-wrapper for [[mappingStack.push]] and [[mappingStack.pop]]. [[Resolver]] uses this for
-   * every child of a multi-child operator to ensure that each operator branch uses an isolated
-   * expression ID mapping.
+   * Push new mapping entry into the `mappingStack` to make sure that each operator branch uses an
+   * isolated expression ID mapping.
    *
-   * @param isSubqueryRoot whether the new branch is related to a subquery root. In this case we
-   *   pass current `mapping` as `outerMapping` to the subquery branches. Otherwise we just
-   *   propagate `outerMapping` itself, because any nested subquery operator may reference outer
-   *   attributes.
+   * @param isSubqueryRoot whether the new branch is related to a subquery root.
+   *   If the new branch is not related to a subquery root, we propagate `outerMapping` itself,
+   *   because any nested subquery operator may reference outer attributes.
+   *   If the new branch is related to a subquery root, we propagate current `mapping` as the new
+   *   `outerMapping` for the next level.
+   */
+  def pushMapping(isSubqueryRoot: Boolean = false): Unit = {
+    val currentStackEntry = mappingStack.peek()
+
+    val outerMapping = if (isSubqueryRoot) {
+      mergeCurrentAndOuterMappings(
+        outerMapping = currentStackEntry.outerMapping,
+        currentMapping = currentStackEntry.mapping
+      )
+    } else {
+      currentStackEntry.outerMapping
+    }
+
+    mappingStack.push(ExpressionIdAssigner.StackEntry(outerMapping = outerMapping))
+  }
+
+  /**
+   * Pop a mapping from the `mappingStack`.
+   *
    * @param collectChildMapping whether to collect a child mapping into the current stack entry.
    *   This is used in multi-child operators to automatically propagate mapped expression IDs
    *   upwards using [[createMappingFromChildMappings]].
+   * @param oldOutputSet a special parameter used when [[popMapping]] is called while reassigning
+   *   expression IDs in optimized plans. oldOutputSet contains the original output `ExprId`s for
+   *   the current child plan. If it is not empty, [[popMapping]] filters out Ids not related to the
+   *   original outputSet and only maintains the mapping from original oldId to new Id and new Id to
+   *   itself.
+   *   This is useful because certain optimization plans may contain duplicated `ExprId`s covered
+   *   with aliases from different branches. E.g:
+   *   {{{
+   *     Join LeftOuter [a#1 = a#2]
+   *     - Aggregate [a#1] [a#1 as a#2]
+   *       - Project [a#1]
+   *         - Scan
+   *     + Project [a#1]
+   *       + Scan
+   *   }}}
+   *   It is important that we don't collect mappings including a#1 from the left child and collect
+   *   new mapping for a#1 from the right child of the join.
+   *   When oldOutputSet is empty, do not do any filtering of current `childMapping`.
    */
-  def withNewMapping[R](
-      isSubqueryRoot: Boolean = false,
-      collectChildMapping: Boolean = false
-  )(body: => R): R = {
-    val currentStackEntry = mappingStack.peek()
+  def popMapping(
+      collectChildMapping: Boolean = false,
+      oldOutputSet: Set[ExprId] = Set.empty): Unit = {
+    val childStackEntry = mappingStack.pop()
 
-    mappingStack.push(
-      ExpressionIdAssigner.StackEntry(
-        outerMapping = if (isSubqueryRoot) {
-          currentStackEntry.mapping.map(new ExpressionIdAssigner.Mapping(_))
-        } else {
-          currentStackEntry.outerMapping
-        }
-      )
-    )
-
-    try {
-      val result = body
-
-      val childStackEntry = mappingStack.peek()
-      if (collectChildMapping) {
-        childStackEntry.mapping match {
-          case Some(childMapping) =>
-            currentStackEntry.childMappings.push(childMapping)
-          case None =>
-            throw SparkException.internalError("Child mapping doesn't exist")
-        }
+    if (collectChildMapping) {
+      childStackEntry.mapping match {
+        case Some(childMapping) =>
+          val outputChildMapping = if (oldOutputSet.nonEmpty) {
+            val filtered = new ExpressionIdAssigner.Mapping
+            childMapping.forEach { (oldId, newId) =>
+              if (oldOutputSet.contains(oldId)) {
+                filtered.put(oldId, newId)
+                filtered.put(newId, newId)
+              }
+            }
+            filtered
+          } else {
+            childMapping
+          }
+          val currentStackEntry = mappingStack.peek()
+          currentStackEntry.childMappings.push(outputChildMapping)
+        case None =>
       }
-
-      result
-    } finally {
-      mappingStack.pop()
     }
   }
 
   /**
    * Create mapping for the given `newOperator` that replaces the `oldOperator`. This is used by
    * the [[Resolver]] after a certain [[LeafNode]] is resolved to make sure that leaf node outputs
-   * in the query don't have conflicting expression IDs.
+   * in the query don't have conflicting expression IDs. Both `output` and `metadataOutput`
+   * attributes are registered in the mapping.
    *
    * `oldOperator` is present for already resolved subtrees (e.g. DataFrames), but for SQL queries
-   * is will be `None`, because that logical plan is analyzed for the first time.
+   * it will be `None`, because that logical plan is analyzed for the first time.
    */
   def createMappingForLeafOperator(
       newOperator: LeafNode,
@@ -311,8 +347,29 @@ class ExpressionIdAssigner {
 
             registerLeafOperatorAttribute(newOperator, newAttribute)
         }
+
+        if (newOperator.metadataOutput.length != oldOperator.metadataOutput.length) {
+          throw SparkException.internalError(
+            "Metadata outputs have different lengths. " +
+            s"New operator: $newOperator, old operator: $oldOperator"
+          )
+        }
+
+        newOperator.metadataOutput.zip(oldOperator.metadataOutput).foreach {
+          case (newAttribute, oldAttribute) =>
+            newMapping.put(oldAttribute.exprId, newAttribute.exprId)
+            newMapping.put(newAttribute.exprId, newAttribute.exprId)
+
+            registerLeafOperatorAttribute(newOperator, newAttribute)
+        }
       case None =>
         newOperator.output.foreach { newAttribute =>
+          newMapping.put(newAttribute.exprId, newAttribute.exprId)
+
+          registerLeafOperatorAttribute(newOperator, newAttribute)
+        }
+
+        newOperator.metadataOutput.foreach { newAttribute =>
           newMapping.put(newAttribute.exprId, newAttribute.exprId)
 
           registerLeafOperatorAttribute(newOperator, newAttribute)
@@ -322,17 +379,44 @@ class ExpressionIdAssigner {
     setCurrentMapping(newMapping)
   }
 
+  /** Runs `body` with an empty mapping for an expression resolved outside an operator tree. */
+  def withMappingForStandaloneExpression[T](body: => T): T = {
+    pushMapping()
+    try {
+      if (mappingStack.peek().mapping.isDefined) {
+        throw SparkException.internalError(
+          "Attempt to overwrite existing mapping for a standalone expression"
+        )
+      }
+
+      setCurrentMapping(new ExpressionIdAssigner.Mapping)
+      body
+    } finally {
+      popMapping()
+    }
+  }
+
   /**
    * Create new mapping in current scope based on collected child mappings. The calling code
-   * must pass `collectChildMapping = true` to all the [[withNewMapping]] calls beforehand.
+   * must pass `collectChildMapping = true` to all the [[popMapping]] calls beforehand.
    *
-   * Since nodes are resolved from left to right (the Analyzer is guaranteed to resolve left
-   * branches first), we know that by calling [[childMappings.pop]] we get the mappings from right
-   * to left. This approach leads to duplicate expression IDs from right mapping keys being
-   * overwritten by the left ones. This order is very important, because in case of duplicate
-   * DataFrame subtrees like self-joins, expression IDs from right duplicate branch cannot be
-   * accessed:
+   * In case branches of a multi-child operator that is being resolved contain duplicate IDs, the
+   * child mappings will have collisions during this merge operation. We need to decide which of
+   * the new IDs get the priority for the old ID. This is done based on the IDs that are actually
+   * outputted into the multi-child operator. This information is provided with `newOutputIds`.
    *
+   * The principles:
+   * 1. If the destination ID is present in `newOutputIds`, we treat it as a higher priority over
+   *   the ID that is "hidden" in the logical plan branch.
+   * 2. If both destination IDs are present in `newOutputIds`, we prioritize the identity mapping -
+   *   the new ID which is equal to the old ID, and not the "remapping". This is valid in SQL
+   *   because we are dealing with a fully unresolved plan and the remapping is not needed.
+   *   DataFrame queries that contain a self-join or a self-union and are referencing the same
+   *   attribute from both branches will fail (which is expected).
+   * 3. We iterate over child mappings from right to left, prioritizing IDs from the left, because
+   *   that's how multi-child operators like [[Join]] or [[Union]] propagate IDs upwards.
+   *
+   * Example 1:
    * {{{
    * val df1 = spark.range(0, 10)
    * val df2 = df1.select(($"id" + 1).as("id"))
@@ -348,11 +432,41 @@ class ExpressionIdAssigner {
    * df3.where(df1("id") === 1)
    * }}}
    *
-   * This is used by multi child operators like [[Join]] or [[Union]] to propagate mapped
-   * expression IDs upwards.
+   * Example 2:
+   * {{{
+   * val df1 = spark.range(10).withColumn("a", lit(0))
+   *
+   * // "a" is aliased to "b" and gets a new expression ID.
+   * val df2 = df1.withColumnRenamed("a", "b")
+   *
+   * // Both types of self-join work, despite the fact that they contain duplicate IDs for "a".
+   * // This is because ExpressionIdAssigner knows that "a" is outputted from the "df1" branch,
+   * // and therefore that mapping is the priority one.
+   * df1.join(df2, df1("a") === df2("b"))
+   * df2.join(df1, df2("b") === df1("a"))
+   * }}}
+   *
+   * Example 3:
+   * {{{
+   * -- In this query CTE references a table which is also present in a JOIN. First, CTE definition
+   * -- is analyzed with `t1` inside. Let's say it outputs col1#0. Once we get to a left JOIN child,
+   * -- which is also `t1`, we know that expression IDs in `t1` have to be regenerated to col#1
+   * -- because it's a duplicate relation. After resolving the JOIN, we are left with (#0 -> #0),
+   * -- (#1 -> #1) and (#0 -> #1) mappings. Also, JOIN outputs both #0 and #1. This is an example
+   * -- of principle 2. when identity (#0 -> #0) and (#1 -> #1) mappings have to be prioritized,
+   * -- because (#0 -> #1) is a remapping and not needed in SQL.
+   * SELECT * FROM (
+   *   WITH cte1 AS (SELECT * FROM t1) SELECT t1.col1 FROM t1 JOIN cte1 USING (col1)
+   * );
+   * }}}
+   *
+   * When `mergeIntoExisting` is true, we merge child mappings into an existing mapping entry
+   * instead of creating a new one. This setting is used when resolving [[LateralJoin]]s.
    */
-  def createMappingFromChildMappings(): Unit = {
-    if (mappingStack.peek().mapping.isDefined) {
+  def createMappingFromChildMappings(
+      newOutputIds: Set[ExprId],
+      mergeIntoExisting: Boolean = false): Unit = {
+    if (!mergeIntoExisting && mappingStack.peek().mapping.isDefined) {
       throw SparkException.internalError(
         "Attempt to overwrite existing mapping with child mappings"
       )
@@ -363,11 +477,24 @@ class ExpressionIdAssigner {
       throw SparkException.internalError("No child mappings to create new current mapping")
     }
 
-    val newMapping = new ExpressionIdAssigner.Mapping
+    val newMapping = if (mergeIntoExisting) {
+      currentStackEntry.mapping.get
+    } else {
+      new ExpressionIdAssigner.Mapping
+    }
+
     while (!currentStackEntry.childMappings.isEmpty) {
       val nextMapping = currentStackEntry.childMappings.pop()
 
-      newMapping.putAll(nextMapping)
+      nextMapping.forEach {
+        case (oldId, remappedId) =>
+          updateNewMapping(
+            newMapping = newMapping,
+            oldId = oldId,
+            remappedId = remappedId,
+            newOutputIds = newOutputIds
+          )
+      }
     }
 
     setCurrentMapping(newMapping)
@@ -379,14 +506,24 @@ class ExpressionIdAssigner {
    * reallocated and is present in the current [[mappingStack]] entry.
    *
    * For [[Alias]]es: Try to preserve it if the alias ID doesn't conflict with
-   * `globalExpressionIds`. Conflicting [[Alias]] IDs are never acceptable.
-   * Otherwise, reallocate with a new ID and return that instance.
+   * `globalExpressionIds`. Conflicting [[Alias]] IDs are never acceptable. In case of such
+   * a conflict, or if `alwaysUpdateAlias` is true, we reallocate with a new ID and return
+   * that instance.
    *
-   * For [[AttributeReference]]s: If the attribute is present in the current [[mappingStack]] entry,
-   * return that instance, otherwise reallocate with a new ID and return that instance. The mapping
-   * is done both from the original expression ID _and_ from the new expression ID - this way we are
-   * able to replace old references to that attribute in the current operator branch, and preserve
-   * already reallocated attributes to make this call idempotent.
+   * For [[NamedLambdaVariable]]s: Always preserve the ID and map it to itself in the current
+   * mapping. Conflicting [[NamedLambdaVariable]] IDs can't appear in the plan since those are
+   * generated randomly and are unique by design (bound to the function in which they appear).
+   *
+   * For [[AttributeReference]]s:
+   *  - If `allowUpdatesForAttributeReferences` is false, all attributes will be mapped according
+   *  to the [[mappingStack]] entry and an exception will be thrown if no mapping for the attribute
+   *  is found. This is useful for operators that always introduce new attributes (if any) via
+   *  [[Alias]]s, e.g. [[Project]].
+   *  - If `allowUpdatesForAttributeReferences` is true, the logic is very similar to [[Alias]]es.
+   *  Try to preserve the attribute if the attribute's ID doesn't conflict with
+   *  `globalExpressionIds`. Otherwise, reallocate with a new ID and return that instance.
+   *  This is useful for operators that always introduce new attributes (if any) via resolved
+   *  children rather than [[Alias]]es.
    *
    * When remapping the provided expressions, we don't replace them with the previously seen
    * attributes, but replace their IDs ([[NamedExpression.withExprId]]). This is done to preserve
@@ -411,36 +548,117 @@ class ExpressionIdAssigner {
    * val df =
    *   spark.sql("SELECT col1 FROM VALUES (1)").select(col("col1").as("a", metadata1)).to(schema)
    * }}}
+   *
+   * When resolving partially resolved DataFrame plans, we sometimes may meet a duplicate
+   * [[Alias]]. Every [[Alias]] in the logical plan has to have a unique expression ID. If those
+   * aliases are not in the same mapping (different logical plan branches or different subqueries),
+   * we can reallocate both and create mappings for each of those IDs, because those won't conflict
+   * (the mappings are isolated). However, if we meet a duplicate alias in the same logical plan
+   * branch, we need to decide which expression ID takes over, because there's a key clash in the
+   * mapping (old -> new1, old -> new2). Usually we need the latter one, because, as in the example
+   * from the class doc about a duplicate alias in different [[Project]]s, that is the one that
+   * is referenced above. However, some parts of the logical plan do not leak any references
+   * outside (nothing can be referenced from those parts). One example is grouping expression
+   * in [[Aggregate]]. If groping expressions are created from a DataFrame API, they may contain
+   * [[Alias]]es with the same IDs as in the related aggregate expressions. Since grouping
+   * expressions are resolved after the aggregate expressions, we don't want the latter alias IDs
+   * to take over. Hence, we set `prioritizeOldDuplicateAliasId` to `true` when resolving grouping
+   * expressions and do not track the new alias, since it cannot be referenced again. And if this
+   * alias is referenced for some reason, we will throw a "dangling attribute reference" error.
+   *
+   * In the following example Spark Connect DataFrames produce a duplicate alias mentioned above:
+   * {{{
+   * df.groupBy($"a", $"b".as("sum_d")).agg(Map.empty[String, String])
+   * }}}
+   *
+   * `alwaysUpdateAttributeReferences` and `alwaysMaintainAttributeReferences` are used when
+   * reassigning expression ids for optimized plans.
+   * Setting `alwaysUpdateAttributeReferences` to true ensures that a new expression id is assigned
+   * to the input expression when it is not in the current mapping, regardless of whether it is in
+   * `globalExpressionIds` or not. This is usually used for new attributes generated from special
+   * operators like `Generate`, `Expand`, `UnionLoop`, etc.
+   * For example, when optimization rules duplicate plans and reassign the expression ids in the
+   * duplicate plan, they expect all the attributes in the duplicate plan to get new expression ids
+   * except for AggregateExpressions used in Partial Aggregates.
+   * {{{
+   * plan:
+   * Project [out#1, null AS NULL#2, 'column' AS column#3]
+   * +- Generate explode(array(1, 2)), false, [out#1]
+   *    +- OneRowRelation
+   *
+   * We want all the expression ids in the plan to get reassigned.
+   * target result:
+   * Project [out#4, null AS NULL#5, 'column' AS column#6]
+   * +- Generate explode(array(1, 2)), false, [out#4]
+   *    +- OneRowRelation
+   * }}}
+   * We want `out#1` to be reassigned to `out#4` in the above example even if `out#1` is not in
+   * the `globalExpressionIds` generated from the input plan. In this case we need to set
+   * `alwaysUpdateAttributeReferences` to true.
+   *
+   * Setting `alwaysMaintainAttributeReferences` to true ensures that we always keep the original
+   * expression id, regardless of whether it is in `globalExpressionIds` or not. This is used to
+   * keep the intermediate results of [[Partial]]/[[PartialMerge]] mode [[AggregateExpression]]s
+   * unchanged. Analyzer usecase does not need this feature as [[Partial]]/[[PartialMerge]] mode
+   * [[AggregateExpression]] only appear after optimization.
    */
   def mapExpression[NamedExpressionType <: NamedExpression](
-      originalExpression: NamedExpressionType): NamedExpressionType = {
+      originalExpression: NamedExpressionType,
+      alwaysUpdateAlias: Boolean = false,
+      allowUpdatesForAttributeReferences: Boolean = false,
+      alwaysUpdateAttributeReferences: Boolean = false,
+      alwaysMaintainAttributeReferences: Boolean = false,
+      prioritizeOldDuplicateAliasId: Boolean = false): NamedExpressionType = {
     if (mappingStack.peek().mapping.isEmpty) {
       throw SparkException.internalError(
-        "Expression ID mapping doesn't exist. Please first call " +
-        "createMappingForLeafOperator(...) for leaf nodes or createMappingFromChildMappings(...) " +
-        s"for multi-child nodes. Original expression: $originalExpression"
+        s"""Expression ID mapping doesn't exist. Please first call
+           |createMappingForLeafOperator(...) for leaf nodes or
+           |createMappingFromChildMappings(...) for multi-child nodes.
+           |Original expression: $originalExpression""".stripMargin
       )
     }
 
     val currentMapping = mappingStack.peek().mapping.get
 
     val resultExpression = originalExpression match {
-      case alias: Alias =>
-        val resultAlias = if (globalExpressionIds.contains(alias.exprId)) {
-          val newAlias = newAliasInstance(alias)
+      case alias: Alias if (globalExpressionIds.contains(alias.exprId) || alwaysUpdateAlias) =>
+        val newAlias = newAliasInstance(alias)
+
+        if (!prioritizeOldDuplicateAliasId || !currentMapping.containsKey(alias.exprId)) {
           currentMapping.put(alias.exprId, newAlias.exprId)
-          newAlias
-        } else {
-          alias
+          currentMapping.put(newAlias.exprId, newAlias.exprId)
         }
+        globalExpressionIds.add(newAlias.exprId)
+        newAlias
+      case alias: Alias =>
+        currentMapping.put(alias.exprId, alias.exprId)
+        globalExpressionIds.add(alias.exprId)
 
-        currentMapping.put(resultAlias.exprId, resultAlias.exprId)
+        alias
+      case namedLambdaVariable: NamedLambdaVariable =>
+        currentMapping.put(namedLambdaVariable.exprId, namedLambdaVariable.exprId)
+        globalExpressionIds.add(namedLambdaVariable.exprId)
 
-        globalExpressionIds.add(resultAlias.exprId)
-
-        resultAlias
+        namedLambdaVariable
       case attributeReference: AttributeReference =>
         currentMapping.get(attributeReference.exprId) match {
+          case null if allowUpdatesForAttributeReferences =>
+            if (globalExpressionIds.contains(attributeReference.exprId) ||
+                alwaysUpdateAttributeReferences) {
+              val newAttribute = attributeReference.newInstance()
+              currentMapping.put(attributeReference.exprId, newAttribute.exprId)
+              currentMapping.put(newAttribute.exprId, newAttribute.exprId)
+              globalExpressionIds.add(newAttribute.exprId)
+              newAttribute
+            } else {
+              currentMapping.put(attributeReference.exprId, attributeReference.exprId)
+              globalExpressionIds.add(attributeReference.exprId)
+              attributeReference
+            }
+          case null if alwaysMaintainAttributeReferences =>
+            currentMapping.put(attributeReference.exprId, attributeReference.exprId)
+            globalExpressionIds.add(attributeReference.exprId)
+            attributeReference
           case null =>
             throw SparkException.internalError(
               s"Encountered a dangling attribute reference $attributeReference"
@@ -462,23 +680,33 @@ class ExpressionIdAssigner {
    * meets an attribute under a resolved [[OuterReference]], it remaps it using the outer
    * mapping passed from the parent plan of the [[SubqueryExpression]] that is currently being
    * re-analyzed. This mapping must exist, as well as a mapped expression ID. Otherwise we met a
-   * danging outer reference, which is an internal error.
+   * danging outer reference, which is an internal error, unless `ignoreAbsent` is true (in which
+   * case we return the input without changes).
    */
-  def mapOuterReference(attributeReference: AttributeReference): AttributeReference = {
+  def mapOuterReference(
+      attributeReference: AttributeReference,
+      ignoreAbsent: Boolean = false): AttributeReference = {
     if (mappingStack.peek().outerMapping.isEmpty) {
-      throw SparkException.internalError(
-        "Outer expression ID mapping doesn't exist while remapping outer reference " +
-        s"$attributeReference"
-      )
-    }
-
-    mappingStack.peek().outerMapping.get.get(attributeReference.exprId) match {
-      case null =>
+      if (ignoreAbsent) {
+        attributeReference
+      } else {
         throw SparkException.internalError(
-          s"No mapped expression ID for outer reference $attributeReference"
+          "Outer expression ID mapping doesn't exist while remapping outer reference " +
+          s"$attributeReference"
         )
-      case mappedExpressionId =>
-        attributeReference.withExprId(mappedExpressionId)
+      }
+    } else {
+      mappingStack.peek().outerMapping.get.get(attributeReference.exprId) match {
+        case null =>
+          if (!ignoreAbsent) {
+            throw SparkException.internalError(
+              s"No mapped expression ID for outer reference $attributeReference"
+            )
+          }
+          attributeReference
+        case mappedExpressionId =>
+          attributeReference.withExprId(mappedExpressionId)
+      }
     }
   }
 
@@ -502,9 +730,124 @@ class ExpressionIdAssigner {
     }
   }
 
+  /**
+   * Insert the subquery expression id to the current mapping.
+   * Some optimization rules rely on subquery expression ids such as [[mergeScalarSubqueries]].
+   * And some subquery expression id may be referenced in other operators. (e.g.: [[Exists]]
+   * subquery expression id may be referenced as an attribute reference in [[Filter]] condition).
+   * It is important to avoid duplicated subquery expression ids and add the (oldId -> newId) into
+   * the current mapping to make sure later references is correct if the subquery expression id is
+   * reassigned.
+   *
+   * There are also cases where the same subquery expression can appear again in the same operator
+   * instead of being referenced as an [[AttributeReference]] in the latter usage. For example,
+   * consider the following query:
+   * {{{
+   *  select country,
+   *   (select count(*) from data) as cnt,
+   *   count(id) as cnt_id from data group by all
+   * }}}
+   * The logical plan for it is:
+   * {{{
+   * Aggregate [country#30, scalar-subquery#27 []],
+   *    [country#30, scalar-subquery#27 [] AS cnt#28L, count(1) AS cnt_id#29L]
+   *  :- Aggregate [count(1) AS count(1)#52L]
+   *  :  +- Project
+   *  :     +- LocalRelation [country#40, city#41, name#42, id#43, power#44]
+   *  +- Aggregate [count(1) AS count(1)#52L]
+   *     +- Project
+   *        +- LocalRelation [country#53, city#54, name#55, id#56, power#57]
+   * +- Project [country#30]
+   *   +- LocalRelation [country#30, city#31, name#32, id#33, power#34]
+   * }}}
+   * In this case, we reassign all the attributes within the subquery plan together with the
+   * subquery expression itself to avoid duplicate expression ids.
+   */
+  def mapSubqueryExpression[SubqueryExpressionType <: SubqueryExpression](
+      subquery: SubqueryExpression,
+      alwaysUpdateExpressionId: Boolean = false): SubqueryExpressionType = {
+    if (mappingStack.peek().mapping.isEmpty) {
+      throw SparkException.internalError(
+        s"""Expression ID mapping doesn't exist. Please first call
+           |createMappingForLeafOperator(...) for leaf nodes or
+           |createMappingFromChildMappings(...) for multi-child nodes.
+           |Original expression: $subquery""".stripMargin
+      )
+    }
+
+    val currentMapping = mappingStack.peek().mapping.get
+
+    val newSubquery = currentMapping.get(subquery.exprId) match {
+      case null =>
+        if (globalExpressionIds.contains(subquery.exprId) ||
+          alwaysUpdateExpressionId) {
+          val newSubquery = newSubqueryInstance(subquery)
+          currentMapping.put(subquery.exprId, newSubquery.exprId)
+          currentMapping.put(newSubquery.exprId, newSubquery.exprId)
+          globalExpressionIds.add(newSubquery.exprId)
+          newSubquery
+        } else {
+          currentMapping.put(subquery.exprId, subquery.exprId)
+          globalExpressionIds.add(subquery.exprId)
+          subquery
+        }
+      case mappedExpressionId =>
+        val newSubquery = newSubqueryInstance(subquery)
+        currentMapping.put(subquery.exprId, newSubquery.exprId)
+        currentMapping.put(newSubquery.exprId, newSubquery.exprId)
+        globalExpressionIds.add(newSubquery.exprId)
+        newSubquery
+    }
+
+    newSubquery.asInstanceOf[SubqueryExpressionType]
+  }
+
+  /**
+   * Assign a correct ID to the given [[originalAttribute]] and return a new instance of that
+   * expression, or return a corresponding new instance of the same attribute, that was previously
+   * reallocated and is present in the current [[mappingStack]] entry or the outer mapping.
+   *
+   * This function is used when reassigning expression IDs in optimized plans, where the
+   * originalAttribute can be either from the current mapping or from the outer mapping.
+   */
+  def mapExpressionOrOuterReference(
+      originalAttribute: AttributeReference): AttributeReference = {
+    if (mappingStack.peek().mapping.isEmpty) {
+      throw SparkException.internalError(
+        s"""Expression ID mapping doesn't exist. Please first call
+           |createMappingForLeafOperator(...) for leaf nodes or
+           |createMappingFromChildMappings(...) for multi-child nodes.
+           |Original expression: $originalAttribute""".stripMargin
+      )
+    }
+
+    val currentMapping = mappingStack.peek().mapping.get
+
+    currentMapping.get(originalAttribute.exprId) match {
+      case null =>
+        // Try to map from the outer mapping. If no outer mapping exists or
+        // no mapped expression id is found, internal errors are thrown.
+        mapOuterReference(originalAttribute, ignoreAbsent = false)
+      case mappedExpressionId =>
+        originalAttribute.withExprId(mappedExpressionId)
+    }
+  }
+
   private def setCurrentMapping(mapping: ExpressionIdAssigner.Mapping): Unit = {
     val currentEntry = mappingStack.pop()
     mappingStack.push(currentEntry.copy(mapping = Some(mapping)))
+  }
+
+  private def newSubqueryInstance(subquery: SubqueryExpression): SubqueryExpression = {
+    val newExprId = NamedExpression.newExprId
+    subquery match {
+      case s: ScalarSubquery => s.copy(exprId = newExprId)
+      case e: Exists => e.copy(exprId = newExprId)
+      case l: ListQuery => l.copy(exprId = newExprId)
+      case other =>
+        throw SparkException.internalError(
+          s"Unsupported SubqueryExpression type: ${other.getClass.getSimpleName}")
+    }
   }
 
   private def newAliasInstance(alias: Alias): Alias = {
@@ -520,6 +863,45 @@ class ExpressionIdAssigner {
     if (leafOperator.isInstanceOf[CTERelationRef]) {
       cteRelationRefOutputIds.add(attribute.exprId)
     }
+  }
+
+  /**
+   * Update `newMapping` with the `oldId -> remappedId` mapping, based on the principles described
+   * in [[createMappingFromChildMappings]]:
+   * 1. If no mapping from `oldId` exists, we create it
+   * 2. If the mapping from `oldId` already exists but is not present in `newOutputIds`, we
+   *   deprioritize old mapping in favor of new one
+   * 3. If the mapping from `oldId` already exists and is present in `newOutputIds` and the new
+   *   mapping is the identity one, we deprioritize old mapping in favor of new one
+   * 4. Otherwise we keep the existing mapping
+   */
+  private def updateNewMapping(
+      newMapping: ExpressionIdAssigner.Mapping,
+      oldId: ExprId,
+      remappedId: ExprId,
+      newOutputIds: Set[ExprId]): Unit = {
+    newMapping.get(oldId) match {
+      case null =>
+        newMapping.put(oldId, remappedId)
+
+      case knownRemappedId if !newOutputIds.contains(knownRemappedId) =>
+        newMapping.put(oldId, remappedId)
+
+      case knownRemappedId if newOutputIds.contains(remappedId) && remappedId == oldId =>
+        newMapping.put(oldId, remappedId)
+
+      case _ =>
+    }
+  }
+
+  /**
+   * Return current `mapping`, which will be treated as outer mapping in the new subquery scope.
+   */
+  private def mergeCurrentAndOuterMappings(
+      outerMapping: Option[ExpressionIdAssigner.Mapping],
+      currentMapping: Option[ExpressionIdAssigner.Mapping]
+  ): Option[ExpressionIdAssigner.Mapping] = {
+    currentMapping.map(new ExpressionIdAssigner.Mapping(_))
   }
 }
 

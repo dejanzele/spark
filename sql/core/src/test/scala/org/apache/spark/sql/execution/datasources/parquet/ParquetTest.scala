@@ -17,20 +17,20 @@
 
 package org.apache.spark.sql.execution.datasources.parquet
 
-import java.io.File
+import java.io.{File, IOException}
 
 import scala.jdk.CollectionConverters._
 import scala.reflect.ClassTag
 import scala.reflect.runtime.universe.TypeTag
 
 import org.apache.hadoop.conf.Configuration
-import org.apache.hadoop.fs.Path
+import org.apache.hadoop.fs.{FileStatus, Path}
 import org.apache.parquet.HadoopReadOptions
 import org.apache.parquet.column.ParquetProperties
 import org.apache.parquet.format.converter.ParquetMetadataConverter
 import org.apache.parquet.hadoop.{Footer, ParquetFileReader, ParquetFileWriter, ParquetOutputFormat}
 import org.apache.parquet.hadoop.metadata.{BlockMetaData, FileMetaData, ParquetMetadata}
-import org.apache.parquet.hadoop.util.HadoopInputFile
+import org.apache.parquet.hadoop.util.{HadoopInputFile, HiddenFileFilter}
 import org.apache.parquet.schema.MessageType
 
 import org.apache.spark.TestUtils
@@ -39,6 +39,7 @@ import org.apache.spark.sql.catalyst.ScalaReflection
 import org.apache.spark.sql.execution.datasources.FileBasedDataSourceTest
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
+import org.apache.spark.util.Utils
 
 /**
  * A helper trait that provides convenient facilities for Parquet testing.
@@ -105,7 +106,7 @@ private[sql] trait ParquetTest extends FileBasedDataSourceTest {
       new File(parent, child)
     }
 
-    assert(partDir.mkdirs(), s"Couldn't create directory $partDir")
+    assert(Utils.createDirectory(partDir), s"Couldn't create directory $partDir")
     partDir
   }
 
@@ -135,16 +136,40 @@ private[sql] trait ParquetTest extends FileBasedDataSourceTest {
     ParquetFileWriter.writeMetadataFile(configuration, path, Seq(footer).asJava)
   }
 
+  /**
+   * Reads the footer of each file under `path`, skipping the files and directories whose names
+   * start with `.` or `_`.
+   */
   protected def readAllFootersWithoutSummaryFiles(
       path: Path, configuration: Configuration): Seq[Footer] = {
     val fs = path.getFileSystem(configuration)
-    ParquetFileReader.readAllFootersInParallel(configuration, fs.getFileStatus(path)).asScala.toSeq
+    def leafFiles(status: FileStatus): Seq[FileStatus] = if (status.isDirectory) {
+      fs.listStatus(status.getPath, HiddenFileFilter.INSTANCE).toSeq.flatMap(leafFiles)
+    } else {
+      Seq(status)
+    }
+    leafFiles(fs.getFileStatus(path)).map { status =>
+      new Footer(status.getPath,
+        readFileFooter(status, configuration, ParquetMetadataConverter.NO_FILTER))
+    }
+  }
+
+  /** Reads the footer of the Parquet file `status`, naming the file if the read fails. */
+  protected def readFileFooter(
+      status: FileStatus,
+      configuration: Configuration,
+      filter: ParquetMetadataConverter.MetadataFilter): ParquetMetadata = {
+    try {
+      ParquetFooterReader.readFooter(HadoopInputFile.fromStatus(status, configuration), filter)
+    } catch {
+      case e: IOException => throw new IOException(s"Could not read footer for file $status", e)
+    }
   }
 
   protected def readFooter(path: Path, configuration: Configuration): ParquetMetadata = {
     ParquetFooterReader.readFooter(
-      configuration,
-      new Path(path, ParquetFileWriter.PARQUET_METADATA_FILE),
+      HadoopInputFile.fromPath(
+        new Path(path, ParquetFileWriter.PARQUET_METADATA_FILE), configuration),
       ParquetMetadataConverter.NO_FILTER)
   }
 

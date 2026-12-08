@@ -1,5 +1,6 @@
---CONFIG_DIM2 spark.sql.adaptive.enabled=false
---CONFIG_DIM2 spark.sql.adaptive.enabled=true
+--SET spark.sql.cteRecursionLevelLimit=25
+--SET spark.sql.cteRecursionRowLimit=50
+--SET spark.sql.analyzer.singlePassResolver.dualRunWithLegacy=true
 
 -- fails due to recursion isn't allowed without RECURSIVE keyword
 WITH r(level) AS (
@@ -56,6 +57,77 @@ WITH RECURSIVE t(n) AS (
 SELECT * FROM t;
 
 DROP VIEW ZeroAndOne;
+
+-- limited recursion doesn't fail at spark.sql.cteRecursionLevelLimit by setting MAX RECURSION LEVEL
+WITH RECURSIVE r(level) MAX RECURSION LEVEL 35 AS (
+  VALUES 0
+  UNION ALL
+  SELECT level + 1 FROM r WHERE level < 30
+  )
+SELECT * FROM r;
+
+-- setting MAX RECURSION LEVEL without keyword RECURSIVE fails
+WITH r(level) MAX RECURSION LEVEL 35 AS (
+  VALUES 0
+  UNION ALL
+  SELECT level + 1 FROM r WHERE level < 30
+)
+SELECT * FROM r;
+
+-- limited recursion fails at spark.sql.cteRecursionLevelLimit level because it is too low
+WITH RECURSIVE r(level) AS (
+  VALUES 0
+  UNION ALL
+  SELECT level + 1 FROM r WHERE level < 150
+)
+SELECT * FROM r;
+
+-- unlimited recursion stopped from failing by putting LIMIT
+CREATE TEMPORARY VIEW ZeroAndOne(current, next) AS VALUES
+    (0,0),
+    (0,1),
+    (1,0),
+    (1,1);
+
+WITH RECURSIVE t(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT next FROM t LEFT JOIN ZeroAndOne ON n = current
+    )
+SELECT * FROM t LIMIT 60;
+
+DROP VIEW ZeroAndOne;
+
+-- limited recursion allowed to stop from failing by putting LIMIT ALL
+WITH RECURSIVE t(n) MAX RECURSION LEVEL 100 AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 60
+    )
+SELECT * FROM t LIMIT ALL;
+
+WITH RECURSIVE t MAX RECURSION LEVEL 100 AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 60
+    )
+SELECT * FROM t LIMIT ALL;
+
+-- One reference is limit all but other isn't. Should fail.
+WITH RECURSIVE t MAX RECURSION LEVEL 100 AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 60
+    )
+   (SELECT n FROM t LIMIT ALL) UNION ALL (SELECT n FROM t);
+
+-- One references are limit all.
+WITH RECURSIVE t MAX RECURSION LEVEL 100 AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + 1 FROM t WHERE n < 60
+    )
+   (SELECT n FROM t LIMIT ALL) UNION ALL (SELECT n FROM t LIMIT ALL);
 
 -- terminate recursion with LIMIT
 WITH RECURSIVE r(level) AS (
@@ -127,7 +199,7 @@ WITH RECURSIVE t(col) (
   UNION ALL
   SELECT (SELECT max(col) FROM t)
 )
-SELECT * FROM t;
+SELECT * FROM t LIMIT 5;
 
 -- complicated subquery example: self-reference in subquery in an inner CTE
 WITH
@@ -142,6 +214,13 @@ WITH
   )
 SELECT * FROM t2;
 
+-- Self reference is inside OneRowSubquery
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT (SELECT n+1 FROM t1 WHERE n<5)
+)
+SELECT * FROM t1 LIMIT 5;
 
 -- recursive reference in a nested CTE
 WITH RECURSIVE
@@ -170,7 +249,6 @@ WITH
     SELECT * FROM t1
   )
 SELECT * FROM t2;
-SET spark.sql.legacy.ctePrecedencePolicy=EXCEPTION;
 
 -- recursive reference can't be used multiple times in a recursive term
 WITH RECURSIVE r(level, data) AS (
@@ -352,6 +430,8 @@ FROM r
 INSERT INTO rt2 SELECT *
 INSERT INTO rt2 SELECT *;
 
+SELECT * FROM rt2;
+
 DROP TABLE rt2;
 
 -- multiple recursive CTEs
@@ -463,7 +543,7 @@ WITH RECURSIVE t1(a,b,c) AS (
 SELECT a FROM t1 LIMIT 5;
 
 -- CROSS JOIN example
-CREATE TABLE tb (next INT);
+CREATE TABLE tb (next INT) USING json;
 
 INSERT INTO tb VALUES (0), (1);
 
@@ -545,3 +625,522 @@ WITH RECURSIVE t1 AS (
     UNION ALL
     SELECT n+1 FROM t2 WHERE n < 5)
 SELECT * FROM t1;
+
+-- Recursive CTE with multiple of the same reference in the anchor, which get referenced differently subsequent iterations.
+WITH RECURSIVE tmp(x) AS (
+    values (1), (2), (3), (4), (5)
+), rcte(x, y) AS (
+    SELECT x, x FROM tmp WHERE x = 1
+    UNION ALL
+    SELECT x + 1, x FROM rcte WHERE x < 5
+)
+SELECT * FROM rcte;
+
+-- Previous query without converting to local relations
+SET spark.sql.cteRecursionAnchorRowsLimitToConvertToLocalRelation=0;
+
+WITH RECURSIVE tmp(x) AS (
+    values (1), (2), (3), (4), (5)
+), rcte(x, y) AS (
+    SELECT x, x FROM tmp WHERE x = 1
+    UNION ALL
+    SELECT x + 1, x FROM rcte WHERE x < 5
+)
+SELECT * FROM rcte;
+
+-- Recursive CTE with a filter on a subquery alias that LIMIT keeps on top of the recursion
+WITH RECURSIVE r(k, lvl) AS (
+    SELECT id, 0 FROM range(5)
+    UNION ALL
+    SELECT * FROM (SELECT k, lvl + 1 AS lvl FROM r LIMIT 100) t WHERE t.lvl < 3
+)
+SELECT count(*), max(lvl) FROM r;
+
+SET spark.sql.cteRecursionAnchorRowsLimitToConvertToLocalRelation=100;
+
+-- Recursive CTE with multiple of the same reference in the anchor, which get referenced as different variables in subsequent iterations.
+WITH RECURSIVE tmp(x) AS (
+    values (1), (2), (3), (4), (5)
+), rcte(x, y, z, t) AS (
+    SELECT x, x, x, x FROM tmp WHERE x = 1
+    UNION ALL
+    SELECT x + 1, x, y + 1, y FROM rcte WHERE x < 5
+)
+SELECT * FROM rcte;
+
+-- Non-deterministic query with rand with seed
+WITH RECURSIVE randoms(val) AS (
+    SELECT CAST(floor(rand(82374) * 5 + 1) AS INT)
+    UNION ALL
+    SELECT CAST(floor(rand(237685) * 5 + 1) AS INT)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Non-deterministic query with uniform with seed
+WITH RECURSIVE randoms(val) AS (
+    SELECT CAST(UNIFORM(1, 6, 82374) AS INT)
+    UNION ALL
+    SELECT CAST(UNIFORM(1, 6, 237685) AS INT)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Non-deterministic query with randn with seed
+WITH RECURSIVE randoms(val) AS (
+    SELECT CAST(floor(randn(82374) * 5 + 1) AS INT)
+    UNION ALL
+    SELECT CAST(floor(randn(237685) * 5 + 1) AS INT)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Non-deterministic query with randstr
+WITH RECURSIVE randoms(val) AS (
+    SELECT randstr(10, 82374)
+    UNION ALL
+    SELECT randstr(10, 237685)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Non-deterministic query with UUID
+WITH RECURSIVE randoms(val) AS (
+    SELECT UUID(82374)
+    UNION ALL
+    SELECT UUID(237685)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Non-deterministic query with shuffle
+WITH RECURSIVE randoms(val) AS (
+    SELECT ARRAY(1,2,3,4,5)
+    UNION ALL
+    SELECT SHUFFLE(ARRAY(1,2,3,4,5), 237685)
+    FROM randoms
+)
+SELECT val FROM randoms LIMIT 5;
+
+-- Type coercion where the anchor is wider
+WITH RECURSIVE t1(n, m) AS (
+    SELECT 1, CAST(1 AS BIGINT)
+    UNION ALL
+    SELECT n+1, n+1 FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+-- Type coercion where the recursion is wider
+WITH RECURSIVE t1(n, m) AS (
+    SELECT 1, 1
+    UNION ALL
+    SELECT n+1, CAST(n+1 AS BIGINT) FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+-- Type coercion with timeZone sensitive type
+WITH RECURSIVE t1(n, str, ts) AS (
+    SELECT 1, '2024-01-15 00:00:00' ,CAST('2024-01-15 00:00:00' AS TIMESTAMP)
+    UNION ALL
+    SELECT n + 1, str, str FROM t1 WHERE n < 5
+)
+SELECT * FROM t1;
+
+-- Recursive CTE with nullable recursion and non-recursive anchor
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT CASE WHEN n < 5 THEN n + 1 ELSE NULL END FROM t1
+)
+SELECT * FROM t1 LIMIT 25;
+
+-- Two calls to same rCTE with and without limit
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t1 WHERE n < 5
+)
+SELECT (SELECT SUM(n) FROM (SELECT * FROM t1)), (SELECT SUM(n) FROM (SELECT * FROM t1 LIMIT 3));
+
+-- Two calls to same infinite rCTE with different limits
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t1
+)
+SELECT (SELECT SUM(n) FROM (SELECT * FROM t1 LIMIT 5)), (SELECT SUM(n) FROM (SELECT * FROM t1 LIMIT 3));
+
+-- Two calls to same infinite rCTE from another rCTE
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t1
+), t2(m) AS (
+    SELECT (SELECT SUM(n) FROM (SELECT n FROM t1 LIMIT 10) AS sums)
+    UNION ALL
+    SELECT m + (SELECT SUM(n) FROM (SELECT n FROM t1 LIMIT 3) AS sums) FROM t2
+)
+SELECT * FROM t2 LIMIT 20;
+
+-- Two calls to recursive CTE with single limit pushed to both
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    SELECT n + 1 FROM t1
+)
+    ((SELECT n FROM t1) UNION ALL (SELECT n FROM t1)) LIMIT 20;
+
+-- Recursive CTE with self reference inside Window function
+WITH RECURSIVE win(id, val) AS (
+    SELECT 1, CAST(10 AS BIGINT)
+    UNION ALL
+    SELECT id + 1, SUM(val) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)
+    FROM win WHERE id < 3
+)
+SELECT * FROM win;
+
+WITH RECURSIVE t1(n) AS (
+    SELECT 1
+    UNION ALL
+    (SELECT n + 1 FROM t1 WHERE n < 5 ORDER BY n)
+)
+SELECT * FROM t1;
+
+WITH RECURSIVE t1(n) AS (
+    SELECT 1 FROM t1
+    UNION ALL
+    SELECT n+1 FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+WITH RECURSIVE t1 AS (
+    SELECT 1 AS n FROM t1
+    UNION ALL
+    SELECT n+1 FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+WITH RECURSIVE t1(n) AS (
+    WITH t2(m) AS (SELECT 1)
+    SELECT 1 FROM t1
+    UNION ALL
+    SELECT n+1 FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+WITH RECURSIVE t1 AS (
+    WITH t2(m) AS (SELECT 1)
+    SELECT 1 AS n FROM t1
+    UNION ALL
+    SELECT n+1 FROM t1 WHERE n < 5)
+SELECT * FROM t1;
+
+-- Query with recursion that gets optimized to empty relation
+WITH RECURSIVE t AS (
+    SELECT 1 AS n
+    UNION ALL
+    SELECT n + m
+    FROM (SELECT 2 as m) subq
+             JOIN t ON n = m
+    WHERE n <> m
+)
+SELECT * FROM t;
+
+-- Recursive CTE self-reference under INNER JOIN ... USING
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r INNER JOIN (VALUES (0)) AS t(data) USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+-- Recursive CTE self-reference under NATURAL INNER JOIN
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r NATURAL INNER JOIN (VALUES (0)) AS t(data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+-- Recursive CTE self-reference on the right side of INNER JOIN ... USING and NATURAL INNER JOIN
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM (VALUES (0)) AS t(data) INNER JOIN r USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM (VALUES (0)) AS t(data) NATURAL INNER JOIN r
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+-- The other side's non-key columns stay visible after the USING join
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r INNER JOIN (VALUES (0, 'x')) AS t(data, tag) USING (data)
+  WHERE level < 2 AND tag = 'x'
+)
+SELECT * FROM r;
+
+-- Recursive CTE self-reference under outer joins with USING and NATURAL: allowed only on the
+-- preserved side of a left or right outer join, rejected on the null-supplying side and in a
+-- full outer join.
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r LEFT OUTER JOIN (VALUES (0)) AS t(data) USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r NATURAL LEFT OUTER JOIN (VALUES (0)) AS t(data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM (VALUES (0)) AS t(data) LEFT OUTER JOIN r USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM (VALUES (0)) AS t(data) RIGHT OUTER JOIN r USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+WITH RECURSIVE r(level, data) AS (
+  VALUES (0, 0)
+  UNION ALL
+  SELECT level + 1, data
+  FROM r FULL OUTER JOIN (VALUES (0)) AS t(data) USING (data)
+  WHERE level < 2
+)
+SELECT * FROM r;
+
+-- A string-valued PIVOT cannot read the recursive table in its input.
+WITH RECURSIVE numbers(n) AS (
+  SELECT CAST(1 AS STRING)
+  UNION ALL
+  SELECT * FROM (SELECT n, n AS value FROM numbers) source
+  PIVOT (MAX(value) FOR n IN ('1'))
+)
+SELECT * FROM numbers;
+
+-- The two-aggregate PIVOT path also rejects recursion in aggregate subqueries.
+WITH RECURSIVE t(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT `1` FROM VALUES (1, 1) AS source(k, v)
+  PIVOT (max(v + (SELECT n FROM t)) FOR k IN (1))
+)
+SELECT * FROM t;
+
+-- The single-aggregate PIVOT path permits a recursive reference in its expression subquery.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS STRING)
+  UNION ALL
+  SELECT `1` FROM VALUES (1, 1) AS source(k, v)
+  PIVOT (max(cast((SELECT cast(n AS INT) + 1 FROM t) AS STRING)) FOR k IN (1))
+  WHERE `1` < 3
+)
+SELECT * FROM t;
+
+-- An integer-valued PIVOT cannot read the recursive table in its input either.
+WITH RECURSIVE numbers(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT * FROM (SELECT n, n AS value FROM numbers) source
+  PIVOT (MAX(value) FOR n IN (1))
+)
+SELECT * FROM numbers;
+
+-- A recursive reference in the second of multiple PIVOT aggregates is rejected.
+WITH RECURSIVE t(n) AS (
+  SELECT 1
+  UNION ALL
+  SELECT `1_a` FROM VALUES (1, 1) AS source(k, v)
+  PIVOT (max(v) AS a, max(v + (SELECT n FROM t)) AS b FOR k IN (1))
+)
+SELECT * FROM t;
+
+-- The single-aggregate PIVOT path with an aliased pivot value.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS STRING)
+  UNION ALL
+  SELECT one FROM VALUES (1, 1) AS source(k, v)
+  PIVOT (max(cast((SELECT cast(n AS INT) + 1 FROM t) AS STRING)) FOR k IN (1 AS one))
+  WHERE one < 3
+)
+SELECT * FROM t;
+
+-- A local helper retains its recursive dependency below an aggregate.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT sum(n) FROM helper
+  )
+)
+SELECT * FROM t;
+
+-- A local helper retains its recursive dependency on a forbidden join side.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT helper.n + 1
+    FROM VALUES (1) AS v(x) LEFT JOIN helper ON helper.n < 3
+  )
+)
+SELECT * FROM t LIMIT 5;
+
+-- A chain of local helpers retains the recursive dependency below an aggregate.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH h1 AS (SELECT n FROM t), h2 AS (SELECT n FROM h1)
+    SELECT sum(n) FROM h2
+  )
+)
+SELECT * FROM t;
+
+-- A local helper below an aggregate with GROUP BY.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT max(n) + 1 FROM helper GROUP BY n
+  )
+)
+SELECT * FROM t;
+
+-- A local helper on the allowed side of a left outer join.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT helper.n + 1
+    FROM helper LEFT JOIN VALUES (1) AS v(x) ON helper.n = v.x
+    WHERE helper.n < 3
+  )
+)
+SELECT * FROM t;
+
+-- A local helper on a forbidden side of right outer and full outer joins.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT helper.n + 1
+    FROM helper RIGHT JOIN VALUES (1) AS v(x) ON helper.n < 3
+  )
+)
+SELECT * FROM t LIMIT 5;
+
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT helper.n + 1
+    FROM helper FULL OUTER JOIN VALUES (1) AS v(x) ON helper.n < 3
+  )
+)
+SELECT * FROM t LIMIT 5;
+
+-- A completed inner loop is an independent input to the outer recursive step.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH RECURSIVE inner_loop(n) AS (
+      SELECT 1
+      UNION ALL
+      SELECT n + 1 FROM inner_loop WHERE n < 2
+    ), helper AS (SELECT n FROM inner_loop)
+    SELECT t.n + totals.n
+    FROM t CROSS JOIN (SELECT sum(n) AS n FROM helper) totals
+    WHERE t.n < 3
+  )
+)
+SELECT * FROM t;
+
+-- The completed inner loop read directly, without a helper, on the left side of the join.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH RECURSIVE inner_loop(n) AS (
+      SELECT 1
+      UNION ALL
+      SELECT n + 1 FROM inner_loop WHERE n < 2
+    )
+    SELECT t.n + totals.n
+    FROM (SELECT sum(n) AS n FROM inner_loop) totals CROSS JOIN t
+    WHERE t.n < 3
+  )
+)
+SELECT * FROM t;
+
+-- A recursive reference in an aggregate-list subquery is not an aggregate input.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    SELECT s FROM (
+      SELECT max(x) + (SELECT n FROM t LIMIT 1) AS s FROM VALUES (1) AS v(x)
+    ) WHERE s < 4
+  )
+)
+SELECT * FROM t;
+
+-- A helper preserves the same placement in an aggregate-list subquery.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    WITH helper AS (SELECT n FROM t)
+    SELECT s FROM (
+      SELECT max(x) + (SELECT n FROM helper LIMIT 1) AS s FROM VALUES (1) AS v(x)
+    ) WHERE s < 4
+  )
+)
+SELECT * FROM t;
+
+-- A recursive reference in an aggregate-list subquery with GROUP BY.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    SELECT s FROM (
+      SELECT max(x) + (SELECT n FROM t LIMIT 1) AS s FROM VALUES (1), (1) AS v(x) GROUP BY x
+    ) WHERE s < 4
+  )
+)
+SELECT * FROM t;
+
+-- A recursive reference in a subquery inside the aggregate function argument.
+WITH RECURSIVE t(n) AS (
+  SELECT CAST(1 AS BIGINT)
+  UNION ALL (
+    SELECT s FROM (
+      SELECT max(x + (SELECT n FROM t LIMIT 1)) AS s FROM VALUES (1) AS v(x)
+    ) WHERE s < 4
+  )
+)
+SELECT * FROM t;

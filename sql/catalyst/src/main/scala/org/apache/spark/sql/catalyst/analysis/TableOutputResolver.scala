@@ -22,52 +22,86 @@ import scala.collection.mutable
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.AnalysisException
 import org.apache.spark.sql.catalyst.SQLConfHelper
+import org.apache.spark.sql.catalyst.analysis.TableOutputResolver.DefaultValueFillMode.{FILL, NONE, RECURSE}
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.expressions.objects.AssertNotNull
+import org.apache.spark.sql.catalyst.parser.CatalystSqlParser
 import org.apache.spark.sql.catalyst.plans.logical.{LogicalPlan, Project}
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.catalyst.types.DataTypeUtils.toAttributes
-import org.apache.spark.sql.catalyst.util.CharVarcharUtils
+import org.apache.spark.sql.catalyst.util.{CharVarcharUtils, GeneratedColumn}
 import org.apache.spark.sql.catalyst.util.ResolveDefaultColumns.getDefaultValueExprOrNullLit
 import org.apache.spark.sql.catalyst.util.TypeUtils.toSQLId
 import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
 import org.apache.spark.sql.errors.QueryCompilationErrors
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.internal.SQLConf.StoreAssignmentPolicy
+import org.apache.spark.sql.internal.connector.SchemaAlignmentConfig.AnsiStoreAssignmentCastCheck
 import org.apache.spark.sql.types.{ArrayType, DataType, DecimalType, IntegralType, MapType, StructType, UserDefinedType}
 
 object TableOutputResolver extends SQLConfHelper with Logging {
 
+  /**
+   * Modes for filling in default or null values for missing columns.
+   * If FILL, fill missing top-level columns with their default values (by-name reorder path).
+   * If RECURSE, fill missing top-level columns (including trailing non-generated columns on the
+   * by-position path for INSERT with schema evolution when enabled) and recurse into nested
+   * structs, arrays, and maps to fill missing struct fields with null or defaults.
+   * If NONE, do not fill any missing columns.
+   */
+  object DefaultValueFillMode extends Enumeration {
+    val FILL, RECURSE, NONE = Value
+  }
+
   def resolveVariableOutputColumns(
       expected: Seq[VariableReference],
       query: LogicalPlan,
-      conf: SQLConf): LogicalPlan = {
+      conf: SQLConf): LogicalPlan =
+    resolveVariableOutputColumns(
+      expected = expected,
+      query = query,
+      conf = conf,
+      outputColumns = query.output,
+      newAlias = (child, name) => Alias(child, name)())
 
-    if (expected.size != query.output.size) {
+  /**
+   * Resolves variable output against explicitly supplied attributes, avoiding recursive
+   * [[LogicalPlan.output]] access.
+   *
+   * @param outputColumns The resolved output attributes of `query`, in output order.
+   * @param newAlias Factory for aliases wrapping assignment casts.
+   */
+  def resolveVariableOutputColumns(
+      expected: Seq[VariableReference],
+      query: LogicalPlan,
+      conf: SQLConf,
+      outputColumns: Seq[Attribute],
+      newAlias: (Expression, String) => Alias): LogicalPlan = {
+    if (expected.size != outputColumns.size) {
       throw new AnalysisException(
         errorClass = "ASSIGNMENT_ARITY_MISMATCH",
         messageParameters = Map(
           "numTarget" -> expected.size.toString,
-          "numExpr" -> query.output.size.toString))
+          "numExpr" -> outputColumns.size.toString))
     }
 
     val resolved: Seq[NamedExpression] = {
-      query.output.zip(expected).map { case (inputCol, expected) =>
-        if (DataTypeUtils.sameType(inputCol.dataType, expected.dataType)) {
-          inputCol
+      outputColumns.zip(expected).map { case (inputColumn, expectedVariable) =>
+        if (DataTypeUtils.sameType(inputColumn.dataType, expectedVariable.dataType)) {
+          inputColumn
         } else {
           // SET VAR always uses the ANSI store assignment policy
           val cast = Cast(
-            inputCol,
-            expected.dataType,
+            inputColumn,
+            expectedVariable.dataType,
             Option(conf.sessionLocalTimeZone),
             ansiEnabled = true)
-          Alias(cast, expected.identifier.name)()
+          newAlias(cast, expectedVariable.identifier.name)
         }
       }
     }
 
-    if (resolved == query.output) {
+    if (resolved == outputColumns) {
       query
     } else {
       Project(resolved, query)
@@ -80,43 +114,105 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       query: LogicalPlan,
       byName: Boolean,
       conf: SQLConf,
-      supportColDefaultValue: Boolean = false): LogicalPlan = {
+      defaultValueFillMode: DefaultValueFillMode.Value = NONE,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck =
+        AnsiStoreAssignmentCastCheck.DEFAULT): LogicalPlan = {
+    resolveOutputColumnsInternal(
+      tableName, expected, query, byName, conf, defaultValueFillMode,
+      ansiStoreAssignmentCastCheck, readGenerationExpression)._1
+  }
+
+  /**
+   * @param readGenerationExpr returns a deferred reader for a target column's generation expression
+   *                           if present, so presence checks do not parse or convert the expression
+   * @return a tuple of:
+   *   - the resolved write plan (same as [[resolveOutputColumns]]); and
+   *   - the names of the generated columns that were auto-filled, i.e. computed from their
+   *     generation expression because the user did not provide a value for them.
+   */
+  def resolveOutputColumnsWithGeneratedInfo(
+      tableName: String,
+      expected: Seq[Attribute],
+      query: LogicalPlan,
+      byName: Boolean,
+      conf: SQLConf,
+      defaultValueFillMode: DefaultValueFillMode.Value = NONE,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
+      readGenerationExpr: Attribute => Option[() => Expression]
+  ): (LogicalPlan, Set[String]) = {
+    resolveOutputColumnsInternal(
+      tableName, expected, query, byName, conf, defaultValueFillMode,
+      ansiStoreAssignmentCastCheck, readGenerationExpr)
+  }
+
+  private def resolveOutputColumnsInternal(
+      tableName: String,
+      expected: Seq[Attribute],
+      query: LogicalPlan,
+      byName: Boolean,
+      conf: SQLConf,
+      defaultValueFillMode: DefaultValueFillMode.Value,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
+      readGenerationExpr: Attribute => Option[() => Expression]
+  ): (LogicalPlan, Set[String]) = {
 
     if (expected.size < query.output.size) {
       throw QueryCompilationErrors.cannotWriteTooManyColumnsToTableError(
         tableName, expected.map(_.name), query.output)
     }
 
+    // In RECURSE mode, allow fewer source columns than target by filling trailing columns
+    // with defaults. In other modes, a column count mismatch in by-position resolution is
+    // an error.
+    val fillDefaultValue = defaultValueFillMode == RECURSE
     val errors = new mutable.ArrayBuffer[String]()
-    val resolved: Seq[NamedExpression] = if (byName) {
-      // If a top-level column does not have a corresponding value in the input query, fill with
-      // the column's default value. We need to pass `fillDefaultValue` as true here, if the
-      // `supportColDefaultValue` parameter is also true.
+    // The resolver also reports which generated columns it auto-filled (not provided by the user).
+    val (resolved, autoFilledGenCols) = if (byName) {
+      // By-name resolution: the defaultValueFillMode is passed through to control whether
+      // missing top-level columns are filled (FILL/RECURSE) and whether missing nested
+      // struct fields are also filled (RECURSE only).
       reorderColumnsByName(
         tableName,
         query.output,
         expected,
         conf,
         errors += _,
-        fillDefaultValue = supportColDefaultValue)
+        Nil,
+        defaultValueFillMode,
+        enforceFullOutput = true,
+        ansiStoreAssignmentCastCheck,
+        readGenerationExpr)
     } else {
-      if (expected.size > query.output.size) {
+      if (expected.size > query.output.size && !fillDefaultValue) {
         throw QueryCompilationErrors.cannotWriteNotEnoughColumnsToTableError(
           tableName, expected.map(_.name), query.output)
       }
-      resolveColumnsByPosition(tableName, query.output, expected, conf, errors += _)
+      resolveColumnsByPosition(
+        tableName, query.output, expected, conf, errors += _,
+        fillDefaultValue = fillDefaultValue,
+        ansiStoreAssignmentCastCheck = ansiStoreAssignmentCastCheck,
+        readGenerationExpr = readGenerationExpr)
     }
 
     if (errors.nonEmpty) {
       throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(
-        tableName, expected.map(_.name).map(toSQLId).mkString(", "))
+        tableName, expected.map(col => toSQLId(Seq(col.name))).mkString(", "))
     }
 
-    if (resolved == query.output) {
+    val plan = if (autoFilledGenCols.nonEmpty) {
+      // The analyzer resolves the generation expressions of the auto-filled generated columns
+      // against a projection of the stored columns, after any store assignment cast. Each stored
+      // value is computed once per row, also when a lambda function reads it.
+      val stored = Project(resolved.filterNot(col => autoFilledGenCols.contains(col.name)), query)
+      Project(resolved.map { col =>
+        if (autoFilledGenCols.contains(col.name)) col else col.toAttribute
+      }, stored)
+    } else if (resolved == query.output) {
       query
     } else {
       Project(resolved, query)
     }
+    (plan, autoFilledGenCols)
   }
 
   def resolveUpdate(
@@ -125,31 +221,41 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       col: Attribute,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Expression = {
+      colPath: Seq[String],
+      defaultValueFillMode: DefaultValueFillMode.Value,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Expression = {
 
+    val fillChildDefaultValue = defaultValueFillMode == RECURSE
     (value.dataType, col.dataType) match {
       // no need to reorder inner fields or cast if types are already compatible
       case (valueType, colType) if DataType.equalsIgnoreCompatibleNullability(valueType, colType) =>
         val canWriteExpr = canWrite(
-          tableName, valueType, colType, byName = true, conf, addError, colPath)
-        if (canWriteExpr) checkNullability(value, col, conf, colPath) else value
+          tableName, valueType, colType, byName = true, conf, addError, colPath,
+          ansiStoreAssignmentCastCheck)
+        if (canWriteExpr) {
+          val nullsHandled = checkNullability(value, col, conf, colPath)
+          applyColumnMetadata(nullsHandled, col)
+        } else {
+          value
+        }
       case (valueType: StructType, colType: StructType) =>
         val resolvedValue = resolveStructType(
-          tableName, value, valueType, col, colType,
-          byName = true, conf, addError, colPath)
+          tableName, value, valueType, col, colType, byName = true, conf, addError, colPath,
+          fillChildDefaultValue, enforceFullOutput = false, ansiStoreAssignmentCastCheck)
         resolvedValue.getOrElse(value)
       case (valueType: ArrayType, colType: ArrayType) =>
         val resolvedValue = resolveArrayType(
-          tableName, value, valueType, col, colType,
-          byName = true, conf, addError, colPath)
+          tableName, value, valueType, col, colType, byName = true, conf, addError, colPath,
+          fillChildDefaultValue, enforceFullOutput = false, ansiStoreAssignmentCastCheck)
         resolvedValue.getOrElse(value)
       case (valueType: MapType, colType: MapType) =>
         val resolvedValue = resolveMapType(
-          tableName, value, valueType, col, colType,
-          byName = true, conf, addError, colPath)
+          tableName, value, valueType, col, colType, byName = true, conf, addError, colPath,
+          fillChildDefaultValue, enforceFullOutput = false, ansiStoreAssignmentCastCheck)
         resolvedValue.getOrElse(value)
       case _ =>
-        checkUpdate(tableName, value, col, conf, addError, colPath)
+        checkUpdate(
+          tableName, value, col, conf, addError, colPath, ansiStoreAssignmentCastCheck)
     }
   }
 
@@ -159,7 +265,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       attr: Attribute,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Expression = {
+      colPath: Seq[String],
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Expression = {
 
     val attrTypeHasCharVarchar = CharVarcharUtils.hasCharVarchar(attr.dataType)
     val attrTypeWithoutCharVarchar = if (attrTypeHasCharVarchar) {
@@ -170,20 +277,120 @@ object TableOutputResolver extends SQLConfHelper with Logging {
 
     val canWriteValue = canWrite(
       tableName, value.dataType, attrTypeWithoutCharVarchar,
-      byName = true, conf, addError, colPath)
+      byName = true, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
     if (canWriteValue) {
       val nullCheckedValue = checkNullability(value, attr, conf, colPath)
       val casted = cast(nullCheckedValue, attrTypeWithoutCharVarchar, conf, colPath.quoted)
-      val exprWithStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
+      val exprWithStrLenCheck = if (!attrTypeHasCharVarchar ||
+          !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
         casted
       } else {
         CharVarcharUtils.stringLengthCheck(casted, attr.dataType)
       }
-      Alias(exprWithStrLenCheck, attr.name)(explicitMetadata = Some(attr.metadata))
+      applyColumnMetadata(exprWithStrLenCheck, attr)
     } else {
       value
     }
+  }
+
+
+  /**
+   * Add an [[Alias]] with the name and metadata from the given target table attribute.
+   *
+   * The metadata may be used by writers to get certain table properties.
+   * For example [[org.apache.spark.sql.catalyst.json.JacksonGenerator]]
+   * looks for default value metadata to control some behavior.
+   * This is not the best design, but it is the way at this time.
+   * We should change all the writers to pick up table configuration
+   * from the table directly. However, there are many third-party
+   * connectors that may rely on this behavior.
+   *
+   * We also must remove any [[CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY]]
+   * metadata from flowing out the top of the query.
+   * If we don't do this, the write operation will remain unresolved, or worse
+   * it may flip from resolved to unresolved.  We assume that the read-side
+   * handling is performed lower in the query.
+   *
+   * Moreover, we cannot propagate other source metadata, like source table
+   * default value definitions without confusing writers with reader metadata.
+   * So we need to be sure we block the source metadata from propagating.
+   *
+   * See SPARK-52772 for a discussion on rewrites that caused trouble with
+   * going from resolved to unresolved.
+   */
+  private def applyColumnMetadata(expr: Expression, column: Attribute): NamedExpression = {
+    // We have dealt with the required write-side char/varchar processing.
+    // We do not want to transfer that information to the read-side.
+    // If we do, the write operation will fail to resolve.
+    val requiredMetadata = CharVarcharUtils.cleanMetadata(column.metadata)
+
+    // Make sure that the result has the requiredMetadata and only that.
+    //
+    // If the expr is a NamedLambdaVariable, it must be from our handling of structured
+    // array or map fields; the Alias will be added on the outer structured value.
+    //
+    // Even an Attribute with the proper name and metadata is not enough to prevent
+    // source query metadata leaking to the Write after rewrites, ie:
+    //   case a: Attribute if a.name == column.name && a.metadata == requiredMetadata => a
+    //
+    // The problem is that an Attribute can be replaced by what it refers to, for example:
+    //    Project AttrRef(metadata={}, exprId=2)
+    //      Project Alias(
+    //         cast(AttrRef(metadata={source_field_default_value}, exprId=1) as same_type),
+    //         exprId=2,
+    //         explicitMetadata=None) -- metadata.isEmpty
+    // gets rewritten to:
+    //      Project Alias(
+    //         AttrRef(metadata={source_field_default_value}, exprId=1),
+    //         exprId=2,
+    //         explicitMetadata=None) -- metadata.nonEmpty !!
+    //
+    // So we always add an Alias(expr, name, explicitMetadata = Some(requiredMetadata))
+    // to prevent expr from leaking the source query metadata into the Write.
+    expr match {
+      case v: NamedLambdaVariable if v.name == column.name && v.metadata == requiredMetadata =>
+        v
+      case _ =>
+        // We cannot keep an Alias with the correct name and metadata because the
+        // metadata might be derived, and derived metadata is not stable upon rewrites.
+        // eg:
+        //   Alias(cast(attr, attr.dataType), n).metadata is empty =>
+        //   Alias(attr, n).metadata == attr.metadata.
+        val stripAlias = expr match {
+          case a: Alias => a.child
+          case _ => expr
+        }
+        Alias(stripAlias, column.name)(explicitMetadata = Some(requiredMetadata))
+    }
+  }
+
+  /**
+   * Builds the [[NamedExpression]] for a missing column filled with its default value, applying a
+   * write-side CHAR/VARCHAR length check so that non-foldable defaults (e.g. `current_user()`)
+   * that exceed the column length are caught at runtime. Uses `getRawType` so it works for both
+   * V1 and V2 tables. Shared by the by-name and by-position default-fill paths.
+   *
+   * We unwrap the default's outer alias before the length check so the check wraps the
+   * default value itself, not the alias; `applyColumnMetadata` then re-adds the required
+   * alias and metadata afterward.
+   */
+  private def applyDefaultWithLengthCheck(
+      defaultExpr: Expression,
+      expectedCol: Attribute,
+      conf: SQLConf): NamedExpression = {
+    val rawType = CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
+    val checked = if (CharVarcharUtils.hasCharVarchar(rawType) &&
+        CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
+      val value = defaultExpr match {
+        case a: Alias => a.child
+        case other => other
+      }
+      CharVarcharUtils.stringLengthCheck(value, rawType)
+    } else {
+      defaultExpr
+    }
+    applyColumnMetadata(checked, expectedCol)
   }
 
   private def canWrite(
@@ -193,12 +400,13 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       byName: Boolean,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Boolean = {
+      colPath: Seq[String],
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Boolean = {
     conf.storeAssignmentPolicy match {
       case StoreAssignmentPolicy.STRICT | StoreAssignmentPolicy.ANSI =>
         DataTypeUtils.canWrite(
           tableName, valueType, expectedType, byName, conf.resolver, colPath.quoted,
-          conf.storeAssignmentPolicy, addError)
+          conf.storeAssignmentPolicy, addError, ansiStoreAssignmentCastCheck)
       case _ =>
         true
     }
@@ -211,63 +419,83 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       conf: SQLConf,
       addError: String => Unit,
       colPath: Seq[String] = Nil,
-      fillDefaultValue: Boolean = false): Seq[NamedExpression] = {
+      defaultValueFillMode: DefaultValueFillMode.Value,
+      enforceFullOutput: Boolean = false,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
+  ): (Seq[NamedExpression], Set[String]) = {
+    // Names of generated columns that were auto-filled (not provided by the user). Only populated
+    // for top-level columns, since generated columns cannot be nested.
+    val autoFilledGenCols = mutable.Set.empty[String]
     val matchedCols = mutable.HashSet.empty[String]
     val reordered = expectedCols.flatMap { expectedCol =>
       val matched = inputCols.filter(col => conf.resolver(col.name, expectedCol.name))
       val newColPath = colPath :+ expectedCol.name
       if (matched.isEmpty) {
-        val defaultExpr = if (fillDefaultValue) {
-          getDefaultValueExprOrNullLit(expectedCol, conf.useNullsForMissingDefaultColumnValues)
-        } else {
-          None
+        // Check for generated column expression first, before falling back to defaults,
+        // since getDefaultValueExprOrNullLit may return null for nullable columns.
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
+            autoFilledGenCols += expectedCol.name
+            // The references are left unresolved here. `resolveOutputColumnsInternal` resolves them
+            // against the stored columns, so the generated value is computed from the values as
+            // they will be written. References to other generated columns are not allowed.
+            Some(applyColumnMetadata(readExpr(), expectedCol))
+          case None =>
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(expectedCols, conf, readGenerationExpr)
+            val defaultExpr = if (Set(FILL, RECURSE).contains(defaultValueFillMode)) {
+              getDefaultValueExprOrNullLit(expectedCol, useNullAsDefault)
+            } else {
+              None
+            }
+            if (defaultExpr.isDefined) {
+              Some(applyDefaultWithLengthCheck(defaultExpr.get, expectedCol, conf))
+            } else {
+              throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(
+                tableName, newColPath.quoted
+              )
+            }
         }
-        if (defaultExpr.isEmpty) {
-          throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(
-            tableName, newColPath.quoted
-          )
-        }
-        defaultExpr
       } else if (matched.length > 1) {
         throw QueryCompilationErrors.incompatibleDataToTableAmbiguousColumnNameError(
           tableName, newColPath.quoted
         )
       } else {
         matchedCols += matched.head.name
-        val expectedName = expectedCol.name
-        val matchedCol = matched.head match {
-          // Save an Alias if we can change the name directly.
-          case a: Attribute => a.withName(expectedName)
-          case a: Alias => a.withName(expectedName)
-          case other => other
-        }
+        val matchedCol = matched.head
         val actualExpectedCol = expectedCol.withDataType {
           CharVarcharUtils.getRawType(expectedCol.metadata).getOrElse(expectedCol.dataType)
         }
+        val childFillDefaultValue = defaultValueFillMode == RECURSE
         (matchedCol.dataType, actualExpectedCol.dataType) match {
           case (matchedType: StructType, expectedType: StructType) =>
             resolveStructType(
               tableName, matchedCol, matchedType, actualExpectedCol, expectedType,
-              byName = true, conf, addError, newColPath)
+              byName = true, conf, addError, newColPath, childFillDefaultValue, enforceFullOutput,
+              ansiStoreAssignmentCastCheck)
           case (matchedType: ArrayType, expectedType: ArrayType) =>
             resolveArrayType(
               tableName, matchedCol, matchedType, actualExpectedCol, expectedType,
-              byName = true, conf, addError, newColPath)
+              byName = true, conf, addError, newColPath, childFillDefaultValue, enforceFullOutput,
+              ansiStoreAssignmentCastCheck)
           case (matchedType: MapType, expectedType: MapType) =>
             resolveMapType(
               tableName, matchedCol, matchedType, actualExpectedCol, expectedType,
-              byName = true, conf, addError, newColPath)
+              byName = true, conf, addError, newColPath, childFillDefaultValue, enforceFullOutput,
+              ansiStoreAssignmentCastCheck)
           case _ =>
             checkField(
-              tableName, actualExpectedCol, matchedCol, byName = true, conf, addError, newColPath)
+              tableName, actualExpectedCol, matchedCol, byName = true, conf, addError, newColPath,
+              ansiStoreAssignmentCastCheck)
         }
       }
     }
 
-    if (reordered.length == expectedCols.length) {
+    val output = if (reordered.length == expectedCols.length) {
       if (matchedCols.size < inputCols.length) {
         val extraCols = inputCols.filterNot(col => matchedCols.contains(col.name))
-          .map(col => s"${toSQLId(col.name)}").mkString(", ")
+          .map(col => toSQLId(Seq(col.name))).mkString(", ")
         if (colPath.isEmpty) {
           throw QueryCompilationErrors.incompatibleDataToTableExtraColumnsError(tableName,
             extraCols)
@@ -278,9 +506,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       } else {
         reordered
       }
+    } else if (enforceFullOutput) {
+      val colName =
+        if (colPath.nonEmpty) colPath.quoted
+        else expectedCols.map(col => toSQLId(Seq(col.name))).mkString(", ")
+      throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(tableName, colName)
     } else {
       Nil
     }
+    (output, autoFilledGenCols.toSet)
   }
 
   private def resolveColumnsByPosition(
@@ -289,13 +523,20 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       expectedCols: Seq[Attribute],
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String] = Nil): Seq[NamedExpression] = {
+      colPath: Seq[String] = Nil,
+      fillDefaultValue: Boolean = false,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck,
+      readGenerationExpr: Attribute => Option[() => Expression] = readGenerationExpression
+  ): (Seq[NamedExpression], Set[String]) = {
+    // Names of generated columns that were auto-filled (not provided by the user). Only populated
+    // for top-level columns, since generated columns cannot be nested.
+    val autoFilledGenCols = mutable.Set.empty[String]
     val actualExpectedCols = expectedCols.map { attr =>
       attr.withDataType { CharVarcharUtils.getRawType(attr.metadata).getOrElse(attr.dataType) }
     }
     if (inputCols.size > actualExpectedCols.size) {
       val extraColsStr = inputCols.takeRight(inputCols.size - actualExpectedCols.size)
-        .map(col => toSQLId(col.name))
+        .map(col => toSQLId(Seq(col.name)))
         .mkString(", ")
       if (colPath.isEmpty) {
         throw QueryCompilationErrors.cannotWriteTooManyColumnsToTableError(tableName,
@@ -305,9 +546,10 @@ object TableOutputResolver extends SQLConfHelper with Logging {
           tableName, colPath.quoted, extraColsStr
         )
       }
-    } else if (inputCols.size < actualExpectedCols.size) {
-      val missingColsStr = actualExpectedCols.takeRight(actualExpectedCols.size - inputCols.size)
-        .map(col => toSQLId(col.name))
+    } else if (inputCols.size < actualExpectedCols.size && !fillDefaultValue) {
+      val missingCols = actualExpectedCols.drop(inputCols.size)
+      val missingColsStr = missingCols
+        .map(col => toSQLId(Seq(col.name)))
         .mkString(", ")
       if (colPath.isEmpty) {
         throw QueryCompilationErrors.cannotWriteNotEnoughColumnsToTableError(tableName,
@@ -319,25 +561,75 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       }
     }
 
-    inputCols.zip(actualExpectedCols).flatMap { case (inputCol, expectedCol) =>
+    val matched = inputCols.zip(actualExpectedCols).flatMap { case (inputCol, expectedCol) =>
       val newColPath = colPath :+ expectedCol.name
       (inputCol.dataType, expectedCol.dataType) match {
         case (inputType: StructType, expectedType: StructType) =>
           resolveStructType(
             tableName, inputCol, inputType, expectedCol, expectedType,
-            byName = false, conf, addError, newColPath)
+            byName = false, conf, addError, newColPath, fillDefaultValue, enforceFullOutput = true,
+            ansiStoreAssignmentCastCheck)
         case (inputType: ArrayType, expectedType: ArrayType) =>
           resolveArrayType(
             tableName, inputCol, inputType, expectedCol, expectedType,
-            byName = false, conf, addError, newColPath)
+            byName = false, conf, addError, newColPath, fillDefaultValue, enforceFullOutput = true,
+            ansiStoreAssignmentCastCheck)
         case (inputType: MapType, expectedType: MapType) =>
           resolveMapType(
             tableName, inputCol, inputType, expectedCol, expectedType,
-            byName = false, conf, addError, newColPath)
+            byName = false, conf, addError, newColPath, fillDefaultValue, enforceFullOutput = true,
+            ansiStoreAssignmentCastCheck)
         case _ =>
-          checkField(tableName, expectedCol, inputCol, byName = false, conf, addError, newColPath)
+          checkField(tableName, expectedCol, inputCol, byName = false, conf, addError, newColPath,
+            ansiStoreAssignmentCastCheck)
       }
     }
+
+    val trailingCols = actualExpectedCols.drop(inputCols.size)
+    if (colPath.isEmpty &&
+        trailingCols.exists(col => readGenerationExpr(col).isDefined)) {
+      throw QueryCompilationErrors.cannotWriteNotEnoughColumnsToTableError(
+        tableName, actualExpectedCols.map(_.name), inputCols.map(_.toAttribute))
+    }
+
+    val defaults = if (fillDefaultValue || trailingCols.nonEmpty) {
+      trailingCols.map { expectedCol =>
+        // Check for generated column expression first, before falling back to defaults.
+        readGenerationExpr(expectedCol) match {
+          case Some(readExpr) =>
+            autoFilledGenCols += expectedCol.name
+            // The references are resolved as in the by-name path. The stored columns have the
+            // names of the table columns, even when the query uses different names.
+            applyColumnMetadata(readExpr(), expectedCol)
+          case None =>
+            val useNullAsDefault =
+              useNullAsDefaultForMissingColumn(actualExpectedCols, conf, readGenerationExpr)
+            val defaultExpr = if (fillDefaultValue) {
+              getDefaultValueExprOrNullLit(
+                expectedCol, useNullAsDefault)
+            } else {
+              None
+            }
+            if (defaultExpr.isDefined) {
+              applyDefaultWithLengthCheck(defaultExpr.get, expectedCol, conf)
+            } else {
+              throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(
+                tableName, (colPath :+ expectedCol.name).quoted)
+            }
+        }
+      }
+    } else {
+      Nil
+    }
+
+    val result = matched ++ defaults
+    if (result.length != actualExpectedCols.size) {
+      val colName =
+        if (colPath.nonEmpty) colPath.quoted
+        else actualExpectedCols.map(col => toSQLId(Seq(col.name))).mkString(", ")
+      throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(tableName, colName)
+    }
+    (result, autoFilledGenCols.toSet)
   }
 
   private[sql] def checkNullability(
@@ -359,6 +651,7 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     input.nullable && !attr.nullable && conf.storeAssignmentPolicy != StoreAssignmentPolicy.LEGACY
   }
 
+  // scalastyle:off argcount
   private def resolveStructType(
       tableName: String,
       input: Expression,
@@ -368,16 +661,23 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       byName: Boolean,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Option[NamedExpression] = {
+      colPath: Seq[String],
+      fillDefaultValue: Boolean,
+      enforceFullOutput: Boolean,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
     val fields = inputType.zipWithIndex.map { case (f, i) =>
       Alias(GetStructField(nullCheckedInput, i, Some(f.name)), f.name)()
     }
-    val resolved = if (byName) {
-      reorderColumnsByName(tableName, fields, toAttributes(expectedType), conf, addError, colPath)
+    val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
+    // Generated columns cannot be nested, so the auto-filled set is always empty here.
+    val (resolved, _) = if (byName) {
+      reorderColumnsByName(tableName, fields, toAttributes(expectedType), conf, addError, colPath,
+        defaultValueMode, enforceFullOutput, ansiStoreAssignmentCastCheck)
     } else {
       resolveColumnsByPosition(
-        tableName, fields, toAttributes(expectedType), conf, addError, colPath)
+        tableName, fields, toAttributes(expectedType), conf, addError, colPath, fillDefaultValue,
+        ansiStoreAssignmentCastCheck)
     }
     if (resolved.length == expectedType.length) {
       val struct = CreateStruct(resolved)
@@ -386,7 +686,12 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       } else {
         struct
       }
-      Some(Alias(res, expected.name)())
+      Some(applyColumnMetadata(res, expected))
+    } else if (enforceFullOutput) {
+      val colName =
+        if (colPath.nonEmpty) colPath.quoted
+        else expectedType.fields.map(_.name).map(toSQLId).mkString(", ")
+      throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(tableName, colName)
     } else {
       None
     }
@@ -401,27 +706,37 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       byName: Boolean,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Option[NamedExpression] = {
+      colPath: Seq[String],
+      fillDefaultValue: Boolean,
+      enforceFullOutput: Boolean,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
     val param = NamedLambdaVariable("element", inputType.elementType, inputType.containsNull)
     val fakeAttr =
       AttributeReference("element", expectedType.elementType, expectedType.containsNull)()
-    val res = if (byName) {
-      reorderColumnsByName(tableName, Seq(param), Seq(fakeAttr), conf, addError, colPath)
+    // Generated columns cannot be nested, so the auto-filled set is always empty here.
+    val (res, _) = if (byName) {
+      val defaultValueMode = if (fillDefaultValue) RECURSE else NONE
+      reorderColumnsByName(tableName, Seq(param), Seq(fakeAttr), conf, addError, colPath,
+        defaultValueMode, enforceFullOutput, ansiStoreAssignmentCastCheck)
     } else {
-      resolveColumnsByPosition(tableName, Seq(param), Seq(fakeAttr), conf, addError, colPath)
+      resolveColumnsByPosition(
+        tableName, Seq(param), Seq(fakeAttr), conf, addError, colPath, fillDefaultValue,
+        ansiStoreAssignmentCastCheck)
     }
     if (res.length == 1) {
-      if (res.head == param) {
-        // If the element type is the same, we can reuse the input array directly.
-        Some(
-          Alias(nullCheckedInput, expected.name)(
-            nonInheritableMetadataKeys =
-              Seq(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)))
-      } else {
-        val func = LambdaFunction(res.head, Seq(param))
-        Some(Alias(ArrayTransform(nullCheckedInput, func), expected.name)())
-      }
+      val castedArray =
+        if (res.head == param) {
+          // If the element type is the same, we can reuse the input array directly.
+          nullCheckedInput
+        } else {
+          val func = LambdaFunction(res.head, Seq(param))
+          ArrayTransform(nullCheckedInput, func)
+        }
+      Some(applyColumnMetadata(castedArray, expected))
+    } else if (enforceFullOutput) {
+      val colName = if (colPath.nonEmpty) colPath.quoted else toSQLId(expected.name)
+      throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(tableName, colName)
     } else {
       None
     }
@@ -436,54 +751,82 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       byName: Boolean,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Option[NamedExpression] = {
+      colPath: Seq[String],
+      fillDefaultValue: Boolean,
+      enforceFullOutput: Boolean,
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
     val nullCheckedInput = checkNullability(input, expected, conf, colPath)
 
     val keyParam = NamedLambdaVariable("key", inputType.keyType, nullable = false)
     val fakeKeyAttr = AttributeReference("key", expectedType.keyType, nullable = false)()
-    val resKey = if (byName) {
-      reorderColumnsByName(tableName, Seq(keyParam), Seq(fakeKeyAttr), conf, addError, colPath)
+    val defaultValueFillMode = if (fillDefaultValue) RECURSE else NONE
+    // Generated columns cannot be nested, so the auto-filled set is always empty here.
+    val (resKey, _) = if (byName) {
+      reorderColumnsByName(tableName, Seq(keyParam), Seq(fakeKeyAttr), conf, addError, colPath,
+        defaultValueFillMode, enforceFullOutput, ansiStoreAssignmentCastCheck)
     } else {
-      resolveColumnsByPosition(tableName, Seq(keyParam), Seq(fakeKeyAttr), conf, addError, colPath)
+      resolveColumnsByPosition(
+        tableName, Seq(keyParam), Seq(fakeKeyAttr), conf, addError, colPath, fillDefaultValue,
+        ansiStoreAssignmentCastCheck)
     }
 
     val valueParam =
       NamedLambdaVariable("value", inputType.valueType, inputType.valueContainsNull)
     val fakeValueAttr =
       AttributeReference("value", expectedType.valueType, expectedType.valueContainsNull)()
-    val resValue = if (byName) {
-      reorderColumnsByName(tableName, Seq(valueParam), Seq(fakeValueAttr), conf, addError, colPath)
+    // Generated columns cannot be nested, so the auto-filled set is always empty here.
+    val (resValue, _) = if (byName) {
+      reorderColumnsByName(tableName, Seq(valueParam), Seq(fakeValueAttr), conf, addError, colPath,
+        defaultValueFillMode, enforceFullOutput, ansiStoreAssignmentCastCheck)
     } else {
       resolveColumnsByPosition(
-        tableName, Seq(valueParam), Seq(fakeValueAttr), conf, addError, colPath)
+        tableName, Seq(valueParam), Seq(fakeValueAttr), conf, addError, colPath, fillDefaultValue,
+        ansiStoreAssignmentCastCheck)
     }
 
     if (resKey.length == 1 && resValue.length == 1) {
       // If the key and value expressions have not changed, we just check original map field.
       // Otherwise, we construct a new map by adding transformations to the keys and values.
-      if (resKey.head == keyParam && resValue.head == valueParam) {
-        Some(
-          Alias(nullCheckedInput, expected.name)(
-            nonInheritableMetadataKeys =
-              Seq(CharVarcharUtils.CHAR_VARCHAR_TYPE_STRING_METADATA_KEY)))
-      } else {
-        val newKeys = if (resKey.head != keyParam) {
-          val keyFunc = LambdaFunction(resKey.head, Seq(keyParam))
-          ArrayTransform(MapKeys(nullCheckedInput), keyFunc)
+      val casted =
+        if (resKey.head == keyParam && resValue.head == valueParam) {
+          nullCheckedInput
         } else {
-          MapKeys(nullCheckedInput)
+          val newKeys = if (resKey.head != keyParam) {
+            val keyFunc = LambdaFunction(resKey.head, Seq(keyParam))
+            ArrayTransform(MapKeys(nullCheckedInput), keyFunc)
+          } else {
+            MapKeys(nullCheckedInput)
+          }
+          val newValues = if (resValue.head != valueParam) {
+            val valueFunc = LambdaFunction(resValue.head, Seq(valueParam))
+            ArrayTransform(MapValues(nullCheckedInput), valueFunc)
+          } else {
+            MapValues(nullCheckedInput)
+          }
+          MapFromArrays(newKeys, newValues)
         }
-        val newValues = if (resValue.head != valueParam) {
-          val valueFunc = LambdaFunction(resValue.head, Seq(valueParam))
-          ArrayTransform(MapValues(nullCheckedInput), valueFunc)
-        } else {
-          MapValues(nullCheckedInput)
-        }
-        Some(Alias(MapFromArrays(newKeys, newValues), expected.name)())
-      }
+      Some(applyColumnMetadata(casted, expected))
+    } else if (enforceFullOutput) {
+      val colName = if (colPath.nonEmpty) colPath.quoted else toSQLId(expected.name)
+      throw QueryCompilationErrors.incompatibleDataToTableCannotFindDataError(tableName, colName)
     } else {
       None
     }
+  }
+  // scalastyle:on argcount
+
+  private def useNullAsDefaultForMissingColumn(
+      expectedCols: Seq[Attribute],
+      conf: SQLConf,
+      readGenerationExpr: Attribute => Option[() => Expression]): Boolean = {
+    conf.useNullsForMissingDefaultColumnValues &&
+      (conf.generatedColumnAllowNullableIngest ||
+        !expectedCols.exists(c => readGenerationExpr(c).isDefined))
+  }
+
+  private def readGenerationExpression(attr: Attribute): Option[() => Expression] = {
+    GeneratedColumn.getGenerationExpression(attr.metadata)
+      .map(sql => () => CatalystSqlParser.parseExpression(sql))
   }
 
   // For table insertions, capture the overflow errors and show proper message.
@@ -525,12 +868,6 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       !Cast.canUpCast(cast.child.dataType, cast.dataType)
   }
 
-  private def isCompatible(tableAttr: Attribute, queryExpr: NamedExpression): Boolean = {
-    DataTypeUtils.sameType(tableAttr.dataType, queryExpr.dataType) &&
-      tableAttr.name == queryExpr.name &&
-      tableAttr.metadata == queryExpr.metadata
-  }
-
   private def checkField(
       tableName: String,
       tableAttr: Attribute,
@@ -538,7 +875,8 @@ object TableOutputResolver extends SQLConfHelper with Logging {
       byName: Boolean,
       conf: SQLConf,
       addError: String => Unit,
-      colPath: Seq[String]): Option[NamedExpression] = {
+      colPath: Seq[String],
+      ansiStoreAssignmentCastCheck: AnsiStoreAssignmentCastCheck): Option[NamedExpression] = {
 
     val attrTypeHasCharVarchar = CharVarcharUtils.hasCharVarchar(tableAttr.dataType)
     val attrTypeWithoutCharVarchar = if (attrTypeHasCharVarchar) {
@@ -546,33 +884,33 @@ object TableOutputResolver extends SQLConfHelper with Logging {
     } else {
       tableAttr.dataType
     }
-    lazy val outputField = if (isCompatible(tableAttr, queryExpr)) {
-      if (requiresNullChecks(queryExpr, tableAttr, conf)) {
-        val assert = AssertNotNull(queryExpr, colPath)
-        Some(Alias(assert, tableAttr.name)(explicitMetadata = Some(tableAttr.metadata)))
-      } else {
-        Some(queryExpr)
-      }
-    } else {
-      val nullCheckedQueryExpr = checkNullability(queryExpr, tableAttr, conf, colPath)
-      val udtUnwrapped = unwrapUDT(nullCheckedQueryExpr)
-      val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
-      val exprWithStrLenCheck = if (conf.charVarcharAsString || !attrTypeHasCharVarchar) {
-        casted
-      } else {
-        CharVarcharUtils.stringLengthCheck(casted, tableAttr.dataType)
-      }
-      // Renaming is needed for handling the following cases like
-      // 1) Column names/types do not match, e.g., INSERT INTO TABLE tab1 SELECT 1, 2
-      // 2) Target tables have column metadata
-      Some(Alias(exprWithStrLenCheck, tableAttr.name)(explicitMetadata = Some(tableAttr.metadata)))
-    }
 
     val canWriteExpr = canWrite(
       tableName, queryExpr.dataType, attrTypeWithoutCharVarchar,
-      byName, conf, addError, colPath)
+      byName, conf, addError, colPath, ansiStoreAssignmentCastCheck)
 
-    if (canWriteExpr) outputField else None
+    if (canWriteExpr) {
+      val prepared =
+        if (DataTypeUtils.sameType(tableAttr.dataType, queryExpr.dataType)) {
+          // If the types are an exact match, we can leave UDTs alone,
+          // we obviously do not need a cast, and the constraints of the target
+          // table char/varchar types must be met.
+          queryExpr
+        } else {
+          val udtUnwrapped = unwrapUDT(queryExpr)
+          val casted = cast(udtUnwrapped, attrTypeWithoutCharVarchar, conf, colPath.quoted)
+          if (!attrTypeHasCharVarchar ||
+              !CharVarcharUtils.shouldApplyWriteSideLengthCheck(conf)) {
+            casted
+          } else {
+            CharVarcharUtils.stringLengthCheck(casted, tableAttr.dataType)
+          }
+        }
+      val nullChecked = checkNullability(prepared, tableAttr, conf, colPath)
+      Some(applyColumnMetadata(nullChecked, tableAttr))
+    } else {
+      None
+    }
   }
 
   private def unwrapUDT(expr: Expression): Expression = expr.dataType match {
@@ -621,10 +959,15 @@ object TableOutputResolver extends SQLConfHelper with Logging {
         checkCastOverflowInTableInsert(cast, colName)
 
       case StoreAssignmentPolicy.LEGACY =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        val cast =
+          Cast(expr, expectedType, Option(conf.sessionLocalTimeZone), ansiEnabled = false)
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
 
       case _ =>
-        Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        val cast = Cast(expr, expectedType, Option(conf.sessionLocalTimeZone))
+        cast.setTagValue(Cast.BY_TABLE_INSERTION, ())
+        cast
     }
   }
 }

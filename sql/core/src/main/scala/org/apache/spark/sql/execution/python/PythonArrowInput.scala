@@ -17,15 +17,20 @@
 package org.apache.spark.sql.execution.python
 
 import java.io.DataOutputStream
+import java.nio.channels.Channels
 
-import org.apache.arrow.vector.VectorSchemaRoot
+import org.apache.arrow.memory.BufferAllocator
+import org.apache.arrow.vector.{VectorSchemaRoot, VectorUnloader}
+import org.apache.arrow.vector.compression.CompressionCodec
 import org.apache.arrow.vector.ipc.ArrowStreamWriter
+import org.apache.arrow.vector.ipc.WriteChannel
+import org.apache.arrow.vector.ipc.message.MessageSerializer
 
-import org.apache.spark.{SparkEnv, TaskContext}
-import org.apache.spark.api.python.{BasePythonRunner, PythonRDD, PythonWorker}
+import org.apache.spark.{SparkEnv, TaskContext, TaskKilledException}
+import org.apache.spark.api.python.{BasePythonRunner, PythonWorker}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.execution.arrow
-import org.apache.spark.sql.execution.arrow.ArrowWriter
+import org.apache.spark.sql.execution.arrow.{ArrowCompressionUtils, ArrowWriter, ArrowWriterWrapper}
 import org.apache.spark.sql.execution.metric.SQLMetric
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
@@ -37,15 +42,11 @@ import org.apache.spark.util.Utils
  * JVM (an iterator of internal rows + additional data if required) to Python (Arrow).
  */
 private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
-  protected val workerConf: Map[String, String]
+  protected def schema: StructType
 
-  protected val schema: StructType
+  protected def timeZoneId: String
 
-  protected val timeZoneId: String
-
-  protected val errorOnDuplicatedFieldNames: Boolean
-
-  protected val largeVarTypes: Boolean
+  protected def largeVarTypes: Boolean
 
   protected def pythonMetrics: Map[String, SQLMetric]
 
@@ -57,20 +58,27 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
 
   protected def writeUDF(dataOut: DataOutputStream): Unit
 
-  protected def handleMetadataBeforeExec(stream: DataOutputStream): Unit = {
-    // Write config for the worker as a number of key -> value pairs of strings
-    stream.writeInt(workerConf.size)
-    for ((k, v) <- workerConf) {
-      PythonRDD.writeUTF(k, stream)
-      PythonRDD.writeUTF(v, stream)
-    }
-  }
-  private val arrowSchema = ArrowUtils.toArrowSchema(
-    schema, timeZoneId, errorOnDuplicatedFieldNames, largeVarTypes)
-  private val allocator =
+  protected lazy val allocator: BufferAllocator =
     ArrowUtils.rootAllocator.newChildAllocator(s"stdout writer for $pythonExec", 0, Long.MaxValue)
-  protected val root = VectorSchemaRoot.create(arrowSchema, allocator)
+
+  protected lazy val root: VectorSchemaRoot = {
+    ArrowUtils.failDuplicatedFieldNames(schema)
+    val arrowSchema = ArrowUtils.toArrowSchema(schema, timeZoneId, largeVarTypes)
+    VectorSchemaRoot.create(arrowSchema, allocator)
+  }
+
+  // Create compression codec based on config
+  protected def codec: CompressionCodec = ArrowCompressionUtils.createCompressionCodec(
+    SQLConf.get.arrowCompressionCodec, SQLConf.get.arrowZstdCompressionLevel)
+
   protected var writer: ArrowStreamWriter = _
+
+  // Input has one writer, but task completion can run on another thread.
+  private val arrowInputLock = new Object
+  private var inputWriteInProgress = false
+
+  // Whether `root` and `allocator` have been closed.
+  private var rootAndAllocatorClosed = false
 
   protected def close(): Unit = {
     Utils.tryWithSafeFinally {
@@ -79,6 +87,20 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
       // in the try block.
       writer.end()
     } {
+      closeRootAndAllocator()
+    }
+  }
+
+  /**
+   * Closes `root` and `allocator` if `writer` has been created, which creates them, and they are
+   * not closed yet. Besides `close()` at the end of the input, a task completion listener calls
+   * this when no input write is in progress. Otherwise, `writeNextInputToStream` calls it in its
+   * `finally` block as the active write exits. Both cover a task that completes before the input
+   * is exhausted, e.g. when it fails, is killed, or stops reading the output early.
+   */
+  private def closeRootAndAllocator(): Unit = arrowInputLock.synchronized {
+    if (writer != null && !rootAndAllocatorClosed) {
+      rootAndAllocatorClosed = true
       root.close()
       allocator.close()
     }
@@ -90,22 +112,45 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
       inputIterator: Iterator[IN],
       partitionIndex: Int,
       context: TaskContext): Writer = {
+    // A caller such as PipedRDD can consume input on a helper thread that outlives the task.
+    // Let an active write clean up when it exits, without waiting here for upstream I/O.
+    // Do not end the writer: its output stream may already be closed.
+    context.addTaskCompletionListener[Unit] { _ =>
+      arrowInputLock.synchronized {
+        if (!inputWriteInProgress) {
+          closeRootAndAllocator()
+        }
+      }
+    }
     new Writer(env, worker, inputIterator, partitionIndex, context) {
 
       protected override def writeCommand(dataOut: DataOutputStream): Unit = {
-        handleMetadataBeforeExec(dataOut)
         writeUDF(dataOut)
       }
 
       override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
-
-        if (writer == null) {
-          writer = new ArrowStreamWriter(root, null, dataOut)
-          writer.start()
+        arrowInputLock.synchronized {
+          if (context.isCompleted()) {
+            throw new TaskKilledException("Task completed before writing Python Arrow input")
+          }
+          inputWriteInProgress = true
         }
+        Utils.tryWithSafeFinally {
+          if (writer == null) {
+            writer = new ArrowStreamWriter(root, null, dataOut)
+            writer.start()
+          }
 
-        assert(writer != null)
-        writeNextBatchToArrowStream(root, writer, dataOut, inputIterator)
+          assert(writer != null)
+          writeNextBatchToArrowStream(root, writer, dataOut, inputIterator)
+        } {
+          arrowInputLock.synchronized {
+            inputWriteInProgress = false
+            if (context.isCompleted()) {
+              closeRootAndAllocator()
+            }
+          }
+        }
       }
     }
   }
@@ -113,7 +158,15 @@ private[python] trait PythonArrowInput[IN] { self: BasePythonRunner[IN, _] =>
 
 private[python] trait BasicPythonArrowInput extends PythonArrowInput[Iterator[InternalRow]] {
   self: BasePythonRunner[Iterator[InternalRow], _] =>
-  protected val arrowWriter: arrow.ArrowWriter = ArrowWriter.create(root)
+  protected lazy val arrowWriter: arrow.ArrowWriter = ArrowWriter.create(root)
+  protected lazy val unloader = ArrowCompressionUtils.createVectorUnloader(root, codec)
+
+  protected val maxRecordsPerBatch: Int = {
+    val v = SQLConf.get.arrowMaxRecordsPerBatch
+    if (v > 0) v else Int.MaxValue
+  }
+
+  protected val maxBytesPerBatch: Long = SQLConf.get.arrowMaxBytesPerBatch
 
   protected def writeNextBatchToArrowStream(
       root: VectorSchemaRoot,
@@ -130,7 +183,14 @@ private[python] trait BasicPythonArrowInput extends PythonArrowInput[Iterator[In
       }
 
       arrowWriter.finish()
-      writer.writeBatch()
+      // Use unloader to get compressed batch and write it manually
+      val batch = unloader.getRecordBatch()
+      try {
+        val writeChannel = new WriteChannel(Channels.newChannel(dataOut))
+        MessageSerializer.serialize(writeChannel, batch)
+      } finally {
+        batch.close()
+      }
       arrowWriter.reset()
       val deltaData = dataOut.size() - startData
       pythonMetrics("pythonDataSent") += deltaData
@@ -145,13 +205,6 @@ private[python] trait BasicPythonArrowInput extends PythonArrowInput[Iterator[In
 
 private[python] trait BatchedPythonArrowInput extends BasicPythonArrowInput {
   self: BasePythonRunner[Iterator[InternalRow], _] =>
-  private val arrowMaxRecordsPerBatch = {
-    val v = SQLConf.get.arrowMaxRecordsPerBatch
-    if (v > 0) v else Int.MaxValue
-  }
-
-  private val maxBytesPerBatch = SQLConf.get.arrowMaxBytesPerBatch
-
   // Marker inside the input iterator to indicate the start of the next batch.
   private var nextBatchStart: Iterator[InternalRow] = Iterator.empty
 
@@ -168,29 +221,134 @@ private[python] trait BatchedPythonArrowInput extends BasicPythonArrowInput {
     if (nextBatchStart.hasNext) {
       val startData = dataOut.size()
 
-      var numRowsInBatch: Int = 0
+      val numRowsInBatch = BatchedPythonArrowInput.writeSizedBatch(
+        arrowWriter, writer, nextBatchStart, maxBytesPerBatch, maxRecordsPerBatch, unloader,
+        dataOut)
+      assert(0 < numRowsInBatch && numRowsInBatch <= maxRecordsPerBatch, numRowsInBatch)
 
-      def underBatchSizeLimit: Boolean =
-        (maxBytesPerBatch == Int.MaxValue) || (arrowWriter.sizeInBytes() < maxBytesPerBatch)
-
-      while (nextBatchStart.hasNext && numRowsInBatch < arrowMaxRecordsPerBatch &&
-        underBatchSizeLimit) {
-        arrowWriter.write(nextBatchStart.next())
-        numRowsInBatch += 1
-      }
-
-      assert(numRowsInBatch > 0)
-      assert(numRowsInBatch <= arrowMaxRecordsPerBatch)
-      arrowWriter.finish()
-      writer.writeBatch()
-
-      arrowWriter.reset()
       val deltaData = dataOut.size() - startData
       pythonMetrics("pythonDataSent") += deltaData
       true
     } else {
       super[BasicPythonArrowInput].close()
       false
+    }
+  }
+}
+
+private[python] object BatchedPythonArrowInput {
+  /**
+   * Split a group into smaller Arrow batches within
+   * a separate and complete Arrow streaming format in order
+   * to work around Arrow 2G limit, see ARROW-4890.
+   *
+   * The return value is the number of rows in the batch.
+   * Each split Arrow batch also does not have mixed grouped. For example:
+   *
+   *        +------------------------+      +------------------------+      +--------------------
+   *        |Group (by k1) v1, v2, v3|      |Group (by k2) v1, v2, v3|      |                 ...
+   *        +------------------------+      +------------------------+      +--------------------
+   *
+   * +------+-----------------+------+------+-----------------+------+------+--------------------
+   * |Schema|            Batch| Batch|Schema|            Batch| Batch|Schema|           Batch ...
+   * +------+-----------------+------+------+-----------------+------+------+--------------------
+   * |    Arrow Streaming Format     |    Arrow Streaming Format     |    Arrow Streaming Form...
+   *
+   * Here, each (Arrow) batch does not span multiple groups.
+   * These (Arrow) batches within each complete Arrow IPC Format are
+   * reconstructed into the group back as pandas instances later on the Python worker side.
+   */
+  def writeSizedBatch(
+      arrowWriter: ArrowWriter,
+      writer: ArrowStreamWriter,
+      rowIter: Iterator[InternalRow],
+      maxBytesPerBatch: Long,
+      maxRecordsPerBatch: Int,
+      unloader: VectorUnloader,
+      dataOut: DataOutputStream): Int = {
+    var numRowsInBatch: Int = 0
+
+    def underBatchSizeLimit: Boolean =
+      (maxBytesPerBatch == Int.MaxValue) || (arrowWriter.sizeInBytes() < maxBytesPerBatch)
+
+    while (rowIter.hasNext && numRowsInBatch < maxRecordsPerBatch &&
+      underBatchSizeLimit) {
+      arrowWriter.write(rowIter.next())
+      numRowsInBatch += 1
+    }
+    arrowWriter.finish()
+    // Use unloader to get compressed batch and write it manually
+    val batch = unloader.getRecordBatch()
+    try {
+      val writeChannel = new WriteChannel(Channels.newChannel(dataOut))
+      MessageSerializer.serialize(writeChannel, batch)
+    } finally {
+      batch.close()
+    }
+    arrowWriter.reset()
+    numRowsInBatch
+  }
+}
+
+/**
+ * Enables an optimization that splits each group into the sized batches.
+ */
+private[python] trait GroupedPythonArrowInput { self: RowInputArrowPythonRunner =>
+
+  protected override def newWriter(
+      env: SparkEnv,
+      worker: PythonWorker,
+      inputIterator: Iterator[Iterator[InternalRow]],
+      partitionIndex: Int,
+      context: TaskContext): Writer = {
+    new Writer(env, worker, inputIterator, partitionIndex, context) {
+      protected override def writeCommand(dataOut: DataOutputStream): Unit = {
+        writeUDF(dataOut)
+      }
+
+      private val arrowInput = new ArrowWriterWrapper.InputWriter(context)
+      var writer: ArrowWriterWrapper = null
+      // Marker inside the input iterator to indicate the start of the next batch.
+      private var nextBatchStart: Iterator[InternalRow] = Iterator.empty
+
+      override def writeNextInputToStream(dataOut: DataOutputStream): Boolean = {
+        arrowInput.withInputWrite {
+          writeNextBatch(dataOut)
+        }
+      }
+
+      private def writeNextBatch(dataOut: DataOutputStream): Boolean = {
+        if (!nextBatchStart.hasNext) {
+          if (inputIterator.hasNext) {
+            dataOut.writeInt(1) // Notify that there is a group to read.
+            assert(writer == null || writer.isClosed)
+            writer = arrowInput.createAndStartArrowWriter(
+              schema, timeZoneId, pythonExec,
+              largeVarTypes, dataOut)
+            // Set the unloader with compression after creating the writer
+            writer.unloader = ArrowCompressionUtils.createVectorUnloader(writer.root, self.codec)
+            nextBatchStart = inputIterator.next()
+          }
+        }
+        if (nextBatchStart.hasNext) {
+          val startData = dataOut.size()
+          val numRowsInBatch: Int = BatchedPythonArrowInput.writeSizedBatch(writer.arrowWriter,
+            writer.streamWriter, nextBatchStart, maxBytesPerBatch, maxRecordsPerBatch,
+            writer.unloader, dataOut)
+          if (!nextBatchStart.hasNext) {
+            writer.streamWriter.end()
+            // The input writer retains the wrapper for task cleanup if end() fails.
+            writer.close()
+          }
+          assert(0 < numRowsInBatch && numRowsInBatch <= maxRecordsPerBatch, numRowsInBatch)
+          val deltaData = dataOut.size() - startData
+          pythonMetrics("pythonDataSent") += deltaData
+          true
+        } else {
+          dataOut.writeInt(0) // End of data is marked by sending 0.
+          false
+        }
+      }
     }
   }
 }

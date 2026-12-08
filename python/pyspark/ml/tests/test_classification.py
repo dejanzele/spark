@@ -16,17 +16,23 @@
 #
 
 import tempfile
-import unittest
 from shutil import rmtree
 
 import numpy as np
 
 from pyspark.errors import PySparkException
-from pyspark.ml.linalg import Vectors, Matrices
-from pyspark.sql import DataFrame, Row
 from pyspark.ml.classification import (
-    NaiveBayes,
-    NaiveBayesModel,
+    BinaryLogisticRegressionSummary,
+    BinaryRandomForestClassificationSummary,
+    BinaryRandomForestClassificationTrainingSummary,
+    DecisionTreeClassificationModel,
+    DecisionTreeClassifier,
+    FMClassificationModel,
+    FMClassificationSummary,
+    FMClassificationTrainingSummary,
+    FMClassifier,
+    GBTClassificationModel,
+    GBTClassifier,
     LinearSVC,
     LinearSVCModel,
     LinearSVCSummary,
@@ -34,31 +40,47 @@ from pyspark.ml.classification import (
     LogisticRegression,
     LogisticRegressionModel,
     LogisticRegressionSummary,
-    BinaryLogisticRegressionSummary,
-    FMClassifier,
-    FMClassificationModel,
-    FMClassificationSummary,
-    FMClassificationTrainingSummary,
-    DecisionTreeClassifier,
-    DecisionTreeClassificationModel,
-    RandomForestClassifier,
-    RandomForestClassificationModel,
-    RandomForestClassificationSummary,
-    RandomForestClassificationTrainingSummary,
-    BinaryRandomForestClassificationSummary,
-    BinaryRandomForestClassificationTrainingSummary,
-    GBTClassifier,
-    GBTClassificationModel,
-    MultilayerPerceptronClassifier,
     MultilayerPerceptronClassificationModel,
     MultilayerPerceptronClassificationSummary,
     MultilayerPerceptronClassificationTrainingSummary,
+    MultilayerPerceptronClassifier,
+    NaiveBayes,
+    NaiveBayesModel,
+    RandomForestClassificationModel,
+    RandomForestClassificationSummary,
+    RandomForestClassificationTrainingSummary,
+    RandomForestClassifier,
 )
+from pyspark.ml.linalg import Matrices, Vectors
 from pyspark.ml.regression import DecisionTreeRegressionModel
+from pyspark.sql import DataFrame, Row
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 
 
 class ClassificationTestsMixin:
+    def test_intermediate_storage_level(self):
+        dataset = self.spark.createDataFrame(
+            [(0.0, Vectors.dense(0.0, 1.0)), (1.0, Vectors.dense(1.0, 0.0))],
+            ["label", "features"],
+        )
+        classifiers = [
+            LogisticRegression(maxIter=2, intermediateStorageLevel="DISK_ONLY"),
+            LinearSVC(maxIter=2, intermediateStorageLevel="DISK_ONLY"),
+            FMClassifier(maxIter=2, seed=42, intermediateStorageLevel="DISK_ONLY"),
+        ]
+        for classifier in classifiers:
+            with self.subTest(classifier=type(classifier).__name__):
+                self.assertEqual(
+                    type(classifier)().getIntermediateStorageLevel(), "MEMORY_AND_DISK"
+                )
+                self.assertEqual(classifier.getIntermediateStorageLevel(), "DISK_ONLY")
+                classifier.setParams(intermediateStorageLevel="MEMORY_ONLY")
+                self.assertEqual(classifier.getIntermediateStorageLevel(), "MEMORY_ONLY")
+                classifier.setIntermediateStorageLevel("DISK_ONLY")
+                self.assertEqual(classifier.getIntermediateStorageLevel(), "DISK_ONLY")
+                model = classifier.fit(dataset)
+                self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
+
     def test_naive_bayes(self):
         spark = self.spark
         df = spark.createDataFrame(
@@ -241,37 +263,42 @@ class ClassificationTestsMixin:
         model = lr.fit(df)
         self.assertEqual(lr.uid, model.uid)
         self.assertTrue(model.hasSummary)
-        s = model.summary
-        # test that api is callable and returns expected types
-        self.assertTrue(isinstance(s.predictions, DataFrame))
-        self.assertEqual(s.probabilityCol, "probability")
-        self.assertEqual(s.labelCol, "label")
-        self.assertEqual(s.featuresCol, "features")
-        self.assertEqual(s.predictionCol, "prediction")
-        objHist = s.objectiveHistory
-        self.assertTrue(isinstance(objHist, list) and isinstance(objHist[0], float))
-        self.assertGreater(s.totalIterations, 0)
-        self.assertTrue(isinstance(s.labels, list))
-        self.assertTrue(isinstance(s.truePositiveRateByLabel, list))
-        self.assertTrue(isinstance(s.falsePositiveRateByLabel, list))
-        self.assertTrue(isinstance(s.precisionByLabel, list))
-        self.assertTrue(isinstance(s.recallByLabel, list))
-        self.assertTrue(isinstance(s.fMeasureByLabel(), list))
-        self.assertTrue(isinstance(s.fMeasureByLabel(1.0), list))
-        self.assertTrue(isinstance(s.roc, DataFrame))
-        self.assertAlmostEqual(s.areaUnderROC, 1.0, 2)
-        self.assertTrue(isinstance(s.pr, DataFrame))
-        self.assertTrue(isinstance(s.fMeasureByThreshold, DataFrame))
-        self.assertTrue(isinstance(s.precisionByThreshold, DataFrame))
-        self.assertTrue(isinstance(s.recallByThreshold, DataFrame))
-        self.assertAlmostEqual(s.accuracy, 1.0, 2)
-        self.assertAlmostEqual(s.weightedTruePositiveRate, 1.0, 2)
-        self.assertAlmostEqual(s.weightedFalsePositiveRate, 0.0, 2)
-        self.assertAlmostEqual(s.weightedRecall, 1.0, 2)
-        self.assertAlmostEqual(s.weightedPrecision, 1.0, 2)
-        self.assertAlmostEqual(s.weightedFMeasure(), 1.0, 2)
-        self.assertAlmostEqual(s.weightedFMeasure(1.0), 1.0, 2)
 
+        def check_summary():
+            s = model.summary
+            # test that api is callable and returns expected types
+            self.assertTrue(isinstance(s.predictions, DataFrame))
+            self.assertEqual(s.probabilityCol, "probability")
+            self.assertEqual(s.labelCol, "label")
+            self.assertEqual(s.featuresCol, "features")
+            self.assertEqual(s.predictionCol, "prediction")
+            objHist = s.objectiveHistory
+            self.assertTrue(isinstance(objHist, list) and isinstance(objHist[0], float))
+            self.assertGreater(s.totalIterations, 0)
+            self.assertTrue(isinstance(s.labels, list))
+            self.assertTrue(isinstance(s.truePositiveRateByLabel, list))
+            self.assertTrue(isinstance(s.falsePositiveRateByLabel, list))
+            self.assertTrue(isinstance(s.precisionByLabel, list))
+            self.assertTrue(isinstance(s.recallByLabel, list))
+            self.assertTrue(isinstance(s.fMeasureByLabel(), list))
+            self.assertTrue(isinstance(s.fMeasureByLabel(1.0), list))
+            self.assertTrue(isinstance(s.roc, DataFrame))
+            self.assertAlmostEqual(s.areaUnderROC, 1.0, 2)
+            self.assertTrue(isinstance(s.pr, DataFrame))
+            self.assertTrue(isinstance(s.fMeasureByThreshold, DataFrame))
+            self.assertTrue(isinstance(s.precisionByThreshold, DataFrame))
+            self.assertTrue(isinstance(s.recallByThreshold, DataFrame))
+            self.assertAlmostEqual(s.accuracy, 1.0, 2)
+            self.assertAlmostEqual(s.weightedTruePositiveRate, 1.0, 2)
+            self.assertAlmostEqual(s.weightedFalsePositiveRate, 0.0, 2)
+            self.assertAlmostEqual(s.weightedRecall, 1.0, 2)
+            self.assertAlmostEqual(s.weightedPrecision, 1.0, 2)
+            self.assertAlmostEqual(s.weightedFMeasure(), 1.0, 2)
+            self.assertAlmostEqual(s.weightedFMeasure(1.0), 1.0, 2)
+
+        check_summary()
+
+        s = model.summary
         # test evaluation (with training dataset) produces a summary with same values
         # one check is enough to verify a summary is returned, Scala version runs full test
         sameSummary = model.evaluate(df)
@@ -292,31 +319,36 @@ class ClassificationTestsMixin:
         lr = LogisticRegression(maxIter=5, regParam=0.01, weightCol="weight", fitIntercept=False)
         model = lr.fit(df)
         self.assertTrue(model.hasSummary)
-        s = model.summary
-        # test that api is callable and returns expected types
-        self.assertTrue(isinstance(s.predictions, DataFrame))
-        self.assertEqual(s.probabilityCol, "probability")
-        self.assertEqual(s.labelCol, "label")
-        self.assertEqual(s.featuresCol, "features")
-        self.assertEqual(s.predictionCol, "prediction")
-        objHist = s.objectiveHistory
-        self.assertTrue(isinstance(objHist, list) and isinstance(objHist[0], float))
-        self.assertGreater(s.totalIterations, 0)
-        self.assertTrue(isinstance(s.labels, list))
-        self.assertTrue(isinstance(s.truePositiveRateByLabel, list))
-        self.assertTrue(isinstance(s.falsePositiveRateByLabel, list))
-        self.assertTrue(isinstance(s.precisionByLabel, list))
-        self.assertTrue(isinstance(s.recallByLabel, list))
-        self.assertTrue(isinstance(s.fMeasureByLabel(), list))
-        self.assertTrue(isinstance(s.fMeasureByLabel(1.0), list))
-        self.assertAlmostEqual(s.accuracy, 0.75, 2)
-        self.assertAlmostEqual(s.weightedTruePositiveRate, 0.75, 2)
-        self.assertAlmostEqual(s.weightedFalsePositiveRate, 0.25, 2)
-        self.assertAlmostEqual(s.weightedRecall, 0.75, 2)
-        self.assertAlmostEqual(s.weightedPrecision, 0.583, 2)
-        self.assertAlmostEqual(s.weightedFMeasure(), 0.65, 2)
-        self.assertAlmostEqual(s.weightedFMeasure(1.0), 0.65, 2)
 
+        def check_summary():
+            s = model.summary
+            # test that api is callable and returns expected types
+            self.assertTrue(isinstance(s.predictions, DataFrame))
+            self.assertEqual(s.probabilityCol, "probability")
+            self.assertEqual(s.labelCol, "label")
+            self.assertEqual(s.featuresCol, "features")
+            self.assertEqual(s.predictionCol, "prediction")
+            objHist = s.objectiveHistory
+            self.assertTrue(isinstance(objHist, list) and isinstance(objHist[0], float))
+            self.assertGreater(s.totalIterations, 0)
+            self.assertTrue(isinstance(s.labels, list))
+            self.assertTrue(isinstance(s.truePositiveRateByLabel, list))
+            self.assertTrue(isinstance(s.falsePositiveRateByLabel, list))
+            self.assertTrue(isinstance(s.precisionByLabel, list))
+            self.assertTrue(isinstance(s.recallByLabel, list))
+            self.assertTrue(isinstance(s.fMeasureByLabel(), list))
+            self.assertTrue(isinstance(s.fMeasureByLabel(1.0), list))
+            self.assertAlmostEqual(s.accuracy, 0.75, 2)
+            self.assertAlmostEqual(s.weightedTruePositiveRate, 0.75, 2)
+            self.assertAlmostEqual(s.weightedFalsePositiveRate, 0.25, 2)
+            self.assertAlmostEqual(s.weightedRecall, 0.75, 2)
+            self.assertAlmostEqual(s.weightedPrecision, 0.583, 2)
+            self.assertAlmostEqual(s.weightedFMeasure(), 0.65, 2)
+            self.assertAlmostEqual(s.weightedFMeasure(1.0), 0.65, 2)
+
+        check_summary()
+
+        s = model.summary
         # test evaluation (with training dataset) produces a summary with same values
         # one check is enough to verify a summary is returned, Scala version runs full test
         sameSummary = model.evaluate(df)
@@ -426,15 +458,18 @@ class ClassificationTestsMixin:
         self.assertEqual(output.columns, expected_cols)
         self.assertEqual(output.count(), 4)
 
-        # model summary
-        self.assertTrue(model.hasSummary)
-        summary = model.summary()
-        self.assertIsInstance(summary, LinearSVCSummary)
-        self.assertIsInstance(summary, LinearSVCTrainingSummary)
-        self.assertEqual(summary.labels, [0.0, 1.0])
-        self.assertEqual(summary.accuracy, 0.5)
-        self.assertEqual(summary.areaUnderROC, 0.75)
-        self.assertEqual(summary.predictions.columns, expected_cols)
+        def check_summary():
+            # model summary
+            self.assertTrue(model.hasSummary)
+            summary = model.summary()
+            self.assertIsInstance(summary, LinearSVCSummary)
+            self.assertIsInstance(summary, LinearSVCTrainingSummary)
+            self.assertEqual(summary.labels, [0.0, 1.0])
+            self.assertEqual(summary.accuracy, 0.5)
+            self.assertEqual(summary.areaUnderROC, 0.75)
+            self.assertEqual(summary.predictions.columns, expected_cols)
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertIsInstance(summary2, LinearSVCSummary)
@@ -526,13 +561,17 @@ class ClassificationTestsMixin:
 
         # model summary
         self.assertTrue(model.hasSummary)
-        summary = model.summary()
-        self.assertIsInstance(summary, FMClassificationSummary)
-        self.assertIsInstance(summary, FMClassificationTrainingSummary)
-        self.assertEqual(summary.labels, [0.0, 1.0])
-        self.assertEqual(summary.accuracy, 0.25)
-        self.assertEqual(summary.areaUnderROC, 0.5)
-        self.assertEqual(summary.predictions.columns, expected_cols)
+
+        def check_summary():
+            summary = model.summary()
+            self.assertIsInstance(summary, FMClassificationSummary)
+            self.assertIsInstance(summary, FMClassificationTrainingSummary)
+            self.assertEqual(summary.labels, [0.0, 1.0])
+            self.assertEqual(summary.accuracy, 0.25)
+            self.assertEqual(summary.areaUnderROC, 0.5)
+            self.assertEqual(summary.predictions.columns, expected_cols)
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertIsInstance(summary2, FMClassificationSummary)
@@ -567,18 +606,26 @@ class ClassificationTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(DecisionTreeClassifier().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         dt = DecisionTreeClassifier(
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(dt.getIntermediateStorageLevel(), "DISK_ONLY")
+        dt.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(dt.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        dt.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(dt.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(dt.getMaxDepth(), 2)
         self.assertEqual(dt.getSeed(), 1)
         self.assertEqual(dt.getLabelCol(), "label")
         self.assertEqual(dt.getLeafCol(), "leaf")
 
         model = dt.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(dt.uid, model.uid)
         self.assertEqual(model.numClasses, 2)
         self.assertEqual(model.numFeatures, 2)
@@ -633,13 +680,20 @@ class ClassificationTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(GBTClassifier().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         gbt = GBTClassifier(
             maxIter=3,
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "DISK_ONLY")
+        gbt.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        gbt.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(gbt.getMaxIter(), 3)
         self.assertEqual(gbt.getMaxDepth(), 2)
         self.assertEqual(gbt.getSeed(), 1)
@@ -647,6 +701,7 @@ class ClassificationTestsMixin:
         self.assertEqual(gbt.getLeafCol(), "leaf")
 
         model = gbt.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(gbt.uid, model.uid)
         self.assertEqual(model.numClasses, 2)
         self.assertEqual(model.numFeatures, 2)
@@ -723,13 +778,20 @@ class ClassificationTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(RandomForestClassifier().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         rf = RandomForestClassifier(
             numTrees=3,
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(rf.getIntermediateStorageLevel(), "DISK_ONLY")
+        rf.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(rf.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        rf.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(rf.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(rf.getNumTrees(), 3)
         self.assertEqual(rf.getMaxDepth(), 2)
         self.assertEqual(rf.getSeed(), 1)
@@ -737,6 +799,7 @@ class ClassificationTestsMixin:
         self.assertEqual(rf.getLeafCol(), "leaf")
 
         model = rf.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(rf.uid, model.uid)
         self.assertEqual(model.numClasses, 2)
         self.assertEqual(model.numFeatures, 2)
@@ -773,21 +836,24 @@ class ClassificationTestsMixin:
             self.assertEqual(tree.transform(df).count(), 4)
             self.assertEqual(tree.transform(df).columns, expected_cols)
 
-        # model summary
-        summary = model.summary
-        self.assertTrue(isinstance(summary, BinaryRandomForestClassificationSummary))
-        self.assertTrue(isinstance(summary, BinaryRandomForestClassificationTrainingSummary))
-        self.assertEqual(summary.labels, [0.0, 1.0])
-        self.assertEqual(summary.accuracy, 0.75)
-        self.assertEqual(summary.areaUnderROC, 0.875)
-        self.assertEqual(summary.predictions.columns, expected_cols)
+        def check_summary():
+            # model summary
+            summary = model.summary
+            self.assertTrue(isinstance(summary, BinaryRandomForestClassificationSummary))
+            self.assertTrue(isinstance(summary, BinaryRandomForestClassificationTrainingSummary))
+            self.assertEqual(summary.labels, [0.0, 1.0])
+            self.assertEqual(summary.accuracy, 0.75)
+            self.assertEqual(summary.areaUnderROC, 0.875)
+            self.assertEqual(summary.predictions.columns, expected_cols)
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertTrue(isinstance(summary2, BinaryRandomForestClassificationSummary))
         self.assertFalse(isinstance(summary2, BinaryRandomForestClassificationTrainingSummary))
         self.assertEqual(summary2.labels, [0.0, 1.0])
         self.assertEqual(summary2.accuracy, 0.75)
-        self.assertEqual(summary.areaUnderROC, 0.875)
+        self.assertEqual(summary2.areaUnderROC, 0.875)
         self.assertEqual(summary2.predictions.columns, expected_cols)
 
         # Model save & load
@@ -859,13 +925,16 @@ class ClassificationTestsMixin:
         self.assertEqual(output.columns, expected_cols)
         self.assertEqual(output.count(), 4)
 
-        # model summary
-        summary = model.summary
-        self.assertTrue(isinstance(summary, RandomForestClassificationSummary))
-        self.assertTrue(isinstance(summary, RandomForestClassificationTrainingSummary))
-        self.assertEqual(summary.labels, [0.0, 1.0, 2.0])
-        self.assertEqual(summary.accuracy, 0.5)
-        self.assertEqual(summary.predictions.columns, expected_cols)
+        def check_summary():
+            # model summary
+            summary = model.summary
+            self.assertTrue(isinstance(summary, RandomForestClassificationSummary))
+            self.assertTrue(isinstance(summary, RandomForestClassificationTrainingSummary))
+            self.assertEqual(summary.labels, [0.0, 1.0, 2.0])
+            self.assertEqual(summary.accuracy, 0.5)
+            self.assertEqual(summary.predictions.columns, expected_cols)
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertTrue(isinstance(summary2, RandomForestClassificationSummary))
@@ -953,14 +1022,17 @@ class ClassificationTestsMixin:
         self.assertEqual(output.columns, expected_cols)
         self.assertEqual(output.count(), 4)
 
-        # model summary
-        self.assertTrue(model.hasSummary)
-        summary = model.summary()
-        self.assertIsInstance(summary, MultilayerPerceptronClassificationSummary)
-        self.assertIsInstance(summary, MultilayerPerceptronClassificationTrainingSummary)
-        self.assertEqual(summary.labels, [0.0, 1.0])
-        self.assertEqual(summary.accuracy, 0.75)
-        self.assertEqual(summary.predictions.columns, expected_cols)
+        def check_summary():
+            # model summary
+            self.assertTrue(model.hasSummary)
+            summary = model.summary()
+            self.assertIsInstance(summary, MultilayerPerceptronClassificationSummary)
+            self.assertIsInstance(summary, MultilayerPerceptronClassificationTrainingSummary)
+            self.assertEqual(summary.labels, [0.0, 1.0])
+            self.assertEqual(summary.accuracy, 0.75)
+            self.assertEqual(summary.predictions.columns, expected_cols)
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertIsInstance(summary2, MultilayerPerceptronClassificationSummary)
@@ -989,12 +1061,6 @@ class ClassificationTests(ClassificationTestsMixin, ReusedSQLTestCase):
 
 
 if __name__ == "__main__":
-    from pyspark.ml.tests.test_classification import *  # noqa: F401,F403
+    from pyspark.testing import main
 
-    try:
-        import xmlrunner  # type: ignore[import]
-
-        testRunner = xmlrunner.XMLTestRunner(output="target/test-reports", verbosity=2)
-    except ImportError:
-        testRunner = None
-    unittest.main(testRunner=testRunner, verbosity=2)
+    main()

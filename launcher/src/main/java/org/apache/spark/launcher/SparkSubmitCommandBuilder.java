@@ -31,8 +31,7 @@ import static org.apache.spark.launcher.CommandBuilderUtils.checkState;
  * driver-side options and special parsing behavior needed for the special-casing certain internal
  * Spark applications.
  * <p>
- * This class has also some special features to aid launching shells (pyspark and sparkR) and also
- * examples.
+ * This class has also some special features to aid launching the pyspark shell and also examples.
  */
 class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
 
@@ -49,20 +48,6 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
    * This is the actual resource name that identifies the PySpark shell to SparkSubmit.
    */
   static final String PYSPARK_SHELL_RESOURCE = "pyspark-shell";
-
-  /**
-   * Name of the app resource used to identify the SparkR shell. The command line parser expects
-   * the resource name to be the very first argument to spark-submit in this case.
-   *
-   * NOTE: this cannot be "sparkr-shell" since that identifies the SparkR shell to SparkSubmit
-   * (see sparkR.R), and can cause this code to enter into an infinite loop.
-   */
-  static final String SPARKR_SHELL = "sparkr-shell-main";
-
-  /**
-   * This is the actual resource name that identifies the SparkR shell to SparkSubmit.
-   */
-  static final String SPARKR_SHELL_RESOURCE = "sparkr-shell";
 
   /**
    * Name of app resource used to identify examples. When running examples, args[0] should be
@@ -126,18 +111,13 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
     boolean isExample = false;
     List<String> submitArgs = args;
     this.userArgs = Collections.emptyList();
+    isRemote |= "connect".equalsIgnoreCase(getApiMode(conf));
 
     if (args.size() > 0) {
       switch (args.get(0)) {
         case PYSPARK_SHELL:
           this.allowsMixedArguments = true;
           appResource = PYSPARK_SHELL;
-          submitArgs = args.subList(1, args.size());
-          break;
-
-        case SPARKR_SHELL:
-          this.allowsMixedArguments = true;
-          appResource = SPARKR_SHELL;
           submitArgs = args.subList(1, args.size());
           break;
 
@@ -171,10 +151,18 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
   @Override
   public List<String> buildCommand(Map<String, String> env)
       throws IOException, IllegalArgumentException {
+    for (Map.Entry<String, String> entry : getEffectiveConfig().entrySet()) {
+      // If both spark.remote and spark.master are set, the error will be thrown later
+      // when the application is started.
+      if (entry.getKey().equals("spark.remote")) {
+        isRemote = true;
+      } else if (entry.getKey().equals(SparkLauncher.SPARK_API_MODE)) {
+        // Respects if the API mode is explicitly set.
+        isRemote = entry.getValue().equalsIgnoreCase("connect");
+      }
+    }
     if (PYSPARK_SHELL.equals(appResource) && !isSpecialCommand) {
       return buildPySparkShellCommand(env);
-    } else if (SPARKR_SHELL.equals(appResource) && !isSpecialCommand) {
-      return buildSparkRCommand(env);
     } else {
       return buildSparkSubmitCommand(env);
     }
@@ -238,6 +226,17 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
     if (propertiesFile != null) {
       args.add(parser.PROPERTIES_FILE);
       args.add(propertiesFile);
+    }
+
+    if (extraPropertiesFiles != null) {
+      for (String file : extraPropertiesFiles) {
+        args.add(parser.EXTRA_PROPERTIES_FILE);
+        args.add(file);
+      }
+    }
+
+    if (loadSparkDefaults) {
+      args.add(parser.LOAD_SPARK_DEFAULTS);
     }
 
     if (isExample) {
@@ -418,29 +417,6 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
     return pyargs;
   }
 
-  private List<String> buildSparkRCommand(Map<String, String> env) throws IOException {
-    if (!appArgs.isEmpty() && (appArgs.get(0).endsWith(".R") || appArgs.get(0).endsWith(".r"))) {
-      System.err.println(
-        "Running R applications through 'sparkR' is not supported as of Spark 2.0.\n" +
-        "Use ./bin/spark-submit <R file>");
-      System.exit(-1);
-    }
-    // When launching the SparkR shell, store the spark-submit arguments in the SPARKR_SUBMIT_ARGS
-    // env variable.
-    appResource = SPARKR_SHELL_RESOURCE;
-    constructEnvVarArgs(env, "SPARKR_SUBMIT_ARGS", true);
-
-    // Set shell.R as R_PROFILE_USER to load the SparkR package when the shell comes up.
-    String sparkHome = System.getenv("SPARK_HOME");
-    env.put("R_PROFILE_USER",
-            join(File.separator, sparkHome, "R", "lib", "SparkR", "profile", "shell.R"));
-
-    List<String> args = new ArrayList<>();
-    args.add(firstNonEmpty(conf.get(SparkLauncher.SPARKR_R_SHELL),
-      System.getenv("SPARKR_DRIVER_R"), "R"));
-    return args;
-  }
-
   private void constructEnvVarArgs(
       Map<String, String> env,
       String submitArgsEnvVariable,
@@ -539,6 +515,8 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
         }
         case DEPLOY_MODE -> deployMode = value;
         case PROPERTIES_FILE -> propertiesFile = value;
+        case EXTRA_PROPERTIES_FILE -> extraPropertiesFiles.add(value);
+        case LOAD_SPARK_DEFAULTS -> loadSparkDefaults = true;
         case DRIVER_MEMORY -> conf.put(SparkLauncher.DRIVER_MEMORY, value);
         case DRIVER_JAVA_OPTIONS -> conf.put(SparkLauncher.DRIVER_EXTRA_JAVA_OPTIONS, value);
         case DRIVER_LIBRARY_PATH -> conf.put(SparkLauncher.DRIVER_EXTRA_LIBRARY_PATH, value);
@@ -550,10 +528,6 @@ class SparkSubmitCommandBuilder extends AbstractCommandBuilder {
           String[] setConf = value.split("=", 2);
           checkArgument(setConf.length == 2, "Invalid argument to %s: %s", CONF, value);
           conf.put(setConf[0], setConf[1]);
-          // If both spark.remote and spark.mater are set, the error will be thrown later when
-          // the application is started.
-          isRemote |= conf.containsKey("spark.remote");
-          isRemote |= "connect".equalsIgnoreCase(getApiMode(conf));
         }
         case CLASS -> {
           // The special classes require some special command line handling, since they allow

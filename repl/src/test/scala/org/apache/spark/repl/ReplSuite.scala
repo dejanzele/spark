@@ -398,67 +398,137 @@ class ReplSuite extends SparkFunSuite {
   }
 
   test("register UDF via SparkSession.addArtifact") {
-    val artifactPath = new File("src/test/resources").toPath
-    val intSumUdfPath = artifactPath.resolve("IntSumUdf.class")
-    assume(intSumUdfPath.toFile.exists)
-    val output = runInterpreterInPasteMode("local",
-      s"""
-         |import org.apache.spark.sql.api.java.UDF2
-         |import org.apache.spark.sql.types.DataTypes
-         |
-         |spark.addArtifact("${intSumUdfPath.toString}")
-         |
-         |spark.udf.registerJava("intSum", "IntSumUdf", DataTypes.LongType)
-         |
-         |val r = spark.range(5)
-         |  .withColumn("id2", col("id") + 1)
-         |  .selectExpr("intSum(id, id2)")
-         |  .collect()
-         |assert(r.map(_.getLong(0)).toSeq == Seq(1, 3, 5, 7, 9))
-         |
-      """.stripMargin)
-    assertContains("Array([1], [3], [5], [7], [9])", output)
-    assertDoesNotContain("error:", output)
-    assertDoesNotContain("Exception", output)
-    assertDoesNotContain("assertion failed", output)
+    withTempDir { tempDir =>
+      val clsName = "org.apache.spark.repl.IntSumUdf"
+      val intSumUdfStream = classOf[IntSumUdf]
+        .getResourceAsStream("/" + clsName.replace(".", "/") + ".class")
+      val intSumUdfPath = new File(tempDir, "IntSumUdf.class")
+      Files.copy(intSumUdfStream, intSumUdfPath.toPath)
+      val output = runInterpreterInPasteMode("local",
+        s"""
+           |import org.apache.spark.sql.api.java.UDF2
+           |import org.apache.spark.sql.types.DataTypes
+           |
+           |spark.addArtifact("${intSumUdfPath.toString}")
+           |
+           |spark.udf.registerJava("intSum", "$clsName", DataTypes.LongType)
+           |
+           |val r = spark.range(5)
+           |  .withColumn("id2", col("id") + 1)
+           |  .selectExpr("intSum(id, id2)")
+           |  .collect()
+           |assert(r.map(_.getLong(0)).toSeq == Seq(1, 3, 5, 7, 9))
+           |
+        """.stripMargin)
+      assertContains("Array([1], [3], [5], [7], [9])", output)
+      assertDoesNotContain("error:", output)
+      assertDoesNotContain("Exception", output)
+      assertDoesNotContain("assertion failed", output)
 
-    // The UDF should not work in a new REPL session.
-    val anotherOutput = runInterpreterInPasteMode("local",
-      s"""
-         |val r = spark.range(5)
-         |  .withColumn("id2", col("id") + 1)
-         |  .selectExpr("intSum(id, id2)")
-         |  .collect()
-         |
-      """.stripMargin)
-    assertContains(
-      "[UNRESOLVED_ROUTINE] Cannot resolve routine `intSum` on search path",
-      anotherOutput)
+      // The UDF should not work in a new REPL session.
+      val anotherOutput = runInterpreterInPasteMode("local",
+        s"""
+           |val r = spark.range(5)
+           |  .withColumn("id2", col("id") + 1)
+           |  .selectExpr("intSum(id, id2)")
+           |  .collect()
+           |
+        """.stripMargin)
+      assertContains(
+        "[UNRESOLVED_ROUTINE] Cannot resolve routine `intSum` on search path",
+        anotherOutput)
+    }
   }
 
   test("register a class via SparkSession.addArtifact") {
-    val artifactPath = new File("src/test/resources").toPath
-    val intSumUdfPath = artifactPath.resolve("IntSumUdf.class")
-    assume(intSumUdfPath.toFile.exists)
-    val output = runInterpreterInPasteMode("local",
-      s"""
-         |import org.apache.spark.sql.functions.udf
-         |
-         |spark.addArtifact("${intSumUdfPath.toString}")
-         |
-         |val intSumUdf = udf((x: Long, y: Long) => new IntSumUdf().call(x, y))
-         |spark.udf.register("intSum", intSumUdf)
-         |
-         |val r = spark.range(5)
-         |  .withColumn("id2", col("id") + 1)
-         |  .selectExpr("intSum(id, id2)")
-         |  .collect()
-         |assert(r.map(_.getLong(0)).toSeq == Seq(1, 3, 5, 7, 9))
-         |
+    withTempDir { tempDir =>
+      val clsName = "org.apache.spark.repl.IntSumUdf"
+      val intSumUdfStream = classOf[IntSumUdf]
+        .getResourceAsStream("/" + clsName.replace(".", "/") + ".class")
+      val intSumUdfPath = new File(tempDir, "IntSumUdf.class")
+      Files.copy(intSumUdfStream, intSumUdfPath.toPath)
+      val output = runInterpreterInPasteMode("local",
+        s"""
+           |import org.apache.spark.sql.functions.udf
+           |
+           |spark.addArtifact("${intSumUdfPath.toString}")
+           |
+           |val intSumUdf = udf((x: Long, y: Long) => new $clsName().call(x, y))
+           |spark.udf.register("intSum", intSumUdf)
+           |
+           |val r = spark.range(5)
+           |  .withColumn("id2", col("id") + 1)
+           |  .selectExpr("intSum(id, id2)")
+           |  .collect()
+           |assert(r.map(_.getLong(0)).toSeq == Seq(1, 3, 5, 7, 9))
+           |
+        """.stripMargin)
+      assertContains("Array([1], [3], [5], [7], [9])", output)
+      assertDoesNotContain("error:", output)
+      assertDoesNotContain("Exception", output)
+      assertDoesNotContain("assertion failed", output)
+    }
+  }
+
+  test("SPARK-53129: spark-shell imports java.net._ by default") {
+    val output = runInterpreter("local",
+      """
+        |new URI("https://spark.apache.org")
       """.stripMargin)
-    assertContains("Array([1], [3], [5], [7], [9])", output)
-    assertDoesNotContain("error:", output)
-    assertDoesNotContain("Exception", output)
-    assertDoesNotContain("assertion failed", output)
+    assertDoesNotContain("error: not found: type URI", output)
+  }
+
+  test("SPARK-53131: spark-shell imports java.nio.file._ by default") {
+    val output = runInterpreter("local",
+      """
+        |Path.of("/tmp")
+      """.stripMargin)
+    assertDoesNotContain("error: not found: type URI", output)
+  }
+
+  test("SPARK-62574: HadoopRDD should use the cleaned initLocalJobConfFunc") {
+    withTempDir { tempDir =>
+      val inputFile = new File(tempDir, "input.txt")
+      Files.writeString(inputFile.toPath, "a\nb\nc\n")
+      val key = "spark.cloneBasedClosureCleaner.enabled"
+      val oldValue = System.getProperty(key)
+      // Force the clone-based closure cleaner, which returns a new cleaned closure instead of
+      // cleaning the given one in place, regardless of the JDK and its options.
+      System.setProperty(key, "true")
+      try {
+        // `ns` is not serializable and lives in the same REPL line object as `f`, so `f` is
+        // only serializable after the line object captured by it is cleaned. Hence they must
+        // be defined in a single line.
+        val sameLine = s"""val ns = new NotSer(1); val path = "${inputFile.toURI}"; """ +
+          "val f = (jc: JobConf) => FileInputFormat.setInputPaths(jc, path)"
+        // With `spark.hadoop.cloneConf=true`, every `getJobConf()` call, on the driver and the
+        // executor, runs the closure, so the deserialized cleaned closure is also invoked.
+        Seq(false, true).foreach { cloneConf =>
+          Main.conf.set("spark.hadoop.cloneConf", cloneConf.toString)
+          try {
+            val output = runInterpreter("local",
+              s"""
+                |import org.apache.hadoop.io.{LongWritable, Text}
+                |import org.apache.hadoop.mapred.{FileInputFormat, JobConf, TextInputFormat}
+                |import org.apache.spark.rdd.HadoopRDD
+                |import org.apache.spark.util.SerializableConfiguration
+                |class NotSer(val v: Int)
+                |$sameLine
+                |val bc = sc.broadcast(new SerializableConfiguration(sc.hadoopConfiguration))
+                |val rdd = new HadoopRDD(sc, bc, Some(f), classOf[TextInputFormat],
+                |  classOf[LongWritable], classOf[Text], 1)
+                |val count = rdd.count()
+              """.stripMargin)
+            assertDoesNotContain("error:", output)
+            assertDoesNotContain("Exception", output)
+            assertContains("count: Long = 3", output)
+          } finally {
+            Main.conf.remove("spark.hadoop.cloneConf")
+          }
+        }
+      } finally {
+        if (oldValue != null) System.setProperty(key, oldValue) else System.clearProperty(key)
+      }
+    }
   }
 }

@@ -22,7 +22,7 @@ import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.plans.logical.{NoTimeout, ProcessingTimeTimeout}
 import org.apache.spark.sql.catalyst.streaming.InternalOutputModes.{Complete, Update}
 import org.apache.spark.sql.execution.python.streaming.FlatMapGroupsInPandasWithStateExec
-import org.apache.spark.sql.execution.streaming.MemoryStream
+import org.apache.spark.sql.execution.streaming.runtime.MemoryStream
 import org.apache.spark.sql.functions.{lit, timestamp_seconds}
 import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.streaming.util.StreamManualClock
@@ -605,6 +605,10 @@ class FlatMapGroupsInPandasWithStateSuite extends StateStoreMetricsTest {
         }
         assert(f.size == 1)
         assert(f.head.stateFormatVersion == 2)
+        assert(f.head.metrics("numTotalStateRows").value == 1)
+        assert(f.head.metrics("pythonDataSent").value > 0)
+        assert(f.head.metrics.contains("pythonDataReadTime"))
+        assert(f.head.metrics("pythonNumTimingReports").value == 0)
       }
     )
   }

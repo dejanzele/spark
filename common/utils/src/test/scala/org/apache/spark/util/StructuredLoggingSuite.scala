@@ -22,11 +22,12 @@ import java.nio.file.Files
 
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.scala.DefaultScalaModule
-import org.apache.logging.log4j.Level
+import org.apache.logging.log4j.{Level, LogManager}
+import org.apache.logging.log4j.core.config.Configurator
 import org.scalatest.BeforeAndAfterAll
 import org.scalatest.funsuite.AnyFunSuite // scalastyle:ignore funsuite
 
-import org.apache.spark.internal.{LogEntry, Logging, LogKey, LogKeys, MDC, MessageWithContext}
+import org.apache.spark.internal.{LogEntry, Logging, LogKeys, MessageWithContext}
 
 trait LoggingSuiteBase
     extends AnyFunSuite // scalastyle:ignore funsuite
@@ -266,6 +267,46 @@ trait LoggingSuiteBase
     assert(constructionCount === 1)
     assert(constructionCount2 === 1)
   }
+
+  test("LogEntry concatenation should only be evaluated when the log level is enabled") {
+    var constructionCount = 0
+    var constructionCount2 = 0
+
+    def executorId(): String = {
+      constructionCount += 1
+      "1"
+    }
+
+    def workerId(): String = {
+      constructionCount2 += 1
+      "2"
+    }
+
+    def lostWorker: LogEntry = log"Lost worker ${MDC(LogKeys.WORKER_ID, workerId())}."
+
+    val originalLevel = LogManager.getLogger(logName).getLevel
+    try {
+      Seq(Level.INFO, Level.DEBUG, Level.TRACE).foreach { level =>
+        Configurator.setLevel(logName, level)
+        constructionCount = 0
+        constructionCount2 = 0
+        val logOutput = captureLogOutput { () =>
+          logTrace(log"Lost executor ${MDC(LogKeys.EXECUTOR_ID, executorId())}. " + lostWorker)
+        }
+        if (level == Level.TRACE) {
+          assert(constructionCount === 1)
+          assert(constructionCount2 === 1)
+          assert(logOutput.contains("Lost executor 1. Lost worker 2."))
+        } else {
+          assert(constructionCount === 0)
+          assert(constructionCount2 === 0)
+          assert(logOutput.isEmpty)
+        }
+      }
+    } finally {
+      Configurator.setLevel(logName, originalLevel)
+    }
+  }
 }
 
 class StructuredLoggingSuite extends LoggingSuiteBase {
@@ -490,9 +531,4 @@ class StructuredLoggingSuite extends LoggingSuiteBase {
     val logOutputWithoutMDCSet = captureLogOutput(() => logInfo(msgWithMDC))
     assert(mdcPattern.r.findFirstIn(logOutputWithoutMDCSet).isEmpty)
   }
-}
-
-object CustomLogKeys {
-  // Custom `LogKey` must be `extends LogKey`
-  case object CUSTOM_LOG_KEY extends LogKey
 }

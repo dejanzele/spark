@@ -14,18 +14,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-import uuid
 import json
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+import uuid
 from abc import ABC, abstractmethod
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Set, Union
 
-from pyspark.sql import Row
 from pyspark import cloudpickle
+from pyspark.sql.types import Row
 
 __all__ = ["StreamingQueryListener"]
 
 if TYPE_CHECKING:
     from py4j.java_gateway import JavaObject
+
+    from pyspark.sql.connect.session import SparkSession as ConnectSparkSession
+    from pyspark.sql.session import SparkSession
 
 
 class StreamingQueryListener(ABC):
@@ -63,18 +66,21 @@ class StreamingQueryListener(ABC):
     >>> spark.streams.addListener(MyListener())
     """
 
+    _sparkSession: Optional[Union["SparkSession", "ConnectSparkSession"]] = None
+
     def _set_spark_session(
-        self, session: "SparkSession"  # type: ignore[name-defined] # noqa: F821
+        self,
+        session: Union["SparkSession", "ConnectSparkSession"],
     ) -> None:
         if self.spark is None:
             self.spark = session
 
     @property
-    def spark(self) -> Optional["SparkSession"]:  # type: ignore[name-defined] # noqa: F821
-        return getattr(self, "_sparkSession", None)
+    def spark(self) -> Optional[Union["SparkSession", "ConnectSparkSession"]]:
+        return self._sparkSession
 
     @spark.setter
-    def spark(self, session: "SparkSession") -> None:  # type: ignore[name-defined] # noqa: F821
+    def spark(self, session: Union["SparkSession", "ConnectSparkSession"]) -> None:
         # For backward compatibility
         self._sparkSession = session
 
@@ -134,10 +140,8 @@ class StreamingQueryListener(ABC):
         if hasattr(self, "_jlistenerobj"):
             return self._jlistenerobj
 
-        self._jlistenerobj: "JavaObject" = (
-            SparkContext._jvm.PythonStreamingQueryListenerWrapper(  # type: ignore[union-attr]
-                JStreamingQueryListener(self)
-            )
+        self._jlistenerobj: "JavaObject" = SparkContext._jvm.PythonStreamingQueryListenerWrapper(  # type: ignore[union-attr]
+            JStreamingQueryListener(self)
         )
         return self._jlistenerobj
 
@@ -178,29 +182,44 @@ class QueryStartedEvent:
     """
 
     def __init__(
-        self, id: uuid.UUID, runId: uuid.UUID, name: Optional[str], timestamp: str
+        self,
+        id: uuid.UUID,
+        runId: uuid.UUID,
+        name: Optional[str],
+        timestamp: str,
+        jobTags: Set[str],
     ) -> None:
         self._id: uuid.UUID = id
         self._runId: uuid.UUID = runId
         self._name: Optional[str] = name
         self._timestamp: str = timestamp
+        self._jobTags: Set[str] = jobTags
 
     @classmethod
     def fromJObject(cls, jevent: "JavaObject") -> "QueryStartedEvent":
+        job_tags = set()
+        java_iterator = jevent.jobTags().iterator()
+        while java_iterator.hasNext():
+            job_tags.add(str(java_iterator.next()))
+
         return cls(
             id=uuid.UUID(jevent.id().toString()),
             runId=uuid.UUID(jevent.runId().toString()),
             name=jevent.name(),
             timestamp=jevent.timestamp(),
+            jobTags=job_tags,
         )
 
     @classmethod
     def fromJson(cls, j: Dict[str, Any]) -> "QueryStartedEvent":
+        # Json4s will convert jobTags to a list, so we need to convert it back to a set.
+        job_tags = j["jobTags"] if "jobTags" in j else []
         return cls(
             id=uuid.UUID(j["id"]),
             runId=uuid.UUID(j["runId"]),
             name=j["name"],
             timestamp=j["timestamp"],
+            jobTags=set(job_tags),
         )
 
     @property
@@ -232,6 +251,13 @@ class QueryStartedEvent:
         The timestamp to start a query.
         """
         return self._timestamp
+
+    @property
+    def jobTags(self) -> Set[str]:
+        """
+        The job tags of the query.
+        """
+        return self._jobTags
 
 
 class QueryProgressEvent:
@@ -422,9 +448,9 @@ class StreamingQueryProgress(dict):
         stateOperators: List["StateOperatorProgress"],
         sources: List["SourceProgress"],
         sink: "SinkProgress",
-        numInputRows: int,
-        inputRowsPerSecond: float,
-        processedRowsPerSecond: float,
+        numInputRows: Optional[int],
+        inputRowsPerSecond: Optional[float],
+        processedRowsPerSecond: Optional[float],
         observedMetrics: Dict[str, Row],
         jprogress: Optional["JavaObject"] = None,
         jdict: Optional[Dict[str, Any]] = None,
@@ -496,15 +522,17 @@ class StreamingQueryProgress(dict):
             sink=SinkProgress.fromJson(j["sink"]),
             numInputRows=j["numInputRows"] if "numInputRows" in j else None,
             inputRowsPerSecond=j["inputRowsPerSecond"] if "inputRowsPerSecond" in j else None,
-            processedRowsPerSecond=j["processedRowsPerSecond"]
-            if "processedRowsPerSecond" in j
-            else None,
-            observedMetrics={
-                k: Row(*row_dict.keys())(*row_dict.values())  # Assume no nested rows
-                for k, row_dict in j["observedMetrics"].items()
-            }
-            if "observedMetrics" in j
-            else {},
+            processedRowsPerSecond=(
+                j["processedRowsPerSecond"] if "processedRowsPerSecond" in j else None
+            ),
+            observedMetrics=(
+                {
+                    k: Row(*row_dict.keys())(*row_dict.values())  # Assume no nested rows
+                    for k, row_dict in j["observedMetrics"].items()
+                }
+                if "observedMetrics" in j
+                else {}
+            ),
         )
 
     @property
@@ -892,12 +920,20 @@ class SourceProgress(dict):
 
     @classmethod
     def fromJson(cls, j: Dict[str, Any]) -> "SourceProgress":
+        def _to_json_string(value: Any) -> str:
+            """Convert offset value to JSON string. If already a string, return as-is.
+            If a dict/list, JSON-encode it."""
+            if isinstance(value, str):
+                return value
+            else:
+                return json.dumps(value)
+
         return cls(
             jdict=j,
             description=j["description"],
-            startOffset=str(j["startOffset"]),
-            endOffset=str(j["endOffset"]),
-            latestOffset=str(j["latestOffset"]),
+            startOffset=_to_json_string(j["startOffset"]),
+            endOffset=_to_json_string(j["endOffset"]),
+            latestOffset=_to_json_string(j["latestOffset"]),
             numInputRows=j["numInputRows"],
             inputRowsPerSecond=j["inputRowsPerSecond"],
             processedRowsPerSecond=j["processedRowsPerSecond"],
@@ -1081,24 +1117,28 @@ class SinkProgress(dict):
 
 
 def _test() -> None:
-    import sys
     import doctest
     import os
-    from pyspark.sql import SparkSession
-    import pyspark.sql.streaming.listener
+    import sys
+
     from py4j.protocol import Py4JError
+
+    import pyspark.sql.streaming.listener
+    from pyspark.core.context import SparkContext
+    from pyspark.sql import SparkSession
 
     os.chdir(os.environ["SPARK_HOME"])
 
     globs = pyspark.sql.streaming.listener.__dict__.copy()
+    sc = SparkContext("local[4]", "PythonTest")
     try:
         spark = SparkSession._getActiveSessionOrCreate()
-    except Py4JError:  # noqa: F821
-        spark = SparkSession(sc)  # type: ignore[name-defined] # noqa: F821
+    except Py4JError:
+        spark = SparkSession(sc)
 
     globs["spark"] = spark
 
-    (failure_count, test_count) = doctest.testmod(
+    failure_count, test_count = doctest.testmod(
         pyspark.sql.streaming.listener,
         globs=globs,
     )

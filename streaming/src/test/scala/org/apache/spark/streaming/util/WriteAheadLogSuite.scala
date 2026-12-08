@@ -27,7 +27,6 @@ import scala.concurrent.duration._
 import scala.jdk.CollectionConverters._
 import scala.language.implicitConversions
 
-import org.apache.commons.lang3.{JavaVersion, SystemUtils}
 import org.apache.hadoop.conf.Configuration
 import org.apache.hadoop.fs.Path
 import org.mockito.ArgumentCaptor
@@ -309,7 +308,7 @@ class FileBasedWriteAheadLogSuite
     val reader = new FileBasedWriteAheadLogReader(testFile, hadoopConf)
     val readData = reader.toSeq.map(byteBufferToString)
     assert(readData === writtenData)
-    assert(reader.hasNext === false)
+    assert(!reader.hasNext)
     intercept[Exception] {
       reader.next()
     }
@@ -477,13 +476,9 @@ class BatchedWriteAheadLogSuite extends CommonWriteAheadLogTests(
     val batchedWal = new BatchedWriteAheadLog(wal, sparkConf)
 
     val e = intercept[SparkException] {
-      val buffer = if (SystemUtils.isJavaVersionAtMost(JavaVersion.JAVA_17)) {
-        mock[ByteBuffer]
-      } else {
-        // SPARK-40731: Use a 0 size `ByteBuffer` instead of `mock[ByteBuffer]`
-        // for Java 17+ due to mockito 4 can't mock/spy sealed class
-        ByteBuffer.allocate(0)
-      }
+      // SPARK-40731: Use a 0 size `ByteBuffer` instead of `mock[ByteBuffer]`
+      // because mockito can't mock/spy a sealed class
+      val buffer = ByteBuffer.allocate(0)
       batchedWal.write(buffer, 2L)
     }
     assert(e.getCause.getMessage === "Hello!")
@@ -553,13 +548,9 @@ class BatchedWriteAheadLogSuite extends CommonWriteAheadLogTests(
     batchedWal.close()
     verify(wal, times(1)).close()
 
-    val buffer = if (SystemUtils.isJavaVersionAtMost(JavaVersion.JAVA_17)) {
-      mock[ByteBuffer]
-    } else {
-      // SPARK-40731: Use a 0 size `ByteBuffer` instead of `mock[ByteBuffer]`
-      // for Java 17+ due to mockito 4 can't mock/spy sealed class
-      ByteBuffer.allocate(0)
-    }
+    // SPARK-40731: Use a 0 size `ByteBuffer` instead of `mock[ByteBuffer]`
+    // because mockito can't mock/spy a sealed class
+    val buffer = ByteBuffer.allocate(0)
     intercept[IllegalStateException](batchedWal.write(buffer, 12L))
   }
 

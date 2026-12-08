@@ -21,7 +21,7 @@ import scala.collection.mutable.ArrayBuilder
 
 import org.apache.spark.{SparkException, SparkIllegalArgumentException}
 import org.apache.spark.annotation.Since
-import org.apache.spark.internal.{LogKeys, MDC}
+import org.apache.spark.internal.{LogKeys}
 import org.apache.spark.ml.Transformer
 import org.apache.spark.ml.attribute._
 import org.apache.spark.ml.linalg._
@@ -218,7 +218,7 @@ final class Binarizer @Since("1.4.0") (@Since("1.4.0") override val uid: String)
             SchemaUtils.getSchemaField(schema, inputColName)
           ).size
           if (size < 0) {
-            StructField(outputColName, new VectorUDT)
+            StructField(outputColName, SQLDataTypes.VectorType)
           } else {
             new AttributeGroup(outputColName, numAttributes = size).toStructField()
           }

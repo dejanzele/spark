@@ -16,7 +16,6 @@
 #
 
 import tempfile
-import unittest
 
 import numpy as np
 
@@ -24,24 +23,24 @@ from pyspark.ml.linalg import Vectors
 from pyspark.ml.regression import (
     AFTSurvivalRegression,
     AFTSurvivalRegressionModel,
-    IsotonicRegression,
-    IsotonicRegressionModel,
-    LinearRegression,
-    LinearRegressionModel,
+    DecisionTreeRegressionModel,
+    DecisionTreeRegressor,
+    FMRegressionModel,
+    FMRegressor,
+    GBTRegressionModel,
+    GBTRegressor,
     GeneralizedLinearRegression,
     GeneralizedLinearRegressionModel,
     GeneralizedLinearRegressionSummary,
     GeneralizedLinearRegressionTrainingSummary,
+    IsotonicRegression,
+    IsotonicRegressionModel,
+    LinearRegression,
+    LinearRegressionModel,
     LinearRegressionSummary,
     LinearRegressionTrainingSummary,
-    FMRegressor,
-    FMRegressionModel,
-    DecisionTreeRegressor,
-    DecisionTreeRegressionModel,
-    RandomForestRegressor,
     RandomForestRegressionModel,
-    GBTRegressor,
-    GBTRegressionModel,
+    RandomForestRegressor,
 )
 from pyspark.testing.sqlutils import ReusedSQLTestCase
 
@@ -54,11 +53,18 @@ class RegressionTestsMixin:
             ["label", "features", "censor"],
         )
 
-        aft = AFTSurvivalRegression()
+        self.assertEqual(AFTSurvivalRegression().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        aft = AFTSurvivalRegression(intermediateStorageLevel="DISK_ONLY")
+        self.assertEqual(aft.getIntermediateStorageLevel(), "DISK_ONLY")
+        aft.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(aft.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        aft.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(aft.getIntermediateStorageLevel(), "DISK_ONLY")
         aft.setMaxIter(1)
         self.assertEqual(aft.getMaxIter(), 1)
 
         model = aft.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(aft.uid, model.uid)
         self.assertEqual(model.numFeatures, 1)
         self.assertTrue(np.allclose(model.intercept, 0.0, atol=1e-4), model.intercept)
@@ -111,14 +117,22 @@ class RegressionTestsMixin:
             [(1.0, Vectors.dense(1.0)), (0.0, Vectors.sparse(1, [], []))], ["label", "features"]
         )
 
+        self.assertEqual(IsotonicRegression().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         ir = IsotonicRegression(
             isotonic=True,
             featureIndex=0,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(ir.getIntermediateStorageLevel(), "DISK_ONLY")
+        ir.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(ir.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        ir.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(ir.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertTrue(ir.getIsotonic())
         self.assertEqual(ir.getFeatureIndex(), 0)
 
         model = ir.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(model.numFeatures, 1)
         self.assertTrue(
             np.allclose(model.boundaries.toArray(), [0.0, 1.0], atol=1e-4), model.boundaries
@@ -161,18 +175,26 @@ class RegressionTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(LinearRegression().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         lr = LinearRegression(
             regParam=0.0,
             maxIter=2,
             solver="normal",
             weightCol="weight",
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(lr.getIntermediateStorageLevel(), "DISK_ONLY")
+        lr.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(lr.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        lr.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(lr.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(lr.getRegParam(), 0)
         self.assertEqual(lr.getMaxIter(), 2)
         self.assertEqual(lr.getSolver(), "normal")
         self.assertEqual(lr.getWeightCol(), "weight")
 
         model = lr.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(lr.uid, model.uid)
         self.assertEqual(model.numFeatures, 2)
         self.assertTrue(np.allclose(model.scale, 1.0, atol=1e-4))
@@ -193,50 +215,55 @@ class RegressionTestsMixin:
             np.allclose(model.predict(Vectors.dense(0.0, 5.0)), 0.21249999999999963, atol=1e-4)
         )
 
-        # Model summary
-        summary = model.summary
-        self.assertTrue(isinstance(summary, LinearRegressionSummary))
-        self.assertTrue(isinstance(summary, LinearRegressionTrainingSummary))
-        self.assertEqual(summary.predictions.columns, expected_cols)
-        self.assertEqual(summary.predictions.count(), 4)
-        self.assertEqual(summary.residuals.columns, ["residuals"])
-        self.assertEqual(summary.residuals.count(), 4)
+        def check_summary():
+            # Model summary
+            summary = model.summary
+            self.assertTrue(isinstance(summary, LinearRegressionSummary))
+            self.assertTrue(isinstance(summary, LinearRegressionTrainingSummary))
+            self.assertEqual(summary.predictions.columns, expected_cols)
+            self.assertEqual(summary.predictions.count(), 4)
+            self.assertEqual(summary.residuals.columns, ["residuals"])
+            self.assertEqual(summary.residuals.count(), 4)
 
-        self.assertEqual(summary.degreesOfFreedom, 1)
-        self.assertEqual(summary.numInstances, 4)
-        self.assertEqual(summary.objectiveHistory, [0.0])
-        self.assertTrue(
-            np.allclose(
-                summary.coefficientStandardErrors,
-                [1.2859821149611763, 0.6248749874975031, 3.1645497310044184],
-                atol=1e-4,
+            self.assertEqual(summary.degreesOfFreedom, 1)
+            self.assertEqual(summary.numInstances, 4)
+            self.assertEqual(summary.objectiveHistory, [0.0])
+            self.assertTrue(
+                np.allclose(
+                    summary.coefficientStandardErrors,
+                    [1.2859821149611763, 0.6248749874975031, 3.1645497310044184],
+                    atol=1e-4,
+                )
             )
-        )
-        self.assertTrue(
-            np.allclose(
-                summary.devianceResiduals, [-0.7424621202458727, 0.7875000000000003], atol=1e-4
+            self.assertTrue(
+                np.allclose(
+                    summary.devianceResiduals, [-0.7424621202458727, 0.7875000000000003], atol=1e-4
+                )
             )
-        )
-        self.assertTrue(
-            np.allclose(
-                summary.pValues,
-                [0.7020630236843428, 0.8866003086182783, 0.9298746994547682],
-                atol=1e-4,
+            self.assertTrue(
+                np.allclose(
+                    summary.pValues,
+                    [0.7020630236843428, 0.8866003086182783, 0.9298746994547682],
+                    atol=1e-4,
+                )
             )
-        )
-        self.assertTrue(
-            np.allclose(
-                summary.tValues,
-                [0.5054502643838291, 0.1800360108036021, -0.11060025272186746],
-                atol=1e-4,
+            self.assertTrue(
+                np.allclose(
+                    summary.tValues,
+                    [0.5054502643838291, 0.1800360108036021, -0.11060025272186746],
+                    atol=1e-4,
+                )
             )
-        )
-        self.assertTrue(np.allclose(summary.explainedVariance, 0.07997500000000031, atol=1e-4))
-        self.assertTrue(np.allclose(summary.meanAbsoluteError, 0.4200000000000002, atol=1e-4))
-        self.assertTrue(np.allclose(summary.meanSquaredError, 0.20212500000000005, atol=1e-4))
-        self.assertTrue(np.allclose(summary.rootMeanSquaredError, 0.44958314025327956, atol=1e-4))
-        self.assertTrue(np.allclose(summary.r2, 0.4427212572373862, atol=1e-4))
-        self.assertTrue(np.allclose(summary.r2adj, -0.6718362282878414, atol=1e-4))
+            self.assertTrue(np.allclose(summary.explainedVariance, 0.07997500000000031, atol=1e-4))
+            self.assertTrue(np.allclose(summary.meanAbsoluteError, 0.4200000000000002, atol=1e-4))
+            self.assertTrue(np.allclose(summary.meanSquaredError, 0.20212500000000005, atol=1e-4))
+            self.assertTrue(
+                np.allclose(summary.rootMeanSquaredError, 0.44958314025327956, atol=1e-4)
+            )
+            self.assertTrue(np.allclose(summary.r2, 0.4427212572373862, atol=1e-4))
+            self.assertTrue(np.allclose(summary.r2adj, -0.6718362282878414, atol=1e-4))
+
+        check_summary()
 
         summary2 = model.evaluate(df)
         self.assertTrue(isinstance(summary2, LinearRegressionSummary))
@@ -318,36 +345,40 @@ class RegressionTestsMixin:
         self.assertEqual(output.columns, expected_cols)
         self.assertEqual(output.count(), 4)
 
-        # Model summary
-        self.assertTrue(model.hasSummary)
+        def check_summary():
+            # Model summary
+            self.assertTrue(model.hasSummary)
+
+            summary = model.summary
+            self.assertIsInstance(summary, GeneralizedLinearRegressionSummary)
+            self.assertIsInstance(summary, GeneralizedLinearRegressionTrainingSummary)
+            self.assertEqual(summary.numIterations, 1)
+            self.assertEqual(summary.numInstances, 4)
+            self.assertEqual(summary.rank, 3)
+            self.assertTrue(
+                np.allclose(
+                    summary.tValues,
+                    [0.3725037662281711, -0.49418209022924164, 2.6589353685797654],
+                    atol=1e-4,
+                ),
+                summary.tValues,
+            )
+            self.assertTrue(
+                np.allclose(
+                    summary.pValues,
+                    [0.7729938686180984, 0.707802691825973, 0.22900885781807023],
+                    atol=1e-4,
+                ),
+                summary.pValues,
+            )
+            self.assertEqual(summary.predictions.columns, expected_cols)
+            self.assertEqual(summary.predictions.count(), 4)
+            self.assertEqual(summary.residuals().columns, ["devianceResiduals"])
+            self.assertEqual(summary.residuals().count(), 4)
+
+        check_summary()
 
         summary = model.summary
-        self.assertIsInstance(summary, GeneralizedLinearRegressionSummary)
-        self.assertIsInstance(summary, GeneralizedLinearRegressionTrainingSummary)
-        self.assertEqual(summary.numIterations, 1)
-        self.assertEqual(summary.numInstances, 4)
-        self.assertEqual(summary.rank, 3)
-        self.assertTrue(
-            np.allclose(
-                summary.tValues,
-                [0.3725037662281711, -0.49418209022924164, 2.6589353685797654],
-                atol=1e-4,
-            ),
-            summary.tValues,
-        )
-        self.assertTrue(
-            np.allclose(
-                summary.pValues,
-                [0.7729938686180984, 0.707802691825973, 0.22900885781807023],
-                atol=1e-4,
-            ),
-            summary.pValues,
-        )
-        self.assertEqual(summary.predictions.columns, expected_cols)
-        self.assertEqual(summary.predictions.count(), 4)
-        self.assertEqual(summary.residuals().columns, ["devianceResiduals"])
-        self.assertEqual(summary.residuals().count(), 4)
-
         summary2 = model.evaluate(df)
         self.assertIsInstance(summary2, GeneralizedLinearRegressionSummary)
         self.assertNotIsInstance(summary2, GeneralizedLinearRegressionTrainingSummary)
@@ -385,13 +416,22 @@ class RegressionTestsMixin:
             .select("label", "features")
         )
 
-        fm = FMRegressor(factorSize=2, maxIter=1, regParam=1.0, seed=1)
+        self.assertEqual(FMRegressor().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
+        fm = FMRegressor(
+            factorSize=2, maxIter=1, regParam=1.0, seed=1, intermediateStorageLevel="DISK_ONLY"
+        )
+        self.assertEqual(fm.getIntermediateStorageLevel(), "DISK_ONLY")
+        fm.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(fm.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        fm.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(fm.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(fm.getFactorSize(), 2)
         self.assertEqual(fm.getMaxIter(), 1)
         self.assertEqual(fm.getRegParam(), 1.0)
         self.assertEqual(fm.getSeed(), 1)
 
         model = fm.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(fm.uid, model.uid)
         self.assertEqual(model.numFeatures, 2)
         self.assertTrue(
@@ -447,18 +487,26 @@ class RegressionTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(DecisionTreeRegressor().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         dt = DecisionTreeRegressor(
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(dt.getIntermediateStorageLevel(), "DISK_ONLY")
+        dt.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(dt.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        dt.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(dt.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(dt.getMaxDepth(), 2)
         self.assertEqual(dt.getSeed(), 1)
         self.assertEqual(dt.getLabelCol(), "label")
         self.assertEqual(dt.getLeafCol(), "leaf")
 
         model = dt.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(dt.uid, model.uid)
         self.assertEqual(model.numFeatures, 2)
         self.assertEqual(model.depth, 2)
@@ -516,13 +564,20 @@ class RegressionTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(GBTRegressor().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         gbt = GBTRegressor(
             maxIter=3,
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "DISK_ONLY")
+        gbt.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        gbt.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(gbt.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(gbt.getMaxIter(), 3)
         self.assertEqual(gbt.getMaxDepth(), 2)
         self.assertEqual(gbt.getSeed(), 1)
@@ -530,6 +585,7 @@ class RegressionTestsMixin:
         self.assertEqual(gbt.getLeafCol(), "leaf")
 
         model = gbt.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(gbt.uid, model.uid)
         self.assertEqual(model.numFeatures, 2)
         self.assertEqual(model.treeWeights, [1.0, 0.1, 0.1])
@@ -614,13 +670,20 @@ class RegressionTestsMixin:
             .sortWithinPartitions("weight")
         )
 
+        self.assertEqual(RandomForestRegressor().getIntermediateStorageLevel(), "MEMORY_AND_DISK")
         rf = RandomForestRegressor(
             numTrees=3,
             maxDepth=2,
             labelCol="label",
             leafCol="leaf",
             seed=1,
+            intermediateStorageLevel="DISK_ONLY",
         )
+        self.assertEqual(rf.getIntermediateStorageLevel(), "DISK_ONLY")
+        rf.setParams(intermediateStorageLevel="MEMORY_ONLY")
+        self.assertEqual(rf.getIntermediateStorageLevel(), "MEMORY_ONLY")
+        rf.setIntermediateStorageLevel("DISK_ONLY")
+        self.assertEqual(rf.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(rf.getNumTrees(), 3)
         self.assertEqual(rf.getMaxDepth(), 2)
         self.assertEqual(rf.getSeed(), 1)
@@ -628,6 +691,7 @@ class RegressionTestsMixin:
         self.assertEqual(rf.getLeafCol(), "leaf")
 
         model = rf.fit(df)
+        self.assertEqual(model.getIntermediateStorageLevel(), "DISK_ONLY")
         self.assertEqual(rf.uid, model.uid)
         self.assertEqual(model.numFeatures, 2)
         self.assertEqual(model.treeWeights, [1.0, 1.0, 1.0])
@@ -685,12 +749,6 @@ class RegressionTests(RegressionTestsMixin, ReusedSQLTestCase):
 
 
 if __name__ == "__main__":
-    from pyspark.ml.tests.test_regression import *  # noqa: F401,F403
+    from pyspark.testing import main
 
-    try:
-        import xmlrunner  # type: ignore[import]
-
-        testRunner = xmlrunner.XMLTestRunner(output="target/test-reports", verbosity=2)
-    except ImportError:
-        testRunner = None
-    unittest.main(testRunner=testRunner, verbosity=2)
+    main()

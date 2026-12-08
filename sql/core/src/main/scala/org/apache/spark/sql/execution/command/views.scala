@@ -25,16 +25,20 @@ import org.json4s.jackson.JsonMethods._
 import org.apache.spark.SparkException
 import org.apache.spark.internal.Logging
 import org.apache.spark.sql.{Row, SparkSession}
-import org.apache.spark.sql.catalyst.{SQLConfHelper, TableIdentifier}
-import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, SchemaEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
+import org.apache.spark.sql.catalyst.{CapturesConfig, SQLConfHelper, TableIdentifier}
+import org.apache.spark.sql.catalyst.analysis.{AnalysisContext, GlobalTempView, LocalTempView, ResolvedIdentifier, ResolvedPersistentView, SchemaEvolution, SchemaUnsupported, ViewSchemaMode, ViewType}
+import org.apache.spark.sql.catalyst.analysis.V2Reference
 import org.apache.spark.sql.catalyst.catalog.{CatalogStorageFormat, CatalogTable, CatalogTableType, TemporaryViewRelation}
 import org.apache.spark.sql.catalyst.expressions.{Alias, Attribute, SubqueryExpression, VariableReference}
-import org.apache.spark.sql.catalyst.plans.logical.{AnalysisOnlyCommand, CreateTempView, CTEInChildren, CTERelationDef, LogicalPlan, Project, View, WithCTE}
+import org.apache.spark.sql.catalyst.plans.logical.{AlterViewAs, AnalysisOnlyCommand, CreateTempView, CreateView, CTEInChildren, CTERelationDef, DefinesView, LogicalPlan, Project, View, WithCTE}
 import org.apache.spark.sql.catalyst.util.CharVarcharUtils
 import org.apache.spark.sql.classic.ClassicConversions.castToImpl
-import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.NamespaceHelper
+import org.apache.spark.sql.connector.catalog.{CatalogManager, CatalogPlugin, Identifier, ViewCatalog}
+import org.apache.spark.sql.connector.catalog.CatalogV2Implicits.{IdentifierHelper, NamespaceHelper}
 import org.apache.spark.sql.errors.QueryCompilationErrors
+import org.apache.spark.sql.execution.datasources.v2.{ChangelogTable, DataSourceV2Relation}
 import org.apache.spark.sql.internal.{SQLConf, StaticSQLConf}
+import org.apache.spark.sql.metricview.logical.{MetricViewPlaceholder, ResolvedMetricView}
 import org.apache.spark.sql.types.{MetadataBuilder, StructType}
 import org.apache.spark.sql.util.SchemaUtils
 import org.apache.spark.util.ArrayImplicits._
@@ -43,6 +47,12 @@ import org.apache.spark.util.ArrayImplicits._
  * Create or replace a view with given query plan. This command will generate some view-specific
  * properties(e.g. view default database, view query output column names) and store them as
  * properties in metastore, if we need to create a permanent view.
+ *
+ * Note: this is the v1 (session catalog) path. Permanent-view checks (no temp-object refs,
+ * no auto-generated aliases, no cycles) run at exec time here because Dataset-built commands
+ * can be constructed with `isAnalyzed=true` and bypass the analyzer's recapture path. The v2
+ * equivalent is [[org.apache.spark.sql.catalyst.plans.logical.CreateView]]; its checks run at
+ * analysis time via [[CheckViewReferences]]. Mirror any new validation in both places.
  *
  * @param name the name of this view.
  * @param userSpecifiedColumns the output column names and optional comments specified by users,
@@ -75,11 +85,13 @@ case class CreateViewCommand(
     viewType: ViewType,
     viewSchemaMode: ViewSchemaMode = SchemaUnsupported,
     isAnalyzed: Boolean = false,
-    referredTempFunctions: Seq[String] = Seq.empty)
+    referredTempFunctions: Seq[String] = Seq.empty,
+    referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
   extends RunnableCommand
   with AnalysisOnlyCommand
   with CTEInChildren
-  with CreateTempView {
+  with CreateTempView
+  with DefinesView {
 
   import ViewHelper._
 
@@ -96,7 +108,10 @@ case class CreateViewCommand(
     copy(
       isAnalyzed = true,
       // Collect the referred temporary functions from AnalysisContext
-      referredTempFunctions = analysisContext.referredTempFunctionNames.toSeq)
+      referredTempFunctions = analysisContext.referredTempFunctionNames.toSeq,
+      // The analyzed plan no longer mentions the variables read by IDENTIFIER clauses.
+      referredTempVariablesUnderIdentifier =
+        analysisContext.referredTempVariableNamesUnderIdentifier.toSeq)
   }
 
   private def isTemporary = viewType == LocalTempView || viewType == GlobalTempView
@@ -110,10 +125,10 @@ case class CreateViewCommand(
     if (userSpecifiedColumns.nonEmpty) {
       if (userSpecifiedColumns.length > analyzedPlan.output.length) {
         throw QueryCompilationErrors.cannotCreateViewNotEnoughColumnsError(
-          name, userSpecifiedColumns.map(_._1), analyzedPlan)
+          name.nameParts, userSpecifiedColumns.map(_._1), analyzedPlan)
       } else if (userSpecifiedColumns.length < analyzedPlan.output.length) {
         throw QueryCompilationErrors.cannotCreateViewTooManyColumnsError(
-          name, userSpecifiedColumns.map(_._1), analyzedPlan)
+          name.nameParts, userSpecifiedColumns.map(_._1), analyzedPlan)
       }
       if (viewSchemaMode == SchemaEvolution) {
         throw SparkException.internalError(
@@ -125,13 +140,26 @@ case class CreateViewCommand(
 
     // When creating a permanent view, not allowed to reference temporary objects.
     // This should be called after `qe.assertAnalyzed()` (i.e., `child` can be resolved)
-    verifyTemporaryObjectsNotExists(isTemporary, name, analyzedPlan, referredTempFunctions)
-    verifyAutoGeneratedAliasesNotExists(analyzedPlan, isTemporary, name)
+    // A variable read via an IDENTIFIER clause is absent from the analyzed plan (the placeholder is
+    // replaced by the evaluated name), so it cannot be rediscovered by scanning `analyzedPlan` --
+    // notably when the IDENTIFIER sits inside a scalar subquery. Pass the recorded names explicitly
+    // so a persisted view still rejects the dependency, honoring
+    // `spark.sql.legacy.allowSessionVariableInPersistedView` like ALTER VIEW.
+    val referredVarsUnderIdentifier =
+      if (sparkSession.sessionState.conf.getConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW)) {
+        Nil
+      } else {
+        referredTempVariablesUnderIdentifier
+      }
+    verifyTemporaryObjectsNotExists(
+      isTemporary, name.nameParts, analyzedPlan, referredTempFunctions,
+      referredVarsUnderIdentifier)
+    verifyAutoGeneratedAliasesNotExists(analyzedPlan, isTemporary, name.nameParts)
 
     SchemaUtils.checkIndeterminateCollationInSchema(plan.schema)
 
     if (viewType == LocalTempView) {
-      val aliasedPlan = aliasPlan(sparkSession, analyzedPlan)
+      val aliasedPlan = aliasPlan(sparkSession, analyzedPlan, userSpecifiedColumns)
       val tableDefinition = createTemporaryViewRelation(
         name,
         sparkSession,
@@ -141,12 +169,13 @@ case class CreateViewCommand(
         analyzedPlan,
         aliasedPlan,
         referredTempFunctions,
-        collation)
+        collation,
+        referredTempVariablesUnderIdentifier = referredTempVariablesUnderIdentifier)
       catalog.createTempView(name.table, tableDefinition, overrideIfExists = replace)
     } else if (viewType == GlobalTempView) {
       val db = sparkSession.sessionState.conf.getConf(StaticSQLConf.GLOBAL_TEMP_DATABASE)
       val viewIdent = TableIdentifier(name.table, Option(db))
-      val aliasedPlan = aliasPlan(sparkSession, analyzedPlan)
+      val aliasedPlan = aliasPlan(sparkSession, analyzedPlan, userSpecifiedColumns)
       val tableDefinition = createTemporaryViewRelation(
         viewIdent,
         sparkSession,
@@ -155,19 +184,22 @@ case class CreateViewCommand(
         originalText,
         analyzedPlan,
         aliasedPlan,
-        referredTempFunctions)
+        referredTempFunctions,
+        referredTempVariablesUnderIdentifier = referredTempVariablesUnderIdentifier)
       catalog.createGlobalTempView(name.table, tableDefinition, overrideIfExists = replace)
     } else if (catalog.tableExists(name)) {
       val tableMetadata = catalog.getTableMetadata(name)
       if (allowExisting) {
         // Handles `CREATE VIEW IF NOT EXISTS v0 AS SELECT ...`. Does nothing when the target view
         // already exists.
-      } else if (tableMetadata.tableType != CatalogTableType.VIEW) {
-        throw QueryCompilationErrors.unsupportedCreateOrReplaceViewOnTableError(name, replace)
+      } else if (!tableMetadata.isViewLike) {
+        throw QueryCompilationErrors.unsupportedCreateOrReplaceViewOnTableError(
+          name.nameParts, replace)
       } else if (replace) {
         // Detect cyclic view reference on CREATE OR REPLACE VIEW.
         val viewIdent = tableMetadata.identifier
-        checkCyclicViewReference(analyzedPlan, Seq(viewIdent), viewIdent)
+        val viewFullIdent = tableMetadata.fullIdent
+        checkCyclicViewReference(analyzedPlan, Seq(viewFullIdent), viewFullIdent)
 
         // uncache the cached data before replacing an exists view
         logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
@@ -176,62 +208,23 @@ case class CreateViewCommand(
         // Handles `CREATE OR REPLACE VIEW v0 AS SELECT ...`
         // Nothing we need to retain from the old view, so just drop and create a new one
         catalog.dropTable(viewIdent, ignoreIfNotExists = false, purge = false)
-        catalog.createTable(prepareTable(sparkSession, analyzedPlan), ignoreIfExists = false)
+        catalog.createTable(
+          prepareTable(
+            sparkSession, name, originalText, analyzedPlan, userSpecifiedColumns, properties,
+            viewSchemaMode, comment, collation), ignoreIfExists = false)
       } else {
         // Handles `CREATE VIEW v0 AS SELECT ...`. Throws exception when the target view already
         // exists.
-        throw QueryCompilationErrors.viewAlreadyExistsError(name)
+        throw QueryCompilationErrors.viewAlreadyExistsError(name.nameParts)
       }
     } else {
       // Create the view if it doesn't exist.
-      catalog.createTable(prepareTable(sparkSession, analyzedPlan), ignoreIfExists = allowExisting)
+      catalog.createTable(
+        prepareTable(
+          sparkSession, name, originalText, analyzedPlan, userSpecifiedColumns, properties,
+          viewSchemaMode, comment, collation), ignoreIfExists = allowExisting)
     }
     Seq.empty[Row]
-  }
-
-  /**
-   * If `userSpecifiedColumns` is defined, alias the analyzed plan to the user specified columns,
-   * else return the analyzed plan directly.
-   */
-  private def aliasPlan(session: SparkSession, analyzedPlan: LogicalPlan): LogicalPlan = {
-    if (userSpecifiedColumns.isEmpty) {
-      analyzedPlan
-    } else {
-      val projectList = analyzedPlan.output.zip(userSpecifiedColumns).map {
-        case (attr, (colName, None)) => Alias(attr, colName)()
-        case (attr, (colName, Some(colComment))) =>
-          val meta = new MetadataBuilder().putString("comment", colComment).build()
-          Alias(attr, colName)(explicitMetadata = Some(meta))
-      }
-      session.sessionState.executePlan(Project(projectList, analyzedPlan)).analyzed
-    }
-  }
-
-  /**
-   * Returns a [[CatalogTable]] that can be used to save in the catalog. Generate the view-specific
-   * properties(e.g. view default database, view query output column names) and store them as
-   * properties in the CatalogTable, and also creates the proper schema for the view.
-   */
-  private def prepareTable(session: SparkSession, analyzedPlan: LogicalPlan): CatalogTable = {
-    if (originalText.isEmpty) {
-      throw QueryCompilationErrors.createPersistedViewFromDatasetAPINotAllowedError()
-    }
-    val aliasedSchema = CharVarcharUtils.getRawSchema(
-      aliasPlan(session, analyzedPlan).schema, session.sessionState.conf)
-    val newProperties = generateViewProperties(
-      properties, session, analyzedPlan.schema.fieldNames, aliasedSchema.fieldNames, viewSchemaMode)
-
-    CatalogTable(
-      identifier = name,
-      tableType = CatalogTableType.VIEW,
-      storage = CatalogStorageFormat.empty,
-      schema = aliasedSchema,
-      properties = newProperties,
-      viewOriginalText = originalText,
-      viewText = originalText,
-      comment = comment,
-      collation = collation
-    )
   }
 
   override def withCTEDefs(cteDefs: Seq[CTERelationDef]): LogicalPlan = {
@@ -245,6 +238,12 @@ case class CreateViewCommand(
  * this command will try to alter a temporary view first, if view not exist, try permanent view
  * next, if still not exist, throw an exception.
  *
+ * Note: this is the v1 (session catalog) path. Permanent-view checks (no temp-object refs,
+ * no auto-generated aliases, no cycles) run at exec time here because Dataset-built commands
+ * can be constructed with `isAnalyzed=true` and bypass the analyzer's recapture path. The v2
+ * equivalent is [[org.apache.spark.sql.catalyst.plans.logical.AlterViewAs]]; its checks run at
+ * analysis time via [[CheckViewReferences]]. Mirror any new validation in both places.
+ *
  * @param name the name of this view.
  * @param originalText the original SQL text of this view. Note that we can only alter a view by
  *                     SQL API, which means we always have originalText.
@@ -256,8 +255,9 @@ case class AlterViewAsCommand(
     originalText: String,
     query: LogicalPlan,
     isAnalyzed: Boolean = false,
-    referredTempFunctions: Seq[String] = Seq.empty)
-  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren {
+    referredTempFunctions: Seq[String] = Seq.empty,
+    referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
+  extends RunnableCommand with AnalysisOnlyCommand with CTEInChildren with DefinesView {
 
   import ViewHelper._
 
@@ -273,13 +273,27 @@ case class AlterViewAsCommand(
     copy(
       isAnalyzed = true,
       // Collect the referred temporary functions from AnalysisContext
-      referredTempFunctions = analysisContext.referredTempFunctionNames.toSeq)
+      referredTempFunctions = analysisContext.referredTempFunctionNames.toSeq,
+      // The analyzed plan no longer mentions the variables read by IDENTIFIER clauses.
+      referredTempVariablesUnderIdentifier =
+        analysisContext.referredTempVariableNamesUnderIdentifier.toSeq)
   }
 
   override def run(session: SparkSession): Seq[Row] = {
     val isTemporary = session.sessionState.catalog.isTempView(name)
-    verifyTemporaryObjectsNotExists(isTemporary, name, query, referredTempFunctions)
-    verifyAutoGeneratedAliasesNotExists(query, isTemporary, name)
+    // As in CREATE VIEW, a persisted view may not depend on a session variable read via an
+    // IDENTIFIER clause. `spark.sql.legacy.allowSessionVariableInPersistedView` relaxes this, and
+    // it must be honored here too so ALTER VIEW is consistent with CREATE VIEW.
+    val referredVarsUnderIdentifier =
+      if (session.sessionState.conf.getConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW)) {
+        Nil
+      } else {
+        referredTempVariablesUnderIdentifier
+      }
+    verifyTemporaryObjectsNotExists(
+      isTemporary, name.nameParts, query, referredTempFunctions,
+      referredVarsUnderIdentifier)
+    verifyAutoGeneratedAliasesNotExists(query, isTemporary, name.nameParts)
     SchemaUtils.checkIndeterminateCollationInSchema(query.schema)
     if (isTemporary) {
       alterTemporaryView(session, query)
@@ -304,7 +318,8 @@ case class AlterViewAsCommand(
       Some(originalText),
       analyzedPlan,
       aliasedPlan = analyzedPlan,
-      referredTempFunctions)
+      referredTempFunctions,
+      referredTempVariablesUnderIdentifier = referredTempVariablesUnderIdentifier)
     session.sessionState.catalog.alterTempViewDefinition(name, tableDefinition)
   }
 
@@ -313,7 +328,8 @@ case class AlterViewAsCommand(
 
     // Detect cyclic view reference on ALTER VIEW.
     val viewIdent = viewMeta.identifier
-    checkCyclicViewReference(analyzedPlan, Seq(viewIdent), viewIdent)
+    val viewFullIdent = viewMeta.fullIdent
+    checkCyclicViewReference(analyzedPlan, Seq(viewFullIdent), viewFullIdent)
 
     logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
     CommandUtils.uncacheTableOrView(session, viewIdent)
@@ -371,12 +387,27 @@ case class AlterViewSchemaBindingCommand(name: TableIdentifier, viewSchemaMode: 
     logDebug(s"Try to uncache ${viewIdent.quotedString} before replacing.")
     CommandUtils.uncacheTableOrView(session, viewIdent)
 
+    // EVOLUTION views no longer store query column names, but names written by older versions
+    // can remain, and may be stale if a schema sync from before SPARK-62261 kept them. Rebuild
+    // such names from the schema when their count differs; names with a matching count may
+    // belong to a column list, so keep them (see the TODO in ViewSyncSchemaToMetaStore).
+    val schemaFieldNames = viewMeta.schema.fieldNames
+    val storedColumnNames = viewMeta.viewQueryColumnNames
+    val queryColumnNames =
+      if (viewMeta.viewSchemaMode == SchemaEvolution && storedColumnNames.nonEmpty &&
+          storedColumnNames.length != schemaFieldNames.length) {
+        schemaFieldNames
+      } else {
+        storedColumnNames.toArray
+      }
+
     val newProperties = generateViewProperties(
       viewMeta.properties,
       session,
-      viewMeta.viewQueryColumnNames.toArray,
-      viewMeta.schema.fieldNames,
-      viewSchemaMode)
+      queryColumnNames,
+      schemaFieldNames,
+      viewSchemaMode,
+      captureNewPath = false)
 
     val updatedViewMeta = viewMeta.copy(properties = newProperties)
 
@@ -413,37 +444,7 @@ case class ShowViewsCommand(
   }
 }
 
-object ViewHelper extends SQLConfHelper with Logging {
-
-  private val configPrefixDenyList = Seq(
-    SQLConf.MAX_NESTED_VIEW_DEPTH.key,
-    "spark.sql.optimizer.",
-    "spark.sql.codegen.",
-    "spark.sql.execution.",
-    "spark.sql.shuffle.",
-    "spark.sql.adaptive.",
-    // ignore optimization configs used in `RelationConversions`
-    "spark.sql.hive.convertMetastoreParquet",
-    "spark.sql.hive.convertMetastoreOrc",
-    "spark.sql.hive.convertInsertingPartitionedTable",
-    "spark.sql.hive.convertInsertingUnpartitionedTable",
-    "spark.sql.hive.convertMetastoreCtas",
-    SQLConf.ADDITIONAL_REMOTE_REPOSITORIES.key)
-
-  private val configAllowList = Seq(
-    SQLConf.DISABLE_HINTS.key
-  )
-
-  /**
-   * Capture view config either of:
-   * 1. exists in allowList
-   * 2. do not exists in denyList
-   */
-  private def shouldCaptureConfig(key: String): Boolean = {
-    configAllowList.exists(prefix => key.equals(prefix)) ||
-      !configPrefixDenyList.exists(prefix => key.startsWith(prefix))
-  }
-
+object ViewHelper extends SQLConfHelper with Logging with CapturesConfig {
   import CatalogTable._
 
   /**
@@ -469,34 +470,6 @@ object ViewHelper extends SQLConfHelper with Logging {
     properties.filterNot { case (key, _) =>
       key.startsWith(VIEW_QUERY_OUTPUT_PREFIX)
     }
-  }
-
-  /**
-   * Get all configurations that are modifiable and should be captured.
-   */
-  def getModifiedConf(conf: SQLConf): Map[String, String] = {
-    conf.getAllConfs.filter { case (k, _) =>
-      conf.isModifiable(k) && shouldCaptureConfig(k)
-    }
-  }
-
-  /**
-   * Convert the view SQL configs to `properties`.
-   */
-  private def sqlConfigsToProps(conf: SQLConf): Map[String, String] = {
-    val modifiedConfs = getModifiedConf(conf)
-    // Some configs have dynamic default values, such as SESSION_LOCAL_TIMEZONE whose
-    // default value relies on the JVM system timezone. We need to always capture them to
-    // to make sure we apply the same configs when reading the view.
-    val alwaysCaptured = Seq(SQLConf.SESSION_LOCAL_TIMEZONE)
-      .filter(c => !modifiedConfs.contains(c.key))
-      .map(c => (c.key, conf.getConf(c)))
-
-    val props = new mutable.HashMap[String, String]
-    for ((key, value) <- modifiedConfs ++ alwaysCaptured) {
-      props.put(s"$VIEW_SQL_CONFIG_PREFIX$key", value)
-    }
-    props.toMap
   }
 
   /**
@@ -545,6 +518,13 @@ object ViewHelper extends SQLConfHelper with Logging {
   }
 
   /**
+   * Remove the frozen resolution path from `properties` so it can be recomputed.
+   */
+  private def removeResolutionPath(properties: Map[String, String]): Map[String, String] = {
+    properties.filterNot { case (key, _) => key == VIEW_RESOLUTION_PATH }
+  }
+
+  /**
    * Remove the temporary object names in `properties`.
    */
   private def removeReferredTempNames(properties: Map[String, String]): Map[String, String] = {
@@ -568,6 +548,9 @@ object ViewHelper extends SQLConfHelper with Logging {
    * @param properties the `properties` in CatalogTable.
    * @param session the spark session.
    * @param analyzedPlan the analyzed logical plan that represents the child of a view.
+   * @param stripSystemSessionFromStoredPath when true (persisted views), omit `system.session`
+   *                                           from [[VIEW_RESOLUTION_PATH]]; temporary views keep
+   *                                           it so nested temp resolution still works.
    * @return new view properties including view default database and query column names properties.
    */
   def generateViewProperties(
@@ -578,7 +561,9 @@ object ViewHelper extends SQLConfHelper with Logging {
       viewSchemaMode: ViewSchemaMode,
       tempViewNames: Seq[Seq[String]] = Seq.empty,
       tempFunctionNames: Seq[String] = Seq.empty,
-      tempVariableNames: Seq[Seq[String]] = Seq.empty): Map[String, String] = {
+      tempVariableNames: Seq[Seq[String]] = Seq.empty,
+      stripSystemSessionFromStoredPath: Boolean = true,
+      captureNewPath: Boolean = true): Map[String, String] = {
 
     val conf = session.sessionState.conf
 
@@ -586,15 +571,44 @@ object ViewHelper extends SQLConfHelper with Logging {
     // names.
     SchemaUtils.checkColumnNameDuplication(fieldNames.toImmutableArraySeq, conf.resolver)
 
+    val queryColumnNameProps = if (viewSchemaMode == SchemaEvolution) {
+      // If the view schema mode is SCHEMA EVOLUTION, we can avoid generating the query output
+      // column names as table properties, and always use view schema as they are always same
+      Seq()
+    } else {
+      generateQueryColumnNames(queryOutput.toImmutableArraySeq)
+    }
+
     // Generate the view default catalog and namespace, as well as captured SQL configs.
     val manager = session.sessionState.catalogManager
-    removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties))) ++
+    // Capture the effective resolution path at view creation time so the view body
+    // resolves with the same path regardless of the caller's session path later.
+    // When captureNewPath is false (e.g. ALTER VIEW SCHEMA BINDING), preserve the
+    // existing frozen path instead of overwriting with the current session path.
+    val resolutionPathProps = if (captureNewPath) {
+      val expandedPathEntries = CatalogManager.pathEntriesForPersistence(
+        manager, conf, stripSession = stripSystemSessionFromStoredPath)
+      if (expandedPathEntries.nonEmpty) {
+        Map(VIEW_RESOLUTION_PATH -> CatalogManager.serializePathEntries(expandedPathEntries))
+      } else {
+        Map.empty[String, String]
+      }
+    } else {
+      properties.get(VIEW_RESOLUTION_PATH) match {
+        case Some(v) => Map(VIEW_RESOLUTION_PATH -> v)
+        case None => Map.empty[String, String]
+      }
+    }
+
+    removeResolutionPath(
+      removeReferredTempNames(removeSQLConfigs(removeQueryColumnNames(properties)))) ++
       catalogAndNamespaceToProps(
         manager.currentCatalog.name, manager.currentNamespace.toImmutableArraySeq) ++
-      sqlConfigsToProps(conf) ++
-      generateQueryColumnNames(queryOutput.toImmutableArraySeq) ++
+      sqlConfigsToProps(conf, VIEW_SQL_CONFIG_PREFIX) ++
+      queryColumnNameProps ++
       referredTempNamesToProps(tempViewNames, tempFunctionNames, tempVariableNames) ++
-      viewSchemaModeToProps(viewSchemaMode)
+      viewSchemaModeToProps(viewSchemaMode) ++
+      resolutionPathProps
   }
 
   /**
@@ -611,33 +625,40 @@ object ViewHelper extends SQLConfHelper with Logging {
    *
    * @param plan the logical plan we detect cyclic view references from.
    * @param path the path between the altered view and current node.
-   * @param viewIdent the table identifier of the altered view, we compare two views by the
-   *                  `desc.identifier`.
+   * @param viewIdent the full multi-part identifier of the altered view. We compare two views by
+   *                  `desc.fullIdent` so multi-level namespaces (v2 catalogs) are distinguished.
    */
   def checkCyclicViewReference(
       plan: LogicalPlan,
-      path: Seq[TableIdentifier],
-      viewIdent: TableIdentifier): Unit = {
-    plan match {
-      case v: View =>
-        val ident = v.desc.identifier
+      path: Seq[Seq[String]],
+      viewIdent: Seq[String]): Unit = {
+    // A metric view read by the plan is a `ResolvedMetricView`, or a `MetricViewPlaceholder`
+    // when it is the source of another metric view, not a `View`.
+    val viewRef = plan match {
+      case v: View => Some(v.desc.fullIdent)
+      case mv: ResolvedMetricView => Some(mv.identifier)
+      case mv: MetricViewPlaceholder => Some(mv.metadata.fullIdent)
+      case _ => None
+    }
+    viewRef match {
+      case Some(ident) =>
         val newPath = path :+ ident
         // If the table identifier equals to the `viewIdent`, current view node is the same with
         // the altered view. We detect a view reference cycle, should throw an AnalysisException.
         if (ident == viewIdent) {
           throw QueryCompilationErrors.recursiveViewDetectedError(viewIdent, newPath)
         } else {
-          v.children.foreach { child =>
+          plan.children.foreach { child =>
             checkCyclicViewReference(child, newPath, viewIdent)
           }
         }
-      case _ =>
+      case None =>
         plan.children.foreach(child => checkCyclicViewReference(child, path, viewIdent))
     }
 
-    // Detect cyclic references from subqueries.
+    // Detect cyclic references from subqueries nested in expressions.
     plan.expressions.foreach { expr =>
-      expr match {
+      expr.foreach {
         case s: SubqueryExpression =>
           checkCyclicViewReference(s.plan, path, viewIdent)
         case _ => // Do nothing.
@@ -646,12 +667,13 @@ object ViewHelper extends SQLConfHelper with Logging {
   }
 
   def verifyAutoGeneratedAliasesNotExists(
-      child: LogicalPlan, isTemporary: Boolean, name: TableIdentifier): Unit = {
+      child: LogicalPlan, isTemporary: Boolean, viewNameParts: Seq[String]): Unit = {
     if (!isTemporary && !conf.allowAutoGeneratedAliasForView) {
       child.output.foreach { attr =>
         if (attr.metadata.contains("__autoGeneratedAlias")) {
           throw QueryCompilationErrors
-            .notAllowedToCreatePermanentViewWithoutAssigningAliasForExpressionError(name, attr)
+            .notAllowedToCreatePermanentViewWithoutAssigningAliasForExpressionError(
+              viewNameParts, attr)
         }
       }
     }
@@ -662,24 +684,29 @@ object ViewHelper extends SQLConfHelper with Logging {
    */
   def verifyTemporaryObjectsNotExists(
       isTemporary: Boolean,
-      name: TableIdentifier,
+      viewNameParts: Seq[String],
       child: LogicalPlan,
-      referredTempFunctions: Seq[String]): Unit = {
+      referredTempFunctions: Seq[String],
+      referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty): Unit = {
     import org.apache.spark.sql.connector.catalog.CatalogV2Implicits._
     if (!isTemporary) {
       val tempViews = collectTemporaryViews(child)
       tempViews.foreach { nameParts =>
         throw QueryCompilationErrors.notAllowedToCreatePermanentViewByReferencingTempViewError(
-          name, nameParts.quoted)
+          viewNameParts, nameParts.quoted)
       }
       referredTempFunctions.foreach { funcName =>
         throw QueryCompilationErrors.notAllowedToCreatePermanentViewByReferencingTempFuncError(
-          name, funcName)
+          viewNameParts, funcName)
       }
-      val tempVars = collectTemporaryVariables(child)
+      // Variables read only by an IDENTIFIER clause are not present in `child` (the placeholder is
+      // replaced by the plan built from the evaluated name), so they are collected during the
+      // analysis and passed in separately.
+      val tempVars =
+        (collectTemporaryVariables(child) ++ referredTempVariablesUnderIdentifier).distinct
       tempVars.foreach { nameParts =>
         throw QueryCompilationErrors.notAllowedToCreatePermanentViewByReferencingTempVarError(
-          name.nameParts, nameParts)
+          viewNameParts, nameParts)
       }
     }
   }
@@ -744,7 +771,9 @@ object ViewHelper extends SQLConfHelper with Logging {
       analyzedPlan: LogicalPlan,
       aliasedPlan: LogicalPlan,
       referredTempFunctions: Seq[String],
-      collation: Option[String] = None): TemporaryViewRelation = {
+      collation: Option[String] = None,
+      referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty)
+    : TemporaryViewRelation = {
     val rawTempView = getRawTempView(name.table)
     val uncache = rawTempView.map { r =>
       needsToUncache(r, aliasedPlan)
@@ -756,7 +785,7 @@ object ViewHelper extends SQLConfHelper with Logging {
       if (!storeAnalyzedPlanForView) {
         // Skip cyclic check because when stored analyzed plan for view, the depended
         // view is already converted to the underlying tables. So no cyclic views.
-        checkCyclicViewReference(analyzedPlan, Seq(name), name)
+        checkCyclicViewReference(analyzedPlan, Seq(name.nameParts), name.nameParts)
       }
       CommandUtils.uncacheTableOrView(session, name)
     }
@@ -779,11 +808,25 @@ object ViewHelper extends SQLConfHelper with Logging {
           aliasedPlan.schema,
           originalText.get,
           referredTempFunctions,
-          defaultCollation))
+          defaultCollation,
+          referredTempVariablesUnderIdentifier))
     } else {
       TemporaryViewRelation(
         prepareTemporaryViewStoringAnalyzedPlan(name, aliasedPlan, defaultCollation),
-        Some(aliasedPlan))
+        Some(prepareTemporaryViewPlan(name, aliasedPlan)))
+    }
+  }
+
+  private def prepareTemporaryViewPlan(
+      viewName: TableIdentifier,
+      plan: LogicalPlan): LogicalPlan = {
+    plan transform {
+      case r: DataSourceV2Relation
+          if r.catalog.isDefined && r.identifier.isDefined && r.timeTravelSpec.isEmpty =>
+        r.table match {
+          case changelog: ChangelogTable if changelog.isBounded => r
+          case _ => V2Reference.createForTempView(r, viewName.nameParts)
+        }
     }
   }
 
@@ -813,15 +856,26 @@ object ViewHelper extends SQLConfHelper with Logging {
       viewSchema: StructType,
       originalText: String,
       tempFunctions: Seq[String],
-      collation: Option[String]): CatalogTable = {
+      collation: Option[String],
+      referredTempVariablesUnderIdentifier: Seq[Seq[String]] = Seq.empty): CatalogTable = {
 
     val tempViews = collectTemporaryViews(analyzedPlan)
-    val tempVariables = collectTemporaryVariables(analyzedPlan)
+    // `analyzedPlan` no longer mentions the variables an IDENTIFIER clause read, so those are
+    // collected during the analysis instead (see `AnalysisContext`).
+    val tempVariables =
+      (collectTemporaryVariables(analyzedPlan) ++ referredTempVariablesUnderIdentifier).distinct
     // TBLPROPERTIES is not allowed for temporary view, so we don't use it for
     // generating temporary view properties
     val newProperties = generateViewProperties(
-      Map.empty, session, analyzedPlan.schema.fieldNames, viewSchema.fieldNames, SchemaUnsupported,
-      tempViews, tempFunctions, tempVariables)
+      Map.empty,
+      session,
+      analyzedPlan.schema.fieldNames,
+      viewSchema.fieldNames,
+      SchemaUnsupported,
+      tempViews,
+      tempFunctions,
+      tempVariables,
+      stripSystemSessionFromStoredPath = false)
 
     CatalogTable(
       identifier = viewName,
@@ -849,5 +903,155 @@ object ViewHelper extends SQLConfHelper with Logging {
       schema = analyzedPlan.schema,
       properties = Map((VIEW_STORING_ANALYZED_PLAN, "true")),
       collation = collation)
+  }
+
+
+  /**
+   * Returns a [[CatalogTable]] that can be used to save in the catalog. Generate the view-specific
+   * properties(e.g. view default database, view query output column names) and store them as
+   * properties in the CatalogTable, and also creates the proper schema for the view.
+   */
+  def prepareTable(
+      session: SparkSession,
+      name: TableIdentifier,
+      originalText: Option[String],
+      analyzedPlan: LogicalPlan,
+      userSpecifiedColumns: Seq[(String, Option[String])],
+      properties: Map[String, String],
+      viewSchemaMode: ViewSchemaMode,
+      comment: Option[String],
+      collation: Option[String],
+      isMetricView: Boolean = false): CatalogTable = {
+    if (originalText.isEmpty) {
+      throw QueryCompilationErrors.createPersistedViewFromDatasetAPINotAllowedError()
+    }
+    // For metric views, preserve the per-column metadata (`metric_view.type` / `metric_view.expr`)
+    // that the analyzer attaches to each dimension/measure `Alias`, even when the user supplies
+    // column names with comments.
+    val aliasedSchema = CharVarcharUtils.getRawSchema(
+      aliasPlan(session, analyzedPlan, userSpecifiedColumns, retainMetadata = isMetricView).schema,
+      session.sessionState.conf)
+    val newProperties = generateViewProperties(
+      properties, session, analyzedPlan.schema.fieldNames, aliasedSchema.fieldNames, viewSchemaMode)
+
+    val tableType = if (isMetricView) CatalogTableType.METRIC_VIEW else CatalogTableType.VIEW
+
+    CatalogTable(
+      identifier = name,
+      tableType = tableType,
+      storage = CatalogStorageFormat.empty,
+      schema = aliasedSchema,
+      properties = newProperties,
+      viewOriginalText = originalText,
+      viewText = originalText,
+      comment = comment,
+      collation = collation
+    )
+  }
+
+  /**
+   * If `userSpecifiedColumns` is defined, alias the analyzed plan to the user specified columns,
+   * else return the analyzed plan directly.
+   *
+   * When `retainMetadata` is true, any existing column metadata on the analyzed attribute
+   * (for example the `metric_view.type` / `metric_view.expr` keys the analyzer attaches to
+   * metric-view columns) is preserved in the re-aliased projection. The no-comment branch
+   * already preserves `attr.metadata` transitively via `child.metadata` on the new `Alias`;
+   * the comment branch needs an explicit merge because it sets `explicitMetadata` to a
+   * freshly constructed metadata object.
+   */
+  def aliasPlan(
+      session: SparkSession,
+      analyzedPlan: LogicalPlan,
+      userSpecifiedColumns: Seq[(String, Option[String])],
+      retainMetadata: Boolean = false): LogicalPlan = {
+    if (userSpecifiedColumns.isEmpty) {
+      analyzedPlan
+    } else {
+      val projectList = analyzedPlan.output.zip(userSpecifiedColumns).map {
+        case (attr, (colName, None)) => Alias(attr, colName)()
+        case (attr, (colName, Some(colComment))) =>
+          val builder = new MetadataBuilder()
+          if (retainMetadata) {
+            builder.withMetadata(attr.metadata)
+          }
+          val meta = builder.putString("comment", colComment).build()
+          Alias(attr, colName)(explicitMetadata = Some(meta))
+      }
+      session.sessionState.executePlan(Project(projectList, analyzedPlan)).analyzed
+    }
+  }
+}
+
+/**
+ * Post-analysis check for v2 CREATE VIEW / ALTER VIEW. First rejects catalogs that do not
+ * implement [[ViewCatalog]] with `MISSING_CATALOG_ABILITY.VIEWS` -- we do this before the
+ * temp-object and auto-alias checks so a catalog that cannot host views at all surfaces the
+ * correct root cause instead of a misleading "references temp" error. Then rejects permanent
+ * views that reference temporary objects and view bodies with auto-generated aliases.
+ * `referredTempFunctions` is captured by the command's `markAsAnalyzed` before this rule runs.
+ * The v1 counterparts [[CreateViewCommand]] and [[AlterViewAsCommand]] keep their existing
+ * exec-time checks -- Dataset-built commands bypass the analyzer's re-capture path, so the
+ * exec-time safety net must stay for v1.
+ */
+object CheckViewReferences extends (LogicalPlan => Unit) {
+  import ViewHelper._
+
+  // Extract (catalog, identifier) for the two resolved shapes view commands reach us with:
+  // `ResolvedIdentifier` for CREATE VIEW, `ResolvedPersistentView` for ALTER VIEW. Other shapes
+  // are an analyzer bug.
+  private def catalogAndIdent(resolved: LogicalPlan): (CatalogPlugin, Identifier) =
+    resolved match {
+      case ri: ResolvedIdentifier => (ri.catalog, ri.identifier)
+      case rpv: ResolvedPersistentView => (rpv.catalog, rpv.identifier)
+      case other =>
+        throw SparkException.internalError(
+          s"Unexpected child of view command: ${other.getClass.getName}")
+    }
+
+  private def fullIdentFor(resolved: LogicalPlan): Seq[String] = {
+    val (catalog, ident) = catalogAndIdent(resolved)
+    catalog.name() +: ident.asMultipartIdentifier
+  }
+
+  // Fail fast if the catalog cannot host views. Gate non-ViewCatalog plugins here so callers
+  // get the VIEWS-specific error rather than a generic cast failure later.
+  private def requireViewCatalog(resolved: LogicalPlan): Unit = {
+    val (catalog, _) = catalogAndIdent(resolved)
+    if (!catalog.isInstanceOf[ViewCatalog]) {
+      throw QueryCompilationErrors.missingCatalogViewsAbilityError(catalog)
+    }
+  }
+
+  override def apply(plan: LogicalPlan): Unit = plan.foreach {
+    case cv: CreateView if cv.isAnalyzed =>
+      requireViewCatalog(cv.child)
+      val fullIdent = fullIdentFor(cv.child)
+      // A persisted view may not depend on a session variable read via an IDENTIFIER clause;
+      // `spark.sql.legacy.allowSessionVariableInPersistedView` relaxes this, matching the v1 path.
+      verifyTemporaryObjectsNotExists(
+        isTemporary = false, fullIdent, cv.query, cv.referredTempFunctions,
+        if (SQLConf.get.getConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW)) Nil
+        else cv.referredTempVariablesUnderIdentifier)
+      verifyAutoGeneratedAliasesNotExists(cv.query, isTemporary = false, fullIdent)
+      // Cycles can only form when REPLACE'ing an existing view; a plain CREATE against an
+      // existing view fails earlier with `viewAlreadyExistsError` and against a non-existent
+      // view has nothing to cycle with.
+      if (cv.replace) {
+        checkCyclicViewReference(cv.query, Seq(fullIdent), fullIdent)
+      }
+
+    case av: AlterViewAs if av.isAnalyzed =>
+      // `RelationResolution.lookupTableOrView(identifier, viewOnly = true)` rejects catalogs
+      // without view support for `UnresolvedView`, so no capability check is needed here.
+      val fullIdent = fullIdentFor(av.child)
+      verifyTemporaryObjectsNotExists(
+        isTemporary = false, fullIdent, av.query, av.referredTempFunctions,
+        if (SQLConf.get.getConf(SQLConf.VARIABLES_UNDER_IDENTIFIER_IN_VIEW)) Nil
+        else av.referredTempVariablesUnderIdentifier)
+      verifyAutoGeneratedAliasesNotExists(av.query, isTemporary = false, fullIdent)
+      checkCyclicViewReference(av.query, Seq(fullIdent), fullIdent)
+
+    case _ =>
   }
 }

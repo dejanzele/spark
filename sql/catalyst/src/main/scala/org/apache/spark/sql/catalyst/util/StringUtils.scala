@@ -17,11 +17,14 @@
 
 package org.apache.spark.sql.catalyst.util
 
+import java.util.Locale
 import java.util.regex.{Pattern, PatternSyntaxException}
+
+import scala.collection.mutable.ArrayBuffer
 
 import org.apache.commons.text.similarity.LevenshteinDistance
 
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys._
 import org.apache.spark.sql.catalyst.analysis.UnresolvedAttribute
 import org.apache.spark.sql.errors.QueryCompilationErrors
@@ -43,13 +46,13 @@ object StringUtils extends Logging {
    * @return the equivalent Java regular expression of the pattern
    */
   def escapeLikeRegex(pattern: String, escapeChar: Char): String = {
-    val in = pattern.iterator
+    val in = pattern.codePoints().iterator()
     val out = new StringBuilder()
 
     while (in.hasNext) {
-      in.next() match {
+      in.nextInt() match {
         case c1 if c1 == escapeChar && in.hasNext =>
-          val c = in.next()
+          val c = in.nextInt()
           c match {
             case '_' | '%' => out ++= Pattern.quote(Character.toString(c))
             case c if c == escapeChar => out ++= Pattern.quote(Character.toString(c))
@@ -149,5 +152,195 @@ object StringUtils extends Logging {
         super.toString
       }
     }
+  }
+
+  /**
+   * Removes comments from a SQL command. Visible for testing only.
+   * @param command The SQL command to remove comments from.
+   * @param replaceWithWhitespace If true, replaces the comment with whitespace instead of
+   *                              stripping them in order to ensure query length and character
+   *                              positions are preserved.
+   */
+  protected[util] def stripComment(
+      command: String, replaceWithWhitespace: Boolean = false): String = {
+    // Important characters
+    val SINGLE_QUOTE = '\''
+    val DOUBLE_QUOTE = '"'
+    val BACKTICK = '`'
+    val BACKSLASH = '\\'
+    val HYPHEN = '-'
+    val NEWLINE = '\n'
+    val STAR = '*'
+    val SLASH = '/'
+
+    // Possible states
+    object Quote extends Enumeration {
+      type State = Value
+      val InSingleQuote, InDoubleQuote, InComment, InBacktick, NoQuote, InBracketedComment = Value
+    }
+    import Quote._
+
+    var curState = NoQuote
+    var curIdx = 0
+    val singleCommand = new StringBuilder()
+
+    val skipNextCharacter = () => {
+      curIdx += 1
+      // Optionally append whitespace when skipping next character
+      if (replaceWithWhitespace) {
+        singleCommand.append(" ")
+      }
+    }
+
+    while (curIdx < command.length) {
+      var curChar = command.charAt(curIdx)
+      var appendCharacter = true
+
+      (curState, curChar) match {
+        case (InBracketedComment, STAR) =>
+          val nextIdx = curIdx + 1
+          if (nextIdx < command.length && command.charAt(nextIdx) == SLASH) {
+            curState = NoQuote
+            skipNextCharacter()
+          }
+          appendCharacter = false
+        case (InComment, NEWLINE) =>
+          curState = NoQuote
+        case (InComment, _) =>
+          appendCharacter = false
+        case (InBracketedComment, _) =>
+          appendCharacter = false
+        case (NoQuote, HYPHEN) =>
+          val nextIdx = curIdx + 1
+          if (nextIdx < command.length && command.charAt(nextIdx) == HYPHEN) {
+            appendCharacter = false
+            skipNextCharacter()
+            curState = InComment
+          }
+        case (NoQuote, DOUBLE_QUOTE) => curState = InDoubleQuote
+        case (NoQuote, SINGLE_QUOTE) => curState = InSingleQuote
+        case (NoQuote, BACKTICK) => curState = InBacktick
+        case (NoQuote, SLASH) =>
+          val nextIdx = curIdx + 1
+          if (nextIdx < command.length && command.charAt(nextIdx) == STAR) {
+            appendCharacter = false
+            skipNextCharacter()
+            curState = InBracketedComment
+          }
+        case (InSingleQuote, SINGLE_QUOTE) => curState = NoQuote
+        case (InDoubleQuote, DOUBLE_QUOTE) => curState = NoQuote
+        case (InBacktick, BACKTICK) => curState = NoQuote
+        case (InDoubleQuote | InSingleQuote, BACKSLASH) =>
+          // This is to make sure we are handling \" or \' within "" or '' correctly.
+          // For example, select "\"--hello--\""
+          val nextIdx = curIdx + 1
+          if (nextIdx < command.length) {
+            singleCommand.append(curChar)
+            curIdx = nextIdx
+            curChar = command.charAt(curIdx)
+          }
+        case (_, _) => ()
+      }
+
+      if (appendCharacter) {
+        singleCommand.append(curChar)
+      } else if (replaceWithWhitespace) {
+        singleCommand.append(" ")
+      }
+      curIdx += 1
+    }
+
+    singleCommand.toString()
+  }
+
+  /**
+   * Check if query is SQL Script.
+   *
+   * @param query The query string.
+   */
+  def isSqlScript(query: String): Boolean = {
+    val cleanText = stripComment(query).trim.toUpperCase(Locale.ROOT)
+    // SQL Stored Procedure body, specified during procedure creation, is also a SQL Script.
+    (cleanText.startsWith("BEGIN") && (cleanText.endsWith("END") ||
+      cleanText.endsWith("END;"))) || isCreateSqlStoredProcedureText(cleanText)
+  }
+
+  /**
+   * Check if text is create SQL Stored Procedure command.
+   *
+   * @param cleanText The query text, already stripped of comments and capitalized
+   */
+  private def isCreateSqlStoredProcedureText(cleanText: String): Boolean = {
+    import scala.util.matching.Regex
+
+    val pattern: Regex =
+      """(?s)^CREATE\s+(OR\s+REPLACE\s+)?PROCEDURE\s+\w+\s*\(.*?\).*BEGIN.*END\s*;?\s*$""".r
+
+    pattern.matches(cleanText)
+  }
+
+  // Structural scanner for splitting SQL by semicolons.
+  // Handles quoted strings with escapes, line comments (--), and nested block comments (/* */).
+  // Semicolons inside strings or comments are not treated as delimiters.
+  // Note: [SPARK-31595], [SPARK-33100], [SPARK-54876]
+  def splitSemiColon(line: String, enableSqlScripting: Boolean): List[String] = {
+    lazy val insideSqlScript: Boolean = isSqlScript(line)
+    if (enableSqlScripting && insideSqlScript) return List(line)
+
+    val ret = new ArrayBuffer[String]()
+    val n = line.length
+    var i = 0
+    var chunkStart = 0
+    var chunkHasSql = false
+    var chunkHasUnclosed = false
+
+    def consumeString(start: Int, quote: Char): Int = {
+      var p = start + 1
+      while (p < n) {
+        val c = line.charAt(p)
+        if (c == '\\' && p + 1 < n) p += 2
+        else if (c == quote) return p + 1
+        else p += 1
+      }
+      chunkHasUnclosed = true; n
+    }
+
+    def consumeLineComment(start: Int): Int = {
+      var p = start + 2
+      while (p < n && line.charAt(p) != '\n') p += 1
+      p
+    }
+
+    def consumeBlockComment(start: Int): Int = {
+      var p = start + 2
+      var level = 1
+      while (p + 1 < n && level > 0) {
+        val c0 = line.charAt(p); val c1 = line.charAt(p + 1)
+        if (c0 == '/' && c1 == '*') { level += 1; p += 2 }
+        else if (c0 == '*' && c1 == '/') { level -= 1; p += 2 }
+        else p += 1
+      }
+      if (level > 0) { chunkHasUnclosed = true; n } else p
+    }
+
+    while (i < n) {
+      val c = line.charAt(i)
+      def peek(ch: Char): Boolean = i + 1 < n && line.charAt(i + 1) == ch
+      if (c == '\'' || c == '"' || c == '`') {
+        chunkHasSql = true; i = consumeString(i, c)
+      } else if (c == '-' && peek('-')) {
+        i = consumeLineComment(i)
+      } else if (c == '/' && peek('*')) {
+        i = consumeBlockComment(i)
+      } else if (c == ';') {
+        if (chunkHasSql) ret += line.substring(chunkStart, i)
+        chunkStart = i + 1; chunkHasSql = false; chunkHasUnclosed = false; i += 1
+      } else {
+        if (!Character.isWhitespace(c)) chunkHasSql = true
+        i += 1
+      }
+    }
+    if (chunkHasSql || chunkHasUnclosed) ret += line.substring(chunkStart)
+    ret.toList
   }
 }

@@ -24,11 +24,8 @@ import scala.collection.mutable
 import scala.collection.mutable.ArrayBuffer
 import scala.jdk.CollectionConverters._
 
-import org.apache.commons.io.FileUtils
-import org.apache.commons.io.filefilter.TrueFileFilter
-
 import org.apache.spark._
-import org.apache.spark.internal.{Logging, MDC}
+import org.apache.spark.internal.Logging
 import org.apache.spark.internal.LogKeys.{RMSE, TEST_SIZE, TRAINING_SIZE}
 import org.apache.spark.ml.linalg.{BLAS, Vectors}
 import org.apache.spark.ml.recommendation.ALS._
@@ -998,8 +995,8 @@ class ALSSuite extends MLTest with DefaultReadWriteTest with Logging {
     val shuffledItemFactors = getShuffledDependencies(itemFactors.rdd).filter { dep =>
       dep.rdd.name != null && dep.rdd.name.contains("itemFactors")
     }
-    assert(shuffledUserFactors.size == 0)
-    assert(shuffledItemFactors.size == 0)
+    assert(shuffledUserFactors.isEmpty)
+    assert(shuffledItemFactors.isEmpty)
   }
 
   private def checkRecommendations(
@@ -1027,13 +1024,7 @@ class ALSCleanerSuite extends SparkFunSuite with LocalRootDirsTest {
     val conf = new SparkConf()
     val localDir = Utils.createTempDir()
     val checkpointDir = Utils.createTempDir()
-    def getAllFiles: Set[File] = {
-      val files = FileUtils.listFiles(
-        localDir,
-        TrueFileFilter.INSTANCE,
-        TrueFileFilter.INSTANCE).asScala.toSet
-      files
-    }
+    def getAllFiles: Set[File] = Utils.listFiles(localDir).asScala.toSet
     try {
       conf.set("spark.local.dir", localDir.getAbsolutePath)
       val sc = new SparkContext("local[2]", "ALSCleanerSuite", conf)
@@ -1141,10 +1132,14 @@ class ALSStorageSuite extends SparkFunSuite with MLlibTestSparkContext with Defa
       (111, 2, 1.0),
       (111, 1, 0.1)
     )).toDF("item", "user", "rating")
-    assert(als.estimateModelSize(df) === estimatedDFSize)
+    assert(als.estimateModelSize(df) === estimatedDFSize + als.estimateMatadataSize)
 
     val model = als.fit(df)
-    assert(model.estimatedSize == estimatedDFSize)
+    assert(model.estimatedSize === estimatedDFSize + model.estimateMatadataSize)
+    val maxSize = 1024 * 16
+    assert(
+      model.estimatedSize < maxSize,
+      s"Estimation (${model.estimatedSize}) should be less than $maxSize")
   }
 }
 

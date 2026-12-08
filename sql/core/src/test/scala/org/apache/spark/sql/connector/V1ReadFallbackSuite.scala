@@ -19,7 +19,7 @@ package org.apache.spark.sql.connector
 
 import org.apache.spark.SparkUnsupportedOperationException
 import org.apache.spark.rdd.RDD
-import org.apache.spark.sql.{DataFrame, QueryTest, Row, SparkSession, SQLContext}
+import org.apache.spark.sql.{DataFrame, Row, SparkSession, SQLContext}
 import org.apache.spark.sql.connector.catalog.{BasicInMemoryTableCatalog, CatalogV2Util, Column, Identifier, SupportsRead, Table, TableCapability, TableInfo}
 import org.apache.spark.sql.connector.expressions.Transform
 import org.apache.spark.sql.connector.read.{Scan, ScanBuilder, SupportsPushDownFilters, SupportsPushDownRequiredColumns, V1Scan}
@@ -29,8 +29,9 @@ import org.apache.spark.sql.sources.{BaseRelation, Filter, GreaterThan, TableSca
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types.StructType
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
+import org.apache.spark.tags.DataSourceV2Test
 
-abstract class V1ReadFallbackSuite extends QueryTest with SharedSparkSession {
+abstract class V1ReadFallbackSuite extends SharedSparkSession {
   protected def baseTableScan(): DataFrame
 
   test("full scan") {
@@ -75,12 +76,14 @@ abstract class V1ReadFallbackSuite extends QueryTest with SharedSparkSession {
   }
 }
 
+@DataSourceV2Test
 class V1ReadFallbackWithDataFrameReaderSuite extends V1ReadFallbackSuite {
   override protected def baseTableScan(): DataFrame = {
     spark.read.format(classOf[V1ReadFallbackTableProvider].getName).load()
   }
 }
 
+@DataSourceV2Test
 class V1ReadFallbackWithCatalogSuite extends V1ReadFallbackSuite {
   override def beforeAll(): Unit = {
     super.beforeAll()
@@ -144,7 +147,7 @@ class TableWithV1ReadFallback(override val name: String) extends Table with Supp
   private class V1ReadFallbackScanBuilder extends ScanBuilder
     with SupportsPushDownRequiredColumns with SupportsPushDownFilters {
 
-    private var requiredSchema: StructType = schema()
+    private var requiredSchema: StructType = CatalogV2Util.v2ColumnsToStructType(columns())
     override def pruneColumns(requiredSchema: StructType): Unit = {
       this.requiredSchema = requiredSchema
     }

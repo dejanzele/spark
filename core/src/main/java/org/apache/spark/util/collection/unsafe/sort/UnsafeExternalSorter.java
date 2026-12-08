@@ -27,14 +27,13 @@ import java.util.Queue;
 import java.util.function.Supplier;
 
 import com.google.common.annotations.VisibleForTesting;
-import org.apache.commons.io.IOUtils;
 
 import org.apache.spark.TaskContext;
 import org.apache.spark.executor.ShuffleWriteMetrics;
 import org.apache.spark.internal.LogKeys;
+import org.apache.spark.internal.MDC;
 import org.apache.spark.internal.SparkLogger;
 import org.apache.spark.internal.SparkLoggerFactory;
-import org.apache.spark.internal.MDC;
 import org.apache.spark.memory.MemoryConsumer;
 import org.apache.spark.memory.SparkOutOfMemoryError;
 import org.apache.spark.memory.TaskMemoryManager;
@@ -81,6 +80,11 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   private final int numElementsForSpillThreshold;
 
   /**
+   * Force this sorter to spill when the in memory size in bytes is beyond this threshold.
+   */
+  private final long sizeInBytesForSpillThreshold;
+
+  /**
    * Memory pages that hold the records being sorted. The pages in this list are freed when
    * spilling, although in principle we could recycle these pages across spills (on the other hand,
    * this might not be necessary if we maintained a pool of re-usable pages in the TaskMemoryManager
@@ -92,6 +96,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
   // These variables are reset after spilling:
   @Nullable private volatile UnsafeInMemorySorter inMemSorter;
+  private long totalPageMemoryUsageBytes = 0;
 
   private MemoryBlock currentPage = null;
   private long pageCursor = -1;
@@ -99,6 +104,11 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   private long totalSpillBytes = 0L;
   private long totalSortTimeNanos = 0L;
   private volatile SpillableIterator readingIterator = null;
+
+  private int spillMergeFactor;
+
+  @Nullable
+  private volatile UnsafeSorterBoundedSpillMerger boundedMerger;
 
   public static UnsafeExternalSorter createWithExistingInMemorySorter(
       TaskMemoryManager taskMemoryManager,
@@ -110,11 +120,14 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       int initialSize,
       long pageSizeBytes,
       int numElementsForSpillThreshold,
+      long sizeInBytesForSpillThreshold,
+      int spillMergeFactor,
       UnsafeInMemorySorter inMemorySorter,
       long existingMemoryConsumption) throws IOException {
     UnsafeExternalSorter sorter = new UnsafeExternalSorter(taskMemoryManager, blockManager,
       serializerManager, taskContext, recordComparatorSupplier, prefixComparator, initialSize,
-        pageSizeBytes, numElementsForSpillThreshold, inMemorySorter, false /* ignored */);
+        pageSizeBytes, numElementsForSpillThreshold, sizeInBytesForSpillThreshold,
+        spillMergeFactor, inMemorySorter, false /* ignored */);
     sorter.spill(Long.MAX_VALUE, sorter);
     taskContext.taskMetrics().incMemoryBytesSpilled(existingMemoryConsumption);
     sorter.totalSpillBytes += existingMemoryConsumption;
@@ -133,10 +146,13 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       int initialSize,
       long pageSizeBytes,
       int numElementsForSpillThreshold,
+      long sizeInBytesForSpillThreshold,
+      int spillMergeFactor,
       boolean canUseRadixSort) {
     return new UnsafeExternalSorter(taskMemoryManager, blockManager, serializerManager,
       taskContext, recordComparatorSupplier, prefixComparator, initialSize, pageSizeBytes,
-      numElementsForSpillThreshold, null, canUseRadixSort);
+      numElementsForSpillThreshold, sizeInBytesForSpillThreshold, spillMergeFactor,
+      null, canUseRadixSort);
   }
 
   private UnsafeExternalSorter(
@@ -149,6 +165,8 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       int initialSize,
       long pageSizeBytes,
       int numElementsForSpillThreshold,
+      long sizeInBytesForSpillThreshold,
+      int spillMergeFactor,
       @Nullable UnsafeInMemorySorter existingInMemorySorter,
       boolean canUseRadixSort) {
     super(taskMemoryManager, pageSizeBytes, taskMemoryManager.getTungstenMemoryMode());
@@ -158,6 +176,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     this.taskContext = taskContext;
     this.recordComparatorSupplier = recordComparatorSupplier;
     this.prefixComparator = prefixComparator;
+    this.spillMergeFactor = spillMergeFactor;
     // Use getSizeAsKb (not bytes) to maintain backwards compatibility for units
     // this.fileBufferSizeBytes = (int) conf.getSizeAsKb("spark.shuffle.file.buffer", "32k") * 1024
     this.fileBufferSizeBytes = 32 * 1024;
@@ -178,6 +197,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       this.inMemSorter = existingInMemorySorter;
     }
     this.peakMemoryUsedBytes = getMemoryUsage();
+    this.sizeInBytesForSpillThreshold = sizeInBytesForSpillThreshold;
     this.numElementsForSpillThreshold = numElementsForSpillThreshold;
 
     // Register a cleanup task with TaskContext to ensure that memory is guaranteed to be freed at
@@ -220,10 +240,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     }
 
     logger.info("Thread {} spilling sort data of {} to disk ({} {} so far)",
-      MDC.of(LogKeys.THREAD_ID$.MODULE$, Thread.currentThread().getId()),
-      MDC.of(LogKeys.MEMORY_SIZE$.MODULE$, Utils.bytesToString(getMemoryUsage())),
-      MDC.of(LogKeys.NUM_SPILL_WRITERS$.MODULE$, spillWriters.size()),
-      MDC.of(LogKeys.SPILL_TIMES$.MODULE$, spillWriters.size() > 1 ? "times" : "time"));
+      MDC.of(LogKeys.THREAD_ID, Thread.currentThread().threadId()),
+      MDC.of(LogKeys.MEMORY_SIZE, Utils.bytesToString(getMemoryUsage())),
+      MDC.of(LogKeys.NUM_SPILL_WRITERS, spillWriters.size()),
+      MDC.of(LogKeys.SPILL_TIMES, spillWriters.size() > 1 ? "times" : "time"));
 
     ShuffleWriteMetrics writeMetrics = new ShuffleWriteMetrics();
 
@@ -253,11 +273,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
    * array.
    */
   private long getMemoryUsage() {
-    long totalPageSize = 0;
-    for (MemoryBlock page : allocatedPages) {
-      totalPageSize += page.size();
-    }
-    return ((inMemSorter == null) ? 0 : inMemSorter.getMemoryUsage()) + totalPageSize;
+    return ((inMemSorter == null) ? 0 : inMemSorter.getMemoryUsage()) + totalPageMemoryUsageBytes;
   }
 
   private void updatePeakMemoryUsed() {
@@ -309,6 +325,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     for (MemoryBlock block : pagesToFree) {
       memoryFreed += block.size();
       freePage(block);
+      totalPageMemoryUsageBytes -= block.size();
     }
     return memoryFreed;
   }
@@ -339,7 +356,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       if (file != null && file.exists()) {
         if (!file.delete()) {
           logger.error("Was unable to delete spill file {}",
-            MDC.of(LogKeys.PATH$.MODULE$, file.getAbsolutePath()));
+            MDC.of(LogKeys.PATH, file.getAbsolutePath()));
         }
       }
     }
@@ -358,6 +375,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     try {
       synchronized (this) {
         deleteSpillFiles();
+        if (boundedMerger != null) {
+          boundedMerger.cleanupIntermediateFiles();
+          boundedMerger = null;
+        }
         pagesToFree = clearAndGetAllocatedPagesToFree();
         if (inMemSorter != null) {
           inMemSorterToFree = inMemSorter;
@@ -367,6 +388,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     } finally {
       for (MemoryBlock pageToFree : pagesToFree) {
         freePage(pageToFree);
+        totalPageMemoryUsageBytes -= pageToFree.size();
       }
       if (inMemSorterToFree != null) {
         inMemSorterToFree.freeMemory();
@@ -437,6 +459,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       currentPage = allocatePage(required);
       pageCursor = currentPage.getBaseOffset();
       allocatedPages.add(currentPage);
+      totalPageMemoryUsageBytes += currentPage.size();
     }
   }
 
@@ -480,8 +503,21 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     assert(inMemSorter != null);
     if (inMemSorter.numRecords() >= numElementsForSpillThreshold) {
-      logger.info("Spilling data because number of spilledRecords crossed the threshold {}",
-        MDC.of(LogKeys.NUM_ELEMENTS_SPILL_THRESHOLD$.MODULE$, numElementsForSpillThreshold));
+      logger.info("Spilling data because number of spilledRecords ({}) crossed the threshold {}",
+        MDC.of(LogKeys.NUM_ELEMENTS_SPILL_RECORDS, inMemSorter.numRecords()),
+        MDC.of(LogKeys.NUM_ELEMENTS_SPILL_THRESHOLD, numElementsForSpillThreshold));
+      spill();
+    }
+
+    // TODO: Ideally we only need to check the spill threshold when new memory needs to be
+    //       allocated (both this sorter and the underlying UnsafeInMemorySorter may allocate
+    //       new memory), but it's simpler to check the total memory usage of these two sorters
+    //       before inserting each record.
+    final long usedMemory = getMemoryUsage();
+    if (usedMemory >= sizeInBytesForSpillThreshold) {
+      logger.info("Spilling data because memory usage ({}) crossed the threshold {}",
+        MDC.of(LogKeys.SPILL_RECORDS_SIZE, usedMemory),
+        MDC.of(LogKeys.SPILL_RECORDS_SIZE_THRESHOLD, sizeInBytesForSpillThreshold));
       spill();
     }
 
@@ -549,10 +585,21 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   public UnsafeSorterIterator getSortedIterator() throws IOException {
     assert(recordComparatorSupplier != null);
     if (spillWriters.isEmpty()) {
+      // No spills — return in-memory sorted iterator
       assert(inMemSorter != null);
       readingIterator = new SpillableIterator(inMemSorter.getSortedIterator());
       return readingIterator;
+    } else if (spillMergeFactor != -1 && spillWriters.size() > spillMergeFactor) {
+      // Bounded multi-round merge to avoid OOM from too many concurrent readers
+      logger.info("Merging {} spill files using bounded merge with factor {}",
+          MDC.of(LogKeys.NUM_SPILL_WRITERS, spillWriters.size()),
+          MDC.of(LogKeys.MERGE_FACTOR, spillMergeFactor));
+      BoundedMergerContext ctx = prepareBoundedMerge();
+      return ctx.merger.merge(ctx.snapshot, ctx.inMemIter);
     } else {
+      // Original single-round merge: open all spill readers at once
+      logger.info("Merging {} spill files in single round",
+          MDC.of(LogKeys.NUM_SPILL_WRITERS, spillWriters.size()));
       final UnsafeSorterSpillMerger spillMerger = new UnsafeSorterSpillMerger(
         recordComparatorSupplier.get(), prefixComparator, spillWriters.size());
       for (UnsafeSorterSpillWriter spillWriter : spillWriters) {
@@ -566,8 +613,81 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     }
   }
 
+  @VisibleForTesting
+  static final class BoundedMergerContext {
+    final List<UnsafeSorterSpillWriter> snapshot;
+    @Nullable final SpillableIterator inMemIter;
+    final UnsafeSorterBoundedSpillMerger merger;
+
+    BoundedMergerContext(
+        List<UnsafeSorterSpillWriter> snapshot,
+        @Nullable SpillableIterator inMemIter,
+        UnsafeSorterBoundedSpillMerger merger) {
+      this.snapshot = snapshot;
+      this.inMemIter = inMemIter;
+      this.merger = merger;
+    }
+  }
+
+  @VisibleForTesting
+  BoundedMergerContext prepareBoundedMerge() {
+    // Snapshot MUST precede readingIterator publication. Once readingIterator is
+    // non-null, a sibling MemoryConsumer's spill request is routed via
+    // readingIterator.spill(), which appends a new writer to spillWriters AND rebinds
+    // readingIterator.upstream to that same file. A post-publication snapshot would
+    // then feed that file to BOTH the snapshot path and readingIterator -- duplicate
+    // records in the merged output. List.copyOf returns an unmodifiable list so any
+    // future code that mutates the snapshot (or aliases the live spillWriters field
+    // into the context and adds to it) fails fast.
+    final List<UnsafeSorterSpillWriter> snapshot = List.copyOf(spillWriters);
+
+    // The volatile fields published below -- boundedMerger and readingIterator -- are
+    // written without holding synchronized(this). Safe because all callers of
+    // getSortedIterator() and cleanupResources() (the task completion listener,
+    // iterator-end cleanup from wrappers like UnsafeExternalRowSorter /
+    // UnsafeKVExternalSorter / SortExec, etc.) run on the task thread, sequentially.
+    // The volatile modifier provides memory visibility to off-task-thread readers:
+    // sibling MemoryConsumer.spill() reads readingIterator, and cleanupResources()'s
+    // synchronized(this) read of boundedMerger crosses any intervening synchronized
+    // blocks.
+    final UnsafeSorterBoundedSpillMerger merger = new UnsafeSorterBoundedSpillMerger(
+        spillMergeFactor,
+        recordComparatorSupplier.get(),
+        prefixComparator,
+        blockManager,
+        serializerManager,
+        fileBufferSizeBytes);
+    boundedMerger = merger;
+
+    SpillableIterator inMemIter = null;
+    if (inMemSorter != null) {
+      readingIterator = new SpillableIterator(inMemSorter.getSortedIterator());
+      inMemIter = readingIterator;
+    }
+    return new BoundedMergerContext(snapshot, inMemIter, merger);
+  }
+
   @VisibleForTesting boolean hasSpaceForAnotherRecord() {
     return inMemSorter.hasSpaceForAnotherRecord();
+  }
+
+  @VisibleForTesting
+  void setSpillMergeFactor(int mergeFactor) {
+    this.spillMergeFactor = mergeFactor;
+  }
+
+  /**
+   * Registers a spill writer as if this sorter had spilled to it. Lets tests simulate spill files
+   * whose total record count exceeds Integer.MAX_VALUE without writing that many records.
+   */
+  @VisibleForTesting
+  void addSpillWriterForTesting(UnsafeSorterSpillWriter spillWriter) {
+    spillWriters.add(spillWriter);
+  }
+
+  @VisibleForTesting
+  int getSpillMergeRounds() {
+    return boundedMerger == null ? 0 : boundedMerger.getIntermediateRoundsCompleted();
   }
 
   private static void spillIterator(UnsafeSorterIterator inMemIterator,
@@ -589,7 +709,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     private UnsafeSorterIterator upstream;
     private MemoryBlock lastPage = null;
     private boolean loaded = false;
-    private int numRecords;
+    // Named as in UnsafeSorterSpillReader: numRecords is the fixed total reported by
+    // getNumRecords(), while numRecordsRemaining counts down as records are returned.
+    private final int numRecords;
+    private int numRecordsRemaining;
 
     private Object currentBaseObject;
     private long currentBaseOffset;
@@ -598,11 +721,13 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     SpillableIterator(UnsafeSorterIterator inMemIterator) {
       this.upstream = inMemIterator;
-      this.numRecords = inMemIterator.getNumRecords();
+      // A single in-memory sorter holds at most Integer.MAX_VALUE records.
+      this.numRecords = Math.toIntExact(inMemIterator.getNumRecords());
+      this.numRecordsRemaining = this.numRecords;
     }
 
     @Override
-    public int getNumRecords() {
+    public long getNumRecords() {
       return numRecords;
     }
 
@@ -623,10 +748,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
           long currentPageNumber = upstream.getCurrentPageNumber();
 
           ShuffleWriteMetrics writeMetrics = new ShuffleWriteMetrics();
-          if (numRecords > 0) {
+          if (numRecordsRemaining > 0) {
             // Iterate over the records that have not been returned and spill them.
             final UnsafeSorterSpillWriter spillWriter = new UnsafeSorterSpillWriter(
-                    blockManager, fileBufferSizeBytes, writeMetrics, numRecords);
+                    blockManager, fileBufferSizeBytes, writeMetrics, numRecordsRemaining);
             spillIterator(upstream, spillWriter);
             spillWriters.add(spillWriter);
             upstream = spillWriter.getReader(serializerManager);
@@ -687,7 +812,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     @Override
     public boolean hasNext() {
-      return numRecords > 0;
+      return numRecordsRemaining > 0;
     }
 
     @Override
@@ -708,7 +833,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
             allocatedPages.clear();
             lastPage = null;
           }
-          numRecords--;
+          numRecordsRemaining--;
           upstream.loadNext();
 
           // Keep track of the current base object, base offset, record length, and key prefix,
@@ -754,6 +879,15 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
    * It is the caller's responsibility to call `cleanupResources()`
    * after consuming this iterator.
    *
+   * The spill files after the first one it reads are opened only when the iteration reaches
+   * them, so the iterator holds one open spill reader at a time.
+   *
+   * TODO: An iterator that its consumer stops reading before its end and drops without calling
+   * close() keeps the spill file it has open, with that file's read buffers, until the task
+   * completion listener closes it when the task ends. Closing such iterators in the consumers
+   * that drop them part way, such as the window frames and the sort-merge left semi, left anti
+   * and existence joins, is left to a follow-up.
+   *
    * TODO: support forced spilling
    */
   public UnsafeSorterIterator getIterator(int startIndex) throws IOException {
@@ -764,12 +898,26 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
       return iter;
     } else {
       LinkedList<UnsafeSorterIterator> queue = new LinkedList<>();
-      int i = 0;
+      // Running count of records in the spill files visited so far. This is a `long` because the
+      // spill files together can hold more than Integer.MAX_VALUE records; an `int` would wrap
+      // negative, silently skipping later spill files or overrunning the in-memory tail below.
+      long i = 0;
       for (UnsafeSorterSpillWriter spillWriter : spillWriters) {
         if (i + spillWriter.recordsSpilled() > startIndex) {
-          UnsafeSorterIterator iter = spillWriter.getReader(serializerManager);
-          moveOver(iter, startIndex - i);
-          queue.add(iter);
+          if (queue.isEmpty()) {
+            // The first spill file to read skips the records before startIndex.
+            UnsafeSorterIterator iter = spillWriter.getReader(serializerManager);
+            moveOver(iter, startIndex - i);
+            queue.add(iter);
+          } else {
+            // A later spill file is read from its first record. It opens, and starts its
+            // read-ahead, only when the iteration reaches it, so with spill read-ahead on, the
+            // iteration waits for its first buffer at that point, and full reads over many small
+            // spill files can be slower than when every file was opened up front. Opening the
+            // next file one file ahead would hide that wait, but each iterator would then hold
+            // two open spill readers, each with its read-ahead thread and buffers.
+            queue.add(new LazySpillReader(spillWriter, serializerManager));
+          }
         }
         i += spillWriter.recordsSpilled();
       }
@@ -782,10 +930,10 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
     }
   }
 
-  private void moveOver(UnsafeSorterIterator iter, int steps)
+  private void moveOver(UnsafeSorterIterator iter, long steps)
       throws IOException {
     if (steps > 0) {
-      for (int i = 0; i < steps; i++) {
+      for (long i = 0; i < steps; i++) {
         if (iter.hasNext()) {
           iter.loadNext();
         } else {
@@ -797,13 +945,96 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
   }
 
   /**
+   * A spill file of a {@link ChainedIterator} that is not opened yet. The chain opens it when the
+   * iteration reaches it and then reads the records from the opened reader, so the chain reads
+   * records only from opened spill readers and the in-memory iterator. Each reader allocates its
+   * read buffers when it is created, so opening every spill file at once would hold the buffers of
+   * all of them at the same time.
+   */
+  private static final class LazySpillReader extends UnsafeSorterIterator implements Closeable {
+    private final UnsafeSorterSpillWriter spillWriter;
+    private final SerializerManager serializerManager;
+    private boolean closed = false;
+
+    LazySpillReader(UnsafeSorterSpillWriter spillWriter, SerializerManager serializerManager) {
+      this.spillWriter = spillWriter;
+      this.serializerManager = serializerManager;
+    }
+
+    /**
+     * Opens the spill file. A closed chain never opens a file, so this fails once the chain
+     * closed this part.
+     */
+    UnsafeSorterSpillReader open() {
+      if (closed) {
+        throw new IllegalStateException("The spill reader is closed.");
+      }
+      UnsafeSorterSpillReader reader = null;
+      try {
+        reader = spillWriter.getReader(serializerManager);
+      } catch (IOException e) {
+        // hasNext() cannot declare the IOException.
+        Platform.throwException(e);
+      }
+      return reader;
+    }
+
+    @Override
+    public long getNumRecords() {
+      return spillWriter.recordsSpilled();
+    }
+
+    // The chain reads records only from the reader that open() returns.
+
+    @Override
+    public long getCurrentPageNumber() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public boolean hasNext() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void loadNext() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public Object getBaseObject() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getBaseOffset() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public int getRecordLength() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public long getKeyPrefix() {
+      throw new UnsupportedOperationException();
+    }
+
+    @Override
+    public void close() {
+      closed = true;
+    }
+  }
+
+  /**
    * Chain multiple UnsafeSorterIterator together as single one.
    */
   static class ChainedIterator extends UnsafeSorterIterator implements Closeable {
 
     private final Queue<UnsafeSorterIterator> iterators;
     private UnsafeSorterIterator current;
-    private int numRecords;
+    private long numRecords;
 
     ChainedIterator(Queue<UnsafeSorterIterator> iterators) {
       assert iterators.size() > 0;
@@ -812,11 +1043,16 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
         this.numRecords += iter.getNumRecords();
       }
       this.iterators = iterators;
-      this.current = iterators.remove();
+      this.current = opened(iterators.remove());
+    }
+
+    /** Returns the part, or the opened reader when the part is a spill file not opened yet. */
+    private static UnsafeSorterIterator opened(UnsafeSorterIterator part) {
+      return part instanceof LazySpillReader lazy ? lazy.open() : part;
     }
 
     @Override
-    public int getNumRecords() {
+    public long getNumRecords() {
       return numRecords;
     }
 
@@ -827,18 +1063,25 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     @Override
     public boolean hasNext() {
-      while (!current.hasNext() && !iterators.isEmpty()) {
-        current = iterators.remove();
-      }
+      skipExhaustedIterators();
       return current.hasNext();
     }
 
     @Override
     public void loadNext() throws IOException {
-      while (!current.hasNext() && !iterators.isEmpty()) {
-        current = iterators.remove();
-      }
+      skipExhaustedIterators();
       current.loadNext();
+    }
+
+    private void skipExhaustedIterators() {
+      while (!current.hasNext() && !iterators.isEmpty()) {
+        // Close an exhausted spill reader before the next one opens its file.
+        closeIfPossible(current);
+        // The next part leaves the queue only after it opens, so when its open fails, every retry
+        // fails the same way instead of skipping it.
+        current = opened(iterators.peek());
+        iterators.remove();
+      }
     }
 
     @Override
@@ -867,7 +1110,7 @@ public final class UnsafeExternalSorter extends MemoryConsumer {
 
     private void closeIfPossible(UnsafeSorterIterator iterator) {
       if (iterator instanceof Closeable closeable) {
-        IOUtils.closeQuietly((closeable));
+        Utils.closeQuietly((closeable));
       }
     }
   }

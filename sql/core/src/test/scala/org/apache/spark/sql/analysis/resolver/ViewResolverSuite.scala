@@ -17,20 +17,26 @@
 
 package org.apache.spark.sql.analysis.resolver
 
-import org.apache.spark.sql.{AnalysisException, QueryTest, Row}
+import org.apache.spark.sql.{AnalysisException, Row}
+import org.apache.spark.sql.catalyst.QueryPlanningTracker
 import org.apache.spark.sql.catalyst.analysis.UnresolvedRelation
-import org.apache.spark.sql.catalyst.analysis.resolver.{MetadataResolver, Resolver, ResolverRunner}
+import org.apache.spark.sql.catalyst.analysis.resolver.{
+  ExplicitlyUnsupportedResolverFeature,
+  MetadataResolver,
+  Resolver,
+  ResolverRunner
+}
 import org.apache.spark.sql.catalyst.dsl.expressions._
 import org.apache.spark.sql.catalyst.dsl.plans._
 import org.apache.spark.sql.catalyst.expressions._
 import org.apache.spark.sql.catalyst.plans.logical._
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.test.SharedSparkSession
 import org.apache.spark.sql.types._
 import org.apache.spark.sql.util.CaseInsensitiveStringMap
 
-class ViewResolverSuite extends QueryTest with SharedSparkSession {
-  private val catalogName =
-    "spark_catalog"
+class ViewResolverSuite extends SharedSparkSession {
+  private val catalogName = "spark_catalog"
   private val col1Integer = "col1".attr.int.withNullability(false)
   private val col2String = "col2".attr.string.withNullability(false)
   private val testTable = LocalRelation.fromExternalRows(
@@ -110,25 +116,36 @@ class ViewResolverSuite extends QueryTest with SharedSparkSession {
   }
 
   test("Max nested view depth exceeded") {
-    try {
-      spark.sql("CREATE VIEW v0 AS SELECT * FROM VALUES (1);")
-      for (i <- 0 until conf.maxNestedViewDepth) {
-        spark.sql(s"CREATE VIEW v${i + 1} AS SELECT * FROM v$i;")
-      }
+    withSQLConf("spark.sql.view.maxNestedViewDepth" -> "10") {
+      try {
+        spark.sql("CREATE VIEW v0 AS SELECT * FROM VALUES (1);")
+        for (i <- 0 until conf.maxNestedViewDepth) {
+          spark.sql(s"CREATE VIEW v${i + 1} AS SELECT * FROM v$i;")
+        }
 
-      checkError(
-        exception = intercept[AnalysisException] {
-          checkViewResolution(s"SELECT * FROM v${conf.maxNestedViewDepth}")
-        },
-        condition = "VIEW_EXCEED_MAX_NESTED_DEPTH",
-        parameters = Map(
-          "viewName" -> s"`$catalogName`.`default`.`v0`",
-          "maxNestedDepth" -> conf.maxNestedViewDepth.toString
+        checkError(
+          exception = intercept[AnalysisException] {
+            checkViewResolution(s"SELECT * FROM v${conf.maxNestedViewDepth}")
+          },
+          condition = "VIEW_EXCEED_MAX_NESTED_DEPTH",
+          parameters = Map(
+            "viewName" -> s"`$catalogName`.`default`.`v0`",
+            "maxNestedDepth" -> conf.maxNestedViewDepth.toString
+          ),
+          queryContext = Array(
+            ExpectedContext(
+              objectType = "VIEW",
+              objectName = s"$catalogName.default.v1",
+              startIndex = 14,
+              stopIndex = 15,
+              fragment = "v0"
+            )
+          )
         )
-      )
-    } finally {
-      for (i <- 0 until (conf.maxNestedViewDepth + 1)) {
-        spark.sql(s"DROP VIEW v${conf.maxNestedViewDepth - i};")
+      } finally {
+        for (i <- 0 until (conf.maxNestedViewDepth + 1)) {
+          spark.sql(s"DROP VIEW v${conf.maxNestedViewDepth - i};")
+        }
       }
     }
   }
@@ -160,13 +177,35 @@ class ViewResolverSuite extends QueryTest with SharedSparkSession {
     }
   }
 
+  test("View IDENTIFIER materializes an unsupported table-valued function") {
+    withSQLConf(SQLConf.PYTHON_WORKER_LOGGING_ENABLED.key -> "true") {
+      withView("v_identifier") {
+        spark.sql(
+          "CREATE VIEW v_identifier AS " +
+            "SELECT * FROM IDENTIFIER(concat('python_worker', '_logs'))()"
+        )
+
+        val exception = intercept[ExplicitlyUnsupportedResolverFeature] {
+          checkViewResolution("SELECT * FROM v_identifier")
+        }
+        assert(
+          exception.getMessage ==
+            "The single-pass analyzer cannot process this query or command because it does not " +
+            "yet support View body is not supported: unsupported table valued function " +
+            "python_worker_logs."
+        )
+      }
+    }
+  }
+
   private def checkViewResolution(
       sqlText: String,
       expectedChild: LogicalPlan = OneRowRelation(),
       expectedOptions: CaseInsensitiveStringMap = CaseInsensitiveStringMap.empty()) = {
+    val relationResolution = Resolver.createRelationResolution(spark.sessionState.catalogManager)
     val metadataResolver = new MetadataResolver(
       spark.sessionState.catalogManager,
-      Resolver.createRelationResolution(spark.sessionState.catalogManager)
+      relationResolution
     )
 
     val unresolvedPlan = spark.sessionState.sqlParser.parsePlan(sqlText)
@@ -185,10 +224,16 @@ class ViewResolverSuite extends QueryTest with SharedSparkSession {
       .child
       .asInstanceOf[View]
 
-    val resolverRunner = new ResolverRunner(new Resolver(spark.sessionState.catalogManager))
+    val resolverRunner = new ResolverRunner(
+      resolver = new Resolver(spark.sessionState.catalogManager)
+    )
 
     val resolvedView = resolverRunner
-      .resolve(unresolvedPlan)
+      .resolve(
+        plan = unresolvedPlan,
+        analyzerBridgeState = None,
+        tracker = new QueryPlanningTracker
+      )
       .asInstanceOf[Project]
       .child
       .asInstanceOf[SubqueryAlias]

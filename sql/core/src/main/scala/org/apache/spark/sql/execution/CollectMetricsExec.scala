@@ -16,7 +16,7 @@
  */
 package org.apache.spark.sql.execution
 
-import org.apache.spark.TaskContext
+import org.apache.spark.{InternalAccumulator, TaskContext}
 import org.apache.spark.rdd.RDD
 import org.apache.spark.sql.Row
 import org.apache.spark.sql.catalyst.{CatalystTypeConverters, InternalRow}
@@ -25,6 +25,7 @@ import org.apache.spark.sql.catalyst.plans.physical.Partitioning
 import org.apache.spark.sql.catalyst.types.DataTypeUtils
 import org.apache.spark.sql.execution.adaptive.AdaptiveSparkPlanHelper
 import org.apache.spark.sql.execution.columnar.InMemoryTableScanExec
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.types.StructType
 
 /**
@@ -37,9 +38,17 @@ case class CollectMetricsExec(
   extends UnaryExecNode {
 
   private lazy val accumulator: AggregatingAccumulator = {
-    val acc = AggregatingAccumulator(metricExpressions, child.output)
-    acc.register(sparkContext, Option("Collected metrics"))
-    acc
+    if (conf.getConf(SQLConf.LEGACY_OBSERVE_METRICS_AGGREGATE_ALL_ATTEMPTS)) {
+      AggregatingAccumulator(
+        sparkContext, CollectMetricsExec.ACCUMULATOR_NAME, metricExpressions, child.output)
+    } else {
+      AggregatingAccumulator.lastAttempt(
+        sparkContext, CollectMetricsExec.ACCUMULATOR_NAME, metricExpressions, child.output)
+    }
+  }
+
+  private[sql] def accumulatorId: Long = {
+    accumulator.id
   }
 
   val metricsSchema: StructType = {
@@ -52,7 +61,13 @@ case class CollectMetricsExec(
       .asInstanceOf[InternalRow => Row]
   }
 
-  def collectedMetrics: Row = toRowConverter(accumulator.value)
+  def collectedMetrics: Row = toRowConverter(collectedMetricsRow)
+
+  private def collectedMetricsRow: InternalRow = accumulator match {
+    case acc: LastAttemptAggregatingAccumulator =>
+      acc.lastAttemptValueForHighestRDDId().getOrElse(acc.value)
+    case acc => acc.value
+  }
 
   override def output: Seq[Attribute] = child.output
 
@@ -62,6 +77,10 @@ case class CollectMetricsExec(
 
   override def resetMetrics(): Unit = {
     accumulator.reset()
+    accumulator match {
+      case acc: LastAttemptAggregatingAccumulator => acc.resetLastAttemptAccumulator()
+      case _ =>
+    }
     super.resetMetrics()
   }
 
@@ -95,6 +114,9 @@ case class CollectMetricsExec(
 }
 
 object CollectMetricsExec extends AdaptiveSparkPlanHelper {
+
+  val ACCUMULATOR_NAME: String = InternalAccumulator.COLLECT_METRICS_ACCUMULATOR
+
   /**
    * Recursively collect all collected metrics from a query tree.
    */

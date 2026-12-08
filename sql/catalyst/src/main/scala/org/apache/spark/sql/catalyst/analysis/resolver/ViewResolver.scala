@@ -30,17 +30,27 @@ import org.apache.spark.sql.util.CaseInsensitiveStringMap
  * The [[ViewResolver]] resolves view plans that were already reconstructed by [[SessionCatalog]]
  * from the view text and view metadata (schema, configs).
  */
-class ViewResolver(resolver: Resolver, catalogManager: CatalogManager)
-    extends TreeNodeResolver[View, View] {
+class ViewResolver(
+    resolver: Resolver,
+    catalogManager: CatalogManager)
+    extends TreeNodeResolver[View, View]
+    with ResolverMetricTracker
+    {
   private val cteRegistry = resolver.getCteRegistry
+  private val queryBlockScopes = resolver.getQueryBlockScopes
+  private val nestedObjectRegistry = resolver.getNestedObjectRegistry
+  private val scopes = resolver.getNameScopes
   private val sourceUnresolvedRelationStack = new ArrayDeque[UnresolvedRelation]
   private val viewResolutionContextStack = new ArrayDeque[ViewResolutionContext]
 
-  def getCatalogAndNamespace: Option[Seq[String]] =
+  /**
+   * Get current [[ViewResolutionContext]], if we are resolving a view, or None otherwise.
+   */
+  def getViewResolutionContext: Option[ViewResolutionContext] =
     if (viewResolutionContextStack.isEmpty) {
       None
     } else {
-      viewResolutionContextStack.peek().catalogAndNamespace
+      Some(viewResolutionContextStack.peek())
     }
 
   /**
@@ -70,30 +80,48 @@ class ViewResolver(resolver: Resolver, catalogManager: CatalogManager)
   /**
    * Resolve the `unresolvedView` and its underlying plan. This method uses parent [[Resolver]] to
    * resolve the view child. [[View]] resolution consists of the following steps:
-   *   - Check if the single-pass resolver fully supports the view plan using the [[ResolverGuard]].
-   *     Throw [[ExplicitlyUnsupportedResolverFeature]] if the view plan is not supported.
+   *   - Check if the single-pass resolver fully supports the view plan using the [[ResolverGuard]],
+   *     both before and after the view plan is preprocessed by the [[PlanPreprocessor]]. Throw
+   *     [[ExplicitlyUnsupportedResolverFeature]] if the view plan is not supported.
    *   - Set the [[ViewResolutionContext]] for the view plan resolution.
    *   - Replace the necessary configurations in [[SQLConf]] with those that were stored with the
    *     view.
-   *   - Resolve the view plan using parent [[Resolver]].
-   *   - Create a new [[CatalogTable]] description for the resolved view based on the original
-   *     [[UnresolvedRelation.options]], original [[CatalogTable]] description and used
-   *     [[ViewResolutionContext]].
-   *   - Return the resolved [[View]] with the resolved child and a new [[CatalogTable]]
-   *     description.
+   *   - Resolve the view plan using parent [[Resolver]] in an opaque [[NameScope]], so that outer
+   *     references from the view body cannot leak into the enclosing query.
+   *   - Sets the views child as analyzed in order to avoid recursing into it using rewrite rules.
+   *   - Return the resolved [[View]] with the resolved child and the original
+   *     [[UnresolvedRelation.options]].
    */
   override def resolve(unresolvedView: View): View = {
-    checkResolverGuard(unresolvedView)
-
     val (resolvedChild, usedViewResolutionContext) = withViewResolutionContext(unresolvedView) {
       SQLConf.withExistingConf(
-        View.effectiveSQLConf(unresolvedView.desc.viewSQLConfigs, unresolvedView.isTempView)
+        View.effectiveSQLConf(
+          configs = unresolvedView.desc.viewSQLConfigs,
+          isTempView = unresolvedView.isTempView,
+          createSparkVersion = unresolvedView.desc.createVersion)
       ) {
-        cteRegistry.withNewScope(isRoot = true, isOpaque = true) {
+        checkResolverGuard(unresolvedView)
+        val planPreprocessor =
+          new PlanPreprocessor(resolver, resolveExpressionIdentifiersInRootScope = false)
+        val preprocessedView = planPreprocessor.substitutePlan(unresolvedView)
+        checkResolverGuard(preprocessedView)
+
+        cteRegistry.pushScope(isRoot = true, isOpaque = true)
+        queryBlockScopes.push()
+        scopes.pushScope(scopeType = NameScopeType.Opaque)
+
+        try {
           resolver.lookupMetadataAndResolve(unresolvedView.child)
+        } finally {
+          popViewBodyScopeIntoOuter()
+          queryBlockScopes.pop()
+          cteRegistry.popScope()
         }
       }
     }
+
+    resolvedChild.setAnalyzed()
+
     val options = if (sourceUnresolvedRelationStack.isEmpty()) {
       CaseInsensitiveStringMap.empty()
     } else {
@@ -127,18 +155,57 @@ class ViewResolver(resolver: Resolver, catalogManager: CatalogManager)
       viewResolutionContext.validate(unresolvedView)
 
       viewResolutionContextStack.push(viewResolutionContext)
+      nestedObjectRegistry.pushScope(
+        defaultCollation = unresolvedView.desc.collation,
+        referredTempVariableNames = unresolvedView.desc.viewReferredTempVariableNames
+      )
       try {
         (body, viewResolutionContext)
       } finally {
+        nestedObjectRegistry.popScope()
         viewResolutionContextStack.pop()
       }
     }
   }
+  /**
+   * Pops the view body's isolated scope and re-establishes the outer scope with the view body's
+   * output and plan-id targets.
+   *
+   * The view body resolves in its own opaque [[NameScope]], but a DataFrame can persist a
+   * plan-id-tagged plan as a temp view and then reference that plan's column from outside the view,
+   * so the view body's [[PlanIdTargetRegistry]] must reach the outer scope. For example:
+   *
+   * {{{
+   * val df1 = spark.range(2)
+   * df1.createOrReplaceTempView("v")
+   * val df2 = spark.table("v")
+   * df2.select(df1("id"))
+   * }}}
+   *
+   * `df1("id")` carries `df1`'s plan id, but `df1` now sits inside the `v` view body; its target
+   * is recorded there, so carrying that registry out lets the outer `select` resolve the reference.
+   */
+  private def popViewBodyScopeIntoOuter(): Unit = {
+    val viewOutput = scopes.current.output
+    val viewPlanIdTargetRegistry = scopes.current.planIdTargetRegistry
+    scopes.popScope()
+    scopes.overwriteCurrent(
+      output = Some(viewOutput),
+      planIdTargetRegistry = Some(viewPlanIdTargetRegistry)
+    )
+  }
 
-  private def checkResolverGuard(unresolvedView: View): Unit = {
-    val resolverGuard = new ResolverGuard(catalogManager)
-    if (!resolverGuard(unresolvedView)) {
-      throw new ExplicitlyUnsupportedResolverFeature("View body is not supported")
+  private def checkResolverGuard(unresolvedPlan: LogicalPlan): Unit = {
+    ResolverGuard(
+      catalogManager = catalogManager,
+      resolverExtensions = resolver.extensions
+    )(unresolvedPlan).planUnsupportedReason match {
+      case Some(reason) =>
+        throw new ExplicitlyUnsupportedResolverFeature(
+          ResolutionGap.ViewBody,
+          s"View body is not supported: $reason"
+        )
+      case None =>
     }
   }
 }
@@ -150,7 +217,7 @@ class ViewResolver(resolver: Resolver, catalogManager: CatalogManager)
  * @param nestedViewDepth Current nested view depth. Cannot exceed the `maxNestedViewDepth`.
  * @param maxNestedViewDepth Maximum allowed nested view depth. Configured in the upper context
  *   based on [[SQLConf.MAX_NESTED_VIEW_DEPTH]].
- * @param catalogAndNamespace Catalog and camespace under which the [[View]] was created.
+ * @param catalogAndNamespace Catalog and namespace under which the [[View]] was created.
  */
 case class ViewResolutionContext(
     nestedViewDepth: Int,
@@ -159,7 +226,7 @@ case class ViewResolutionContext(
   def validate(unresolvedView: View): Unit = {
     if (nestedViewDepth > maxNestedViewDepth) {
       throw QueryCompilationErrors.viewDepthExceedsMaxResolutionDepthError(
-        unresolvedView.desc.identifier,
+        unresolvedView.desc.fullIdent,
         maxNestedViewDepth,
         unresolvedView
       )

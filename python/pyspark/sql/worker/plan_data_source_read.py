@@ -15,21 +15,18 @@
 # limitations under the License.
 #
 
-import faulthandler
-import os
-import sys
 import functools
-import pyarrow as pa
-from itertools import islice, chain
-from typing import IO, List, Iterator, Iterable, Tuple, Union
+from itertools import chain, islice
+from typing import IO, Any, Callable, Iterable, Iterator, List, Tuple, Union
 
-from pyspark.accumulators import _accumulatorRegistry
+import pyarrow as pa
+
 from pyspark.errors import PySparkAssertionError, PySparkRuntimeError
+from pyspark.logger.worker_io import capture_outputs
 from pyspark.serializers import (
     read_bool,
     read_int,
     write_int,
-    SpecialLengths,
 )
 from pyspark.sql import Row
 from pyspark.sql.conversion import ArrowTableToRowsConversion, LocalDataToArrowConversion
@@ -42,21 +39,143 @@ from pyspark.sql.datasource import (
 from pyspark.sql.datasource_internal import _streamReader
 from pyspark.sql.pandas.types import to_arrow_schema
 from pyspark.sql.types import (
-    _parse_datatype_json_string,
     BinaryType,
     StructType,
+    _parse_datatype_json_string,
 )
-from pyspark.util import handle_worker_exception, local_connect_and_auth
+from pyspark.sql.worker.utils import check_pushdown_not_disabled, worker_run
 from pyspark.worker_util import (
-    check_python_version,
-    read_command,
+    get_sock_file_to_executor,
     pickleSer,
-    send_accumulator_updates,
-    setup_broadcasts,
-    setup_memory_limits,
-    setup_spark_files,
+    read_command,
     utf8_deserializer,
 )
+
+
+class RowsToArrowConverter:
+    """
+    Converts the rows that a data source returns, Python tuples, lists or named `Row` objects,
+    to PyArrow record batches of `return_type`, checking the length and the type of each row,
+    and the field names of a named `Row`. For error messages: `name` returns the name of the
+    data source for a read and the class name of the lookup reader for a lookup, and is called
+    only for one, `supported_types` lists the types that it may return, and `method` is the
+    method whose rows it checks.
+    """
+
+    def __init__(
+        self,
+        return_type: StructType,
+        name: Callable[[], str],
+        supported_types: str = "tuple, list, `pyspark.sql.types.Row`, `pyarrow.RecordBatch`",
+        method: str = "read",
+    ):
+        self.pa_schema = to_arrow_schema(return_type, timezone="UTC")
+        self.column_names = return_type.fieldNames()
+        self.column_converters = [
+            LocalDataToArrowConversion._create_converter(field.dataType)
+            for field in return_type.fields
+        ]
+        self.num_cols = len(self.column_names)
+        self.col_mapping = {name: i for i, name in enumerate(self.column_names)}
+        self.col_name_set = set(self.column_names)
+        self.name = name
+        self.supported_types = supported_types
+        self.method = method
+
+    def convert(self, rows: Iterable[Any]) -> pa.RecordBatch:
+        # Bound to locals, as the loop reads them for every row.
+        num_cols = self.num_cols
+        column_converters = self.column_converters
+        column_names = self.column_names
+        col_mapping = self.col_mapping
+        col_name_set = self.col_name_set
+        pylist: List[List] = [[] for _ in range(num_cols)]
+        for result in rows:
+            # Validate the output row schema.
+            if hasattr(result, "__len__") and len(result) != num_cols:
+                raise PySparkRuntimeError(
+                    errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                    messageParameters={
+                        "method": self.method,
+                        "expected": str(num_cols),
+                        "actual": str(len(result)),
+                    },
+                )
+
+            # Validate the output row type.
+            if not isinstance(result, (list, tuple)):
+                raise PySparkRuntimeError(
+                    errorClass="DATA_SOURCE_INVALID_RETURN_TYPE",
+                    messageParameters={
+                        "type": type(result).__name__,
+                        "name": self.name(),
+                        "supported_types": self.supported_types,
+                    },
+                )
+
+            # Assign output values by name of the field, not position, if the result is a
+            # named `Row` object.
+            if isinstance(result, Row) and hasattr(result, "__fields__"):
+                # Check if the names are the same as the schema.
+                if set(result.__fields__) != col_name_set:
+                    raise PySparkRuntimeError(
+                        errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                        messageParameters={
+                            "method": self.method,
+                            "expected": str(column_names),
+                            "actual": str(result.__fields__),
+                        },
+                    )
+                # Assign the values by name.
+                for name in column_names:
+                    idx = col_mapping[name]
+                    pylist[idx].append(column_converters[idx](result[name]))
+            else:
+                for col in range(num_cols):
+                    pylist[col].append(column_converters[col](result[col]))
+        return pa.RecordBatch.from_arrays(pylist, schema=self.pa_schema)
+
+    def check_batch(self, batch: pa.RecordBatch) -> None:
+        """
+        Checks a `pyarrow.RecordBatch` that the data source returns: its number of columns, their
+        names, and its schema, which must equal the Arrow schema of `return_type`.
+        """
+        num_columns = batch.num_columns
+        if num_columns != self.num_cols:
+            raise PySparkRuntimeError(
+                errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                messageParameters={
+                    "method": self.method,
+                    "expected": str(self.num_cols),
+                    "actual": str(num_columns),
+                },
+            )
+        # Read once: `batch.schema.names` builds a new list on each access, and a lookup checks
+        # every batch that it returns.
+        batch_names = batch.schema.names
+        batch_name_set = set(batch_names)
+        for name in self.column_names:
+            if name not in batch_name_set:
+                raise PySparkRuntimeError(
+                    errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                    messageParameters={
+                        "method": self.method,
+                        "expected": str(self.column_names),
+                        "actual": str(batch_names),
+                    },
+                )
+        # Validate that the Arrow schema types match the expected output schema.
+        # This prevents cryptic errors from Arrow's VectorLoader when the batch
+        # buffer layout doesn't match what the JVM expects (e.g., SPARK-55583).
+        if not self.pa_schema.equals(batch.schema):
+            raise PySparkRuntimeError(
+                errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
+                messageParameters={
+                    "method": self.method,
+                    "expected": str(self.pa_schema),
+                    "actual": str(batch.schema),
+                },
+            )
 
 
 def records_to_arrow_batches(
@@ -72,15 +191,7 @@ def records_to_arrow_batches(
     and append it to the records batch.
     """
 
-    pa_schema = to_arrow_schema(return_type)
-    column_names = return_type.fieldNames()
-    column_converters = [
-        LocalDataToArrowConversion._create_converter(field.dataType) for field in return_type.fields
-    ]
-    # Convert the results from the `reader.read` method to an iterator of arrow batches.
-    num_cols = len(column_names)
-    col_mapping = {name: i for i, name in enumerate(column_names)}
-    col_name_set = set(column_names)
+    converter = RowsToArrowConverter(return_type, data_source.name)
 
     try:
         first_element = next(output_iter)
@@ -89,25 +200,7 @@ def records_to_arrow_batches(
 
     # If the first element is of type pa.RecordBatch yield all elements and return
     if isinstance(first_element, pa.RecordBatch):
-        # Validate the schema, check the RecordBatch column count
-        num_columns = first_element.num_columns
-        if num_columns != num_cols:
-            raise PySparkRuntimeError(
-                errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
-                messageParameters={
-                    "expected": str(num_cols),
-                    "actual": str(num_columns),
-                },
-            )
-        for name in column_names:
-            if name not in first_element.schema.names:
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
-                    messageParameters={
-                        "expected": str(column_names),
-                        "actual": str(first_element.schema.names),
-                    },
-                )
+        converter.check_batch(first_element)
 
         yield first_element
         for element in output_iter:
@@ -121,51 +214,7 @@ def records_to_arrow_batches(
         return iter(functools.partial(lambda it: list(islice(it, n)), iterator), [])
 
     for batch in batched(output_iter, max_arrow_batch_size):
-        pylist: List[List] = [[] for _ in range(num_cols)]
-        for result in batch:
-            # Validate the output row schema.
-            if hasattr(result, "__len__") and len(result) != num_cols:
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
-                    messageParameters={
-                        "expected": str(num_cols),
-                        "actual": str(len(result)),
-                    },
-                )
-
-            # Validate the output row type.
-            if not isinstance(result, (list, tuple)):
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_INVALID_RETURN_TYPE",
-                    messageParameters={
-                        "type": type(result).__name__,
-                        "name": data_source.name(),
-                        "supported_types": "tuple, list, `pyspark.sql.types.Row`,"
-                        " `pyarrow.RecordBatch`",
-                    },
-                )
-
-            # Assign output values by name of the field, not position, if the result is a
-            # named `Row` object.
-            if isinstance(result, Row) and hasattr(result, "__fields__"):
-                # Check if the names are the same as the schema.
-                if set(result.__fields__) != col_name_set:
-                    raise PySparkRuntimeError(
-                        errorClass="DATA_SOURCE_RETURN_SCHEMA_MISMATCH",
-                        messageParameters={
-                            "expected": str(column_names),
-                            "actual": str(result.__fields__),
-                        },
-                    )
-                # Assign the values by name.
-                for name in column_names:
-                    idx = col_mapping[name]
-                    pylist[idx].append(column_converters[idx](result[name]))
-            else:
-                for col in range(num_cols):
-                    pylist[col].append(column_converters[col](result[col]))
-        batch = pa.RecordBatch.from_arrays(pylist, schema=pa_schema)
-        yield batch
+        yield converter.convert(batch)
 
 
 def write_read_func_and_partitions(
@@ -175,11 +224,12 @@ def write_read_func_and_partitions(
     data_source: DataSource,
     schema: StructType,
     max_arrow_batch_size: int,
+    binary_as_bytes: bool,
 ) -> None:
-    is_streaming = isinstance(reader, DataSourceStreamReader)
-
     # Create input converter.
-    converter = ArrowTableToRowsConversion._create_converter(BinaryType())
+    converter = ArrowTableToRowsConversion._create_converter(
+        BinaryType(), binary_as_bytes=binary_as_bytes
+    )
 
     # Create output converter.
     return_type = schema
@@ -197,19 +247,19 @@ def write_read_func_and_partitions(
             columns = [column.to_pylist() for column in batch.columns]
             partition_bytes = converter(columns[0][0])
 
-        assert (
-            partition_bytes is not None
-        ), "The input iterator for Python data source read function is empty."
+        assert partition_bytes is not None, (
+            "The input iterator for Python data source read function is empty."
+        )
 
         # Deserialize the partition value.
         partition = pickleSer.loads(partition_bytes)
 
-        assert partition is None or isinstance(partition, InputPartition), (
+        assert isinstance(partition, InputPartition), (
             "Expected the partition value to be of type 'InputPartition', "
             f"but found '{type(partition).__name__}'."
         )
 
-        output_iter = reader.read(partition)  # type: ignore[arg-type]
+        output_iter = reader.read(partition)
 
         # Validate the output iterator.
         if not isinstance(output_iter, Iterator):
@@ -224,34 +274,41 @@ def write_read_func_and_partitions(
 
         return records_to_arrow_batches(output_iter, max_arrow_batch_size, return_type, data_source)
 
+    # Set the module name so UDF worker can recognize that this is a data source function.
+    # This is needed when simple worker is used because the __module__ will be set to
+    # __main__, which confuses the profiler logic.
+    data_source_read_func.__module__ = "pyspark.sql.worker.plan_data_source_read"
+
     command = (data_source_read_func, return_type)
     pickleSer._write_with_length(command, outfile)
 
-    if not is_streaming:
+    if not isinstance(reader, DataSourceStreamReader):
         # The partitioning of python batch source read is determined before query execution.
         try:
-            partitions = reader.partitions()  # type: ignore[call-arg]
-            if not isinstance(partitions, list):
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                    messageParameters={
-                        "expected": "'partitions' to return a list",
-                        "actual": f"'{type(partitions).__name__}'",
-                    },
-                )
-            if not all(isinstance(p, InputPartition) for p in partitions):
-                partition_types = ", ".join([f"'{type(p).__name__}'" for p in partitions])
-                raise PySparkRuntimeError(
-                    errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                    messageParameters={
-                        "expected": "elements in 'partitions' to be of type 'InputPartition'",
-                        "actual": partition_types,
-                    },
-                )
-            if len(partitions) == 0:
-                partitions = [None]  # type: ignore[list-item]
+            partitions = reader.partitions()
         except NotImplementedError:
-            partitions = [None]  # type: ignore[list-item]
+            # Backward compatibility for data sources that raise NotImplementedError for partitions
+            # Our old base class did this so an old client may still be using it.
+            partitions = [InputPartition(None)]
+        if not isinstance(partitions, list):
+            raise PySparkRuntimeError(
+                errorClass="DATA_SOURCE_TYPE_MISMATCH",
+                messageParameters={
+                    "expected": "'partitions' to return a list",
+                    "actual": f"'{type(partitions).__name__}'",
+                },
+            )
+        if not all(isinstance(p, InputPartition) for p in partitions):
+            partition_types = ", ".join([f"'{type(p).__name__}'" for p in partitions])
+            raise PySparkRuntimeError(
+                errorClass="DATA_SOURCE_TYPE_MISMATCH",
+                messageParameters={
+                    "expected": "elements in 'partitions' to be of type 'InputPartition'",
+                    "actual": partition_types,
+                },
+            )
+        if len(partitions) == 0:
+            partitions = [InputPartition(None)]
 
         # Return the serialized partition values.
         write_int(len(partitions), outfile)
@@ -263,7 +320,7 @@ def write_read_func_and_partitions(
         write_int(0, outfile)
 
 
-def main(infile: IO, outfile: IO) -> None:
+def _main(infile: IO, outfile: IO) -> None:
     """
     Main method for planning a data source read.
 
@@ -272,9 +329,15 @@ def main(infile: IO, outfile: IO) -> None:
     for creating a `DataSourceReader` object and send the information needed back to the JVM.
 
     The infile and outfile are connected to the JVM via a socket. The JVM sends the following
-    information to this process via the socket:
+    information to this process via the socket, in this order (the protocol is positional):
     - a `DataSource` instance representing the data source
+    - a `StructType` instance representing the input schema from the child plan
     - a `StructType` instance representing the output schema of the data source
+    - the max Arrow batch size (int)
+    - whether filter pushdown is enabled (bool)
+    - whether limit pushdown is enabled (bool)
+    - whether this is a streaming read (bool)
+    - whether binary values are returned as `bytes` (bool)
 
     This process then creates a `DataSourceReader` instance by calling the `reader` method
     on the `DataSource` instance. Then it calls the `partitions()` method of the reader and
@@ -283,72 +346,57 @@ def main(infile: IO, outfile: IO) -> None:
     The partition values and the Arrow Batch are then serialized and sent back to the JVM
     via the socket.
     """
-    faulthandler_log_path = os.environ.get("PYTHON_FAULTHANDLER_DIR", None)
-    try:
-        if faulthandler_log_path:
-            faulthandler_log_path = os.path.join(faulthandler_log_path, str(os.getpid()))
-            faulthandler_log_file = open(faulthandler_log_path, "w")
-            faulthandler.enable(file=faulthandler_log_file)
-
-        check_python_version(infile)
-
-        memory_limit_mb = int(os.environ.get("PYSPARK_PLANNER_MEMORY_MB", "-1"))
-        setup_memory_limits(memory_limit_mb)
-
-        setup_spark_files(infile)
-        setup_broadcasts(infile)
-
-        _accumulatorRegistry.clear()
-
-        # Receive the data source instance.
-        data_source = read_command(pickleSer, infile)
-        if not isinstance(data_source, DataSource):
-            raise PySparkAssertionError(
-                errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                messageParameters={
-                    "expected": "a Python data source instance of type 'DataSource'",
-                    "actual": f"'{type(data_source).__name__}'",
-                },
-            )
-
-        # Receive the output schema from its child plan.
-        input_schema_json = utf8_deserializer.loads(infile)
-        input_schema = _parse_datatype_json_string(input_schema_json)
-        if not isinstance(input_schema, StructType):
-            raise PySparkAssertionError(
-                errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                messageParameters={
-                    "expected": "an input schema of type 'StructType'",
-                    "actual": f"'{type(input_schema).__name__}'",
-                },
-            )
-        assert len(input_schema) == 1 and isinstance(input_schema[0].dataType, BinaryType), (
-            "The input schema of Python data source read should contain only one column of type "
-            f"'BinaryType', but got '{input_schema}'"
+    # Receive the data source instance.
+    data_source = read_command(pickleSer, infile)
+    if not isinstance(data_source, DataSource):
+        raise PySparkAssertionError(
+            errorClass="DATA_SOURCE_TYPE_MISMATCH",
+            messageParameters={
+                "expected": "a Python data source instance of type 'DataSource'",
+                "actual": f"'{type(data_source).__name__}'",
+            },
         )
 
-        # Receive the data source output schema.
-        schema_json = utf8_deserializer.loads(infile)
-        schema = _parse_datatype_json_string(schema_json)
-        if not isinstance(schema, StructType):
-            raise PySparkAssertionError(
-                errorClass="DATA_SOURCE_TYPE_MISMATCH",
-                messageParameters={
-                    "expected": "an output schema of type 'StructType'",
-                    "actual": f"'{type(schema).__name__}'",
-                },
-            )
-
-        # Receive the configuration values.
-        max_arrow_batch_size = read_int(infile)
-        assert max_arrow_batch_size > 0, (
-            "The maximum arrow batch size should be greater than 0, but got "
-            f"'{max_arrow_batch_size}'"
+    # Receive the output schema from its child plan.
+    input_schema_json = utf8_deserializer.loads(infile)
+    input_schema = _parse_datatype_json_string(input_schema_json)
+    if not isinstance(input_schema, StructType):
+        raise PySparkAssertionError(
+            errorClass="DATA_SOURCE_TYPE_MISMATCH",
+            messageParameters={
+                "expected": "an input schema of type 'StructType'",
+                "actual": f"'{type(input_schema).__name__}'",
+            },
         )
-        enable_pushdown = read_bool(infile)
+    assert len(input_schema) == 1 and isinstance(input_schema[0].dataType, BinaryType), (
+        "The input schema of Python data source read should contain only one column of type "
+        f"'BinaryType', but got '{input_schema}'"
+    )
 
-        is_streaming = read_bool(infile)
+    # Receive the data source output schema.
+    schema_json = utf8_deserializer.loads(infile)
+    schema = _parse_datatype_json_string(schema_json)
+    if not isinstance(schema, StructType):
+        raise PySparkAssertionError(
+            errorClass="DATA_SOURCE_TYPE_MISMATCH",
+            messageParameters={
+                "expected": "an output schema of type 'StructType'",
+                "actual": f"'{type(schema).__name__}'",
+            },
+        )
 
+    # Receive the configuration values.
+    max_arrow_batch_size = read_int(infile)
+    assert max_arrow_batch_size > 0, (
+        f"The maximum arrow batch size should be greater than 0, but got '{max_arrow_batch_size}'"
+    )
+    enable_pushdown = read_bool(infile)
+    enable_limit_pushdown = read_bool(infile)
+
+    is_streaming = read_bool(infile)
+    binary_as_bytes = read_bool(infile)
+
+    with capture_outputs():
         # Instantiate data source reader.
         if is_streaming:
             reader: Union[DataSourceReader, DataSourceStreamReader] = _streamReader(
@@ -365,19 +413,9 @@ def main(infile: IO, outfile: IO) -> None:
                         "actual": f"'{type(reader).__name__}'",
                     },
                 )
-            is_pushdown_implemented = (
-                getattr(reader.pushFilters, "__func__", None) is not DataSourceReader.pushFilters
-            )
-            if is_pushdown_implemented and not enable_pushdown:
-                # Do not silently ignore pushFilters when pushdown is disabled.
-                # Raise an error to ask the user to enable pushdown.
-                raise PySparkAssertionError(
-                    errorClass="DATA_SOURCE_PUSHDOWN_DISABLED",
-                    messageParameters={
-                        "type": type(reader).__name__,
-                        "conf": "spark.sql.python.filterPushdown.enabled",
-                    },
-                )
+            # Do not silently ignore a pushdown method that the reader implements while the
+            # corresponding pushdown is disabled. Raise an error to ask the user to enable it.
+            check_pushdown_not_disabled(reader, enable_pushdown, enable_limit_pushdown)
 
         # Send the read function and partitions to the JVM.
         write_read_func_and_partitions(
@@ -386,34 +424,14 @@ def main(infile: IO, outfile: IO) -> None:
             data_source=data_source,
             schema=schema,
             max_arrow_batch_size=max_arrow_batch_size,
+            binary_as_bytes=binary_as_bytes,
         )
-    except BaseException as e:
-        handle_worker_exception(e, outfile)
-        sys.exit(-1)
-    finally:
-        if faulthandler_log_path:
-            faulthandler.disable()
-            faulthandler_log_file.close()
-            os.remove(faulthandler_log_path)
 
-    send_accumulator_updates(outfile)
 
-    # check end of stream
-    if read_int(infile) == SpecialLengths.END_OF_STREAM:
-        write_int(SpecialLengths.END_OF_STREAM, outfile)
-    else:
-        # write a different value to tell JVM to not reuse this worker
-        write_int(SpecialLengths.END_OF_DATA_SECTION, outfile)
-        sys.exit(-1)
+def main(infile: IO, outfile: IO) -> None:
+    worker_run(_main, infile, outfile)
 
 
 if __name__ == "__main__":
-    # Read information about how to connect back to the JVM from the environment.
-    conn_info = os.environ.get(
-        "PYTHON_WORKER_FACTORY_SOCK_PATH", int(os.environ.get("PYTHON_WORKER_FACTORY_PORT", -1))
-    )
-    auth_secret = os.environ.get("PYTHON_WORKER_FACTORY_SECRET")
-    (sock_file, _) = local_connect_and_auth(conn_info, auth_secret)
-    write_int(os.getpid(), sock_file)
-    sock_file.flush()
-    main(sock_file, sock_file)
+    with get_sock_file_to_executor() as sock_file:
+        main(sock_file, sock_file)
